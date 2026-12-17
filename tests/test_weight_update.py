@@ -73,6 +73,19 @@ def test_parameter_digest_handles_bfloat16_and_unsigned_dtypes() -> None:
     assert first.total_bytes == 16
 
 
+def test_parameter_digest_canonical_vector_matches_weight_fabric() -> None:
+    bf16 = tensorplay.frombuffer(
+        memoryview(bytes([1, 2, 3, 4])), dtype=tensorplay.bfloat16
+    ).reshape((2,))
+    u8 = tensorplay.frombuffer(memoryview(b"\x05"), dtype=tensorplay.uint8)
+    digest = parameter_digest(_NamedParamsModel({"b": u8, "a": bf16}))
+    # Shared canonical framing with megaRL's WeightSnapshot digest.
+    assert (
+        digest.digest
+        == "d32b83d3a6c32ab24257381d81489f61fb791b72265eeb717cd6f6b449ed2604"
+    )
+
+
 def test_combine_tp_digests_is_ordered_and_rank_independent_shape() -> None:
     rank0 = hashlib.sha256(b"rank0").hexdigest()
     rank1 = hashlib.sha256(b"rank1").hexdigest()
