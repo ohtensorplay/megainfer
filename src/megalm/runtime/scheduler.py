@@ -451,6 +451,10 @@ class ContinuousBatchScheduler:
             raise SchedulerError("scheduler limits must be positive")
         self.cache_manager = cache_manager
         self.lora_manager = lora_manager
+        # Weight identity prefix added to every radix / offload namespace.
+        # The engine advances it on an in-place weight update so stale KV
+        # pages can never be matched against the new weights.
+        self.cache_namespace = ""
         self.eos_token_id = eos_token_id
         self.eos_token_ids = (
             frozenset(eos_token_id)
@@ -561,6 +565,12 @@ class ContinuousBatchScheduler:
         # adapter is not a valid hit.  Adapter identity is part of the radix
         # namespace; base requests keep the original namespace.
         namespace = request.prefix_fingerprint or ""
+        if self.cache_namespace:
+            namespace = (
+                f"{self.cache_namespace}|{namespace}"
+                if namespace
+                else self.cache_namespace
+            )
         if lora_request is not None:
             adapter_key = (
                 f"id:{lora_request.lora_int_id}"

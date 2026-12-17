@@ -238,6 +238,18 @@ class PrefixStateStore:
                 return count * key.page_size
         return 0
 
+    def clear(self) -> int:
+        """Drop every cached recurrent-state checkpoint.
+
+        Returns the number of checkpoints released.  The store owns its
+        payloads outright, so dropping the ordered map frees them.
+        """
+
+        released = len(self._entries)
+        self._entries.clear()
+        self._bytes = 0
+        return released
+
     def restore(
         self,
         request_id: str,
@@ -1262,6 +1274,34 @@ class KVCacheManager:
             if self._prefix_cache is None:
                 return ()
             return self._prefix_cache.evict_pages(target_pages)
+
+    def invalidate_prefix_cache(self) -> int:
+        """Drop every cached prefix and recurrent checkpoint.
+
+        Called after a weight swap once the scheduler is idle.  The radix tree
+        releases its page references through the ownership callbacks; offloaded
+        pages are isolated by the radix namespace (which carries the weight
+        identity), so stale lower-tier entries can never match a request
+        running against the new weights.
+        """
+
+        with self._lock:
+            if self._request_pages or self._prefix_handles:
+                raise KVCacheError(
+                    "cannot invalidate the prefix cache while requests are active"
+                )
+            released = 0
+            if self._prefix_cache is not None:
+                released = int(self._prefix_cache.stats().cached_pages)
+                self._prefix_cache.reset()
+            if self._prefix_state is not None:
+                self._prefix_state.clear()
+            self._offload_chains.clear()
+            for request_id in list(self._promotions):
+                if self._offload is not None:
+                    self._offload.cancel(request_id)
+                self._promotions.pop(request_id, None)
+            return released
 
     def stats(self) -> CacheStats:
         with self._lock:

@@ -41,6 +41,9 @@ class CollectiveGroup(Protocol):
     def broadcast_object(self, obj: Any, *, src: int = 0) -> Any:
         """Pickle-and-broadcast a host object (used for BatchPlan/tokens)."""
 
+    def all_gather_object(self, obj: Any) -> list[Any]:
+        """Gather one host object from every rank, ordered by rank."""
+
     def barrier(self) -> None:
         """Block until every rank reaches this point."""
 
@@ -63,6 +66,9 @@ class _NoopCollectiveGroup:
 
     def broadcast_object(self, obj: Any, *, src: int = 0) -> Any:
         return obj
+
+    def all_gather_object(self, obj: Any) -> list[Any]:
+        return [obj]
 
     def barrier(self) -> None:
         return None
@@ -141,6 +147,13 @@ class DistributedCollectiveGroup:
         dist.broadcast_object_list(objects, src=src)
         return objects[0]
 
+    def all_gather_object(self, obj: Any) -> list[Any]:
+        if not self.enabled:
+            return [obj]
+        objects: list[Any] = [None] * self.world_size
+        dist.all_gather_object(objects, obj)
+        return objects
+
     def barrier(self) -> None:
         if self.enabled:
             dist.barrier()
@@ -175,6 +188,7 @@ class RecordingCollectiveGroup:
     rank: int = 0
     world_size: int = 2
     reduce: Any = None
+    gather: Any = None
     all_reduce_calls: list[int] = field(default_factory=list)
     broadcasts: list[Any] = field(default_factory=list)
     barriers: int = 0
@@ -195,6 +209,11 @@ class RecordingCollectiveGroup:
     def broadcast_object(self, obj: Any, *, src: int = 0) -> Any:
         self.broadcasts.append(obj)
         return obj
+
+    def all_gather_object(self, obj: Any) -> list[Any]:
+        if self.gather is not None:
+            return list(self.gather(obj, self.rank))
+        return [obj] * self.world_size
 
     def barrier(self) -> None:
         self.barriers += 1
