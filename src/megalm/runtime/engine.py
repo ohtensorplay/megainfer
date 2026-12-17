@@ -429,6 +429,7 @@ class EngineConfig:
     nvfp4_global_scale: float = 1.0
     int4_use_rht: bool = False
     kv_host_cache_bytes: int = 0
+    kv_vmm: bool = False
     kv_disk_cache_dir: str | None = None
     kv_disk_cache_bytes: int = 0
     kv_disk_read_threads: int = 4
@@ -1574,6 +1575,7 @@ class Engine:
             layer_indices=cache_layer_indices,
             quant=kv_quant,
             compute_dtype=dtype,
+            use_vmm=config.kv_vmm,
         )
         self.mtp_cache = (
             PagedKVCache(
@@ -1587,6 +1589,7 @@ class Engine:
                 layer_indices=(0,),
                 quant=kv_quant,
                 compute_dtype=dtype,
+                use_vmm=config.kv_vmm,
             )
             if config.speculative_mode == "mtp"
             else None
@@ -1732,6 +1735,7 @@ class Engine:
             kv_quant=kv_quant,
             offload_key=kv_cache.key if offload is not None else None,
             offload_value=kv_cache.value if offload is not None else None,
+            kv_vmm=kv_cache if kv_cache.uses_vmm else None,
         )
         self.scheduler = ContinuousBatchScheduler(
             self.cache_manager,

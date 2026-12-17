@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -184,5 +185,35 @@ def test_engine_update_weights_reports_live_digest_and_invalidates_kv(tmp_path):
         with pytest.raises(EngineError, match="does not match expected digest"):
             engine.update_weights(str(second), expected_digest="0" * 64)
         assert engine.weight_version == 2
+    finally:
+        engine.tp_group.close()
+
+
+def test_engine_vmm_kv_cache_configures_manager_and_remaps(tmp_path):
+    try:
+        from tensorplay.cuda import _lcuda
+
+        vmm_supported = hasattr(_lcuda, "_VMMArena")
+    except Exception:
+        vmm_supported = False
+    if not vmm_supported:
+        pytest.skip("TensorPlay build does not expose CUDA VMMArena")
+    root = tmp_path / "vmm"
+    _write_tiny_checkpoint(root)
+    engine = Engine(replace(_config(root), kv_vmm=True))
+    try:
+        assert engine.cache.uses_vmm
+        assert engine.cache_manager.uses_vmm
+        assert engine.cache.is_vmm_mapped
+        key_ptr = engine.cache.key.data_ptr()
+        value_ptr = engine.cache.value.data_ptr()
+        assert engine.cache_manager.unmap_kv() is True
+        assert not engine.cache.is_vmm_mapped
+        assert engine.cache.vmm_mapped_bytes == 0
+        assert engine.cache_manager.map_kv() is True
+        assert engine.cache.is_vmm_mapped
+        assert engine.cache.key.data_ptr() == key_ptr
+        assert engine.cache.value.data_ptr() == value_ptr
+        engine.cache_manager.assert_integrity()
     finally:
         engine.tp_group.close()
