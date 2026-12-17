@@ -28,6 +28,7 @@ def test_tp1_noop_group_is_inert_and_free():
     NOOP_COLLECTIVE.all_reduce(tensor)
     assert tensor.value == 7
     assert NOOP_COLLECTIVE.broadcast_object({"x": 1}) == {"x": 1}
+    assert NOOP_COLLECTIVE.all_gather_object("x") == ["x"]
     NOOP_COLLECTIVE.barrier()
     NOOP_COLLECTIVE.check_health()
     NOOP_COLLECTIVE.close()
@@ -89,3 +90,25 @@ def test_world_size_one_creates_no_process_group():
     group.check_health()
     group.close()
     group.close()
+
+
+def test_distributed_group_all_gather_object_orders_by_rank(monkeypatch):
+    import megalm.runtime.collectives as collectives
+
+    class _FakeDist:
+        @staticmethod
+        def all_gather_object(objects, obj):
+            assert obj == "local"
+            objects[0] = "rank0"
+            objects[1] = "rank1"
+
+    monkeypatch.setattr(collectives, "dist", _FakeDist)
+    group = object.__new__(DistributedCollectiveGroup)
+    group.enabled = True
+    group.rank = 0
+    group.world_size = 2
+    assert group.all_gather_object("local") == ["rank0", "rank1"]
+
+    disabled = object.__new__(DistributedCollectiveGroup)
+    disabled.enabled = False
+    assert disabled.all_gather_object("local") == ["local"]

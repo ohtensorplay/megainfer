@@ -42,6 +42,7 @@ from megalm.runtime.embedding_engine import EmbeddingEngine, EmbeddingEngineConf
 from megalm.runtime.engine import (
     Engine,
     EngineConfig,
+    EngineError,
     MultimodalAdmission,
     PendingMultimodalBatch,
 )
@@ -698,13 +699,28 @@ class ReplicaWorker:
             if op == "update_weights":
                 # Same versioned INSPECT frame; the admin coordinator pauses
                 # admissions and verifies digests around this rank-local swap.
+                source = str(payload.get("source") or "disk")
                 try:
-                    result = self._engine.update_weights(str(payload["path"]))
-                    snapshot = {"ok": True, "weights": result}
+                    if source != "disk":
+                        raise EngineError(
+                            f"weight source {source!r} is not implemented; use 'disk'"
+                        )
+                    result = self._engine.update_weights(
+                        str(payload["path"]),
+                        expected_digest=payload.get("expected_digest"),
+                    )
+                    rank_result = {**result, "ok": True}
+                    snapshot = {
+                        "ok": True,
+                        "weights": result,
+                        "rank_results": [rank_result],
+                    }
                 except BaseException as exc:
+                    error = str(exc) or type(exc).__name__
                     snapshot = {
                         "ok": False,
-                        "weights": {"error": str(exc) or type(exc).__name__},
+                        "weights": {"error": error},
+                        "rank_results": [{"ok": False, "error": error}],
                     }
                 self.metrics.sent_bytes += send_frame(
                     self.channel,

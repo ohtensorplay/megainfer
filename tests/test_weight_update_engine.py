@@ -1,0 +1,188 @@
+"""Engine-level weight swap identity/cache-invalidation test on a tiny model."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+import tensorplay
+from tensorplay.serialization import save
+
+from megalm.kernels.ops import KernelPolicy
+from megalm.models.generic_causal_lm.config import GenericCausalLMConfig
+from megalm.models.generic_causal_lm.model import GenericCausalLM
+from megalm.runtime.cache import KVCacheManager
+from megalm.runtime.engine import Engine, EngineConfig, EngineError
+from megalm.runtime.weight_identity import parameter_digest
+
+pytestmark = pytest.mark.skipif(
+    not tensorplay.cuda.is_available(),
+    reason="Engine weight update integration test requires CUDA",
+)
+
+
+def _write_tokenizer(root: Path) -> None:
+    from tokenizers import Regex, Tokenizer, models, pre_tokenizers
+
+    vocab = {"<unk>": 0, **{chr(code): code for code in range(32, 127)}}
+    tokenizer = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Split(
+        pattern=Regex("(.)"), behavior="isolated"
+    )
+    tokenizer.save(str(root / "tokenizer.json"))
+    (root / "tokenizer_config.json").write_text(
+        json.dumps({"eos_token": "<unk>", "pad_token": None}), encoding="utf-8"
+    )
+    (root / "chat_template.jinja").write_text(
+        "{% for message in messages %}{{ message['content'] }}{% endfor %}",
+        encoding="utf-8",
+    )
+
+
+def _write_tiny_checkpoint(root: Path, *, bump: float = 0.0) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    _write_tokenizer(root)
+    (root / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "llama",
+                "hidden_size": 16,
+                "intermediate_size": 16,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 8,
+                "vocab_size": 128,
+                "max_position_embeddings": 64,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 10000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = GenericCausalLMConfig(
+        model_type="llama",
+        vocab_size=128,
+        hidden_size=16,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        max_position_embeddings=64,
+        rms_norm_eps=1e-6,
+        rope_theta=10_000.0,
+        tie_word_embeddings=False,
+        qkv_bias=False,
+        qk_norm=False,
+        num_experts=0,
+        experts_per_token=0,
+        moe_intermediate_size=0,
+        norm_topk_prob=False,
+        decoder_sparse_step=1,
+        mlp_only_layers=(),
+    )
+    tensorplay.manual_seed(1234)
+    model = GenericCausalLM(
+        config,
+        device="cpu",
+        dtype=tensorplay.float32,
+        kernel_policy=KernelPolicy(use_triton=False),
+    )
+    sources: dict[str, tensorplay.Tensor] = {}
+    for name, parameter in model.named_parameters():
+        value = parameter.detach().clone()
+        if bump and name == "model.embed_tokens.weight":
+            value = value + bump
+        if name == "model.layers.0.self_attn.qkv_proj.weight":
+            attention = model.model.layers[0].self_attn
+            offsets = {
+                "q_proj": (0, attention.query_width),
+                "k_proj": (
+                    attention.query_width,
+                    attention.query_width + attention.kv_width,
+                ),
+                "v_proj": (
+                    attention.query_width + attention.kv_width,
+                    attention.query_width + 2 * attention.kv_width,
+                ),
+            }
+            for projection, (start, end) in offsets.items():
+                sources[
+                    f"model.layers.0.self_attn.{projection}.weight"
+                ] = value[start:end]
+            continue
+        if name == "model.layers.0.mlp.gate_up_weight":
+            intermediate = config.intermediate_size
+            sources["model.layers.0.mlp.gate_proj.weight"] = value[:intermediate]
+            sources["model.layers.0.mlp.up_proj.weight"] = value[intermediate:]
+            continue
+        source_name = "lm_head.weight" if name == "lm_head_weight" else name
+        sources[source_name] = value
+    save(sources, str(root / "model.safetensors"))
+
+
+def _config(model_path: Path) -> EngineConfig:
+    return EngineConfig(
+        model_path=model_path,
+        device="cuda",
+        dtype="bfloat16",
+        page_size=16,
+        max_cache_tokens=64,
+        max_model_len=64,
+        max_num_sequences=2,
+        max_num_batched_tokens=16,
+        prefill_chunk_size=16,
+        enable_cuda_graph=False,
+        use_triton=False,
+        cpu_intraop_threads=2,
+        gpu_memory_utilization=0.2,
+        min_runtime_memory_bytes=64 * 1024**2,
+    )
+
+
+def test_engine_update_weights_reports_live_digest_and_invalidates_kv(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    _write_tiny_checkpoint(first)
+    _write_tiny_checkpoint(second, bump=1.0)
+
+    engine = Engine(_config(first))
+    try:
+        assert engine.weight_version == 0
+        assert engine.descriptor()["weights"]["version"] == 0
+
+        tokens = tuple(range(1, 34))
+        engine.cache_manager.admit_with_prefix("warm", tokens)
+        engine.cache_manager.ensure_tokens("warm", 32)
+        engine.cache_manager.publish_prefix("warm", tokens, cached_tokens=32)
+        engine.cache_manager.release("warm")
+        assert engine.cache_manager.reclaimable_pages == 2
+        before_digest = parameter_digest(engine.model).digest
+
+        result = engine.update_weights(str(second))
+        assert result["ok"] is True
+        assert len(result["digest"]) == 64
+        assert result["digest"] != before_digest
+        assert result["before_digest"] == before_digest
+        assert result["version"] == 1
+        assert result["kv_pages_invalidated"] == 2
+        assert engine.weight_version == 1
+        assert engine.weight_digest == result["digest"]
+        assert engine.scheduler.cache_namespace == f"weights:{result['digest']}"
+        assert engine.descriptor()["weights"] == {
+            "digest": result["digest"],
+            "version": 1,
+        }
+        # Every cached prefix page was released back to the free pool.
+        assert engine.cache_manager.reclaimable_pages == 0
+        assert engine.cache_manager.available_pages == engine.cache_manager.total_pages
+        engine.cache_manager.assert_integrity()
+
+        with pytest.raises(EngineError, match="does not match expected digest"):
+            engine.update_weights(str(second), expected_digest="0" * 64)
+        assert engine.weight_version == 2
+    finally:
+        engine.tp_group.close()

@@ -140,6 +140,10 @@ from megalm.runtime.vision_pipeline import (
     ResolvedVideos,
     VisionPipeline,
 )
+from megalm.runtime.weight_identity import (
+    combine_tp_digests,
+    parameter_digest,
+)
 from megalm.startup import (
     StartupPhase,
     StartupTracker,
@@ -1740,6 +1744,13 @@ class Engine:
             align_prefill_for_state=self._prefix_state is not None,
             lora_manager=self.lora_manager if config.enable_lora else None,
         )
+        # Weight identity carried by every radix/offload namespace.  Startup
+        # uses the model spec digest; a hot swap replaces it with the live
+        # parameter digest so no prefix computed under old weights can match.
+        self.weight_version = 0
+        self.weight_digest = self.model_spec.digest
+        self.scheduler.cache_namespace = f"weights:{self.weight_digest}"
+        self._weight_update_counter = 0
         self.sampler = Sampler(
             use_triton=config.use_triton,
             kernel_bindings=self.kernel_bindings.sampling,
@@ -2194,6 +2205,10 @@ class Engine:
                 }
             ),
             "dtype": self.config.dtype,
+            "weights": {
+                "digest": self.weight_digest,
+                "version": self.weight_version,
+            },
             "max_model_len": self.max_model_len,
             "max_num_sequences": self.config.max_num_sequences,
             "max_num_batched_tokens": self.config.max_num_batched_tokens,
@@ -2910,8 +2925,22 @@ class Engine:
         self.metrics.media_admission_launch_time_ns += duration_ns
         self.metrics.media_admission_batch_histogram[batch_size] += 1
 
-    def update_weights(self, path: str) -> dict[str, Any]:
-        """Cold, admin-driven weight swap. Refuses to run with live requests."""
+    def update_weights(
+        self,
+        path: str,
+        *,
+        expected_digest: str | None = None,
+    ) -> dict[str, Any]:
+        """In-place weight swap for an idle engine.
+
+        Weights are loaded into the existing parameter storage (pointer-stable
+        for CUDA graphs), a content digest of the live parameters is returned
+        instead of the startup manifest digest, all KV/prefix caches that were
+        computed under the old weights are invalidated, and the radix/offload
+        namespace advances with the new weight identity.  Under tensor
+        parallelism every rank loads its own shard and the rank-local digests
+        are combined into one rank-independent model digest.
+        """
 
         from pathlib import Path as _Path
 
@@ -2920,18 +2949,51 @@ class Engine:
         loaded_path = _Path(path)
         if not loaded_path.exists():
             raise EngineError(f"weight path does not exist: {path}")
+        started_ns = time.perf_counter_ns()
+        before_digest = parameter_digest(self.model).digest
         report = self.model.load_weights(loaded_path)
+        local = parameter_digest(self.model)
+        if self.tp_group.enabled:
+            rank_digests = self.tp_group.all_gather_object(local.digest)
+            digest = combine_tp_digests(rank_digests)
+        else:
+            digest = local.digest
+        released_pages = self.cache_manager.invalidate_prefix_cache()
+        self.vision_cache.reset()
+        before_version = self.weight_version
+        self.weight_version = before_version + 1
+        self.weight_digest = digest
+        self.scheduler.cache_namespace = f"weights:{digest}"
+        self._weight_update_counter += 1
+        elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
         log_event(
             _LOGGER,
             logging.INFO,
             "weights_updated",
             path=path,
-            digest=self.plan_draft.model_digest,
+            digest=digest,
+            before_digest=before_digest,
+            version=self.weight_version,
+            tensor_count=local.tensor_count,
+            total_bytes=local.total_bytes,
+            kv_pages_invalidated=released_pages,
+            elapsed_ms=elapsed_ms,
         )
+        if expected_digest is not None and digest != expected_digest:
+            raise EngineError(
+                "updated weight digest does not match expected digest: "
+                f"expected {expected_digest}, got {digest}"
+            )
         return {
             "ok": True,
-            "digest": self.plan_draft.model_digest,
+            "digest": digest,
+            "before_digest": before_digest,
+            "version": self.weight_version,
             "source_bytes": getattr(report, "total_bytes", 0),
+            "tensor_count": local.tensor_count,
+            "total_bytes": local.total_bytes,
+            "kv_pages_invalidated": released_pages,
+            "elapsed_ms": elapsed_ms,
         }
 
     def cancel(self, request_id: str) -> EngineEvent:
