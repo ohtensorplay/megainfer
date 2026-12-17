@@ -86,7 +86,12 @@ from megalm.providers.registry import (
     DEFAULT_REGISTRY as HARDWARE_PROVIDERS,
     ProviderEvidence,
 )
-from megalm.runtime.cache import KVCacheManager, PagedKVCache, PrefixStateStore
+from megalm.runtime.cache import (
+    KVCacheError,
+    KVCacheManager,
+    PagedKVCache,
+    PrefixStateStore,
+)
 from megalm.runtime.hybrid_cache import GDNStateCache, HybridCache
 from megalm.runtime.kv_offload import (
     DiskKVTier,
@@ -3009,6 +3014,14 @@ class Engine:
         else:
             digest = local.digest
         released_pages = self.cache_manager.invalidate_prefix_cache()
+        kv_vmm_unmapped = False
+        if getattr(self.cache_manager, "uses_vmm", False):
+            try:
+                kv_vmm_unmapped = self.cache_manager.unmap_kv()
+            except KVCacheError:
+                # In-flight lower-tier stores retain pages; leave the
+                # physical KV mapping in place until those refs drain.
+                kv_vmm_unmapped = False
         self.vision_cache.reset()
         before_version = self.weight_version
         self.weight_version = before_version + 1
@@ -3027,6 +3040,7 @@ class Engine:
             tensor_count=local.tensor_count,
             total_bytes=local.total_bytes,
             kv_pages_invalidated=released_pages,
+            kv_vmm_unmapped=kv_vmm_unmapped,
             elapsed_ms=elapsed_ms,
         )
         if expected_digest is not None and digest != expected_digest:
@@ -3043,6 +3057,7 @@ class Engine:
             "tensor_count": local.tensor_count,
             "total_bytes": local.total_bytes,
             "kv_pages_invalidated": released_pages,
+            "kv_vmm_unmapped": kv_vmm_unmapped,
             "elapsed_ms": elapsed_ms,
         }
 
