@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import tensorplay
 
-from megalm.loading import SafetensorsSource, WeightLoadReport
+from megalm.loading import SafetensorsSource, TensorSource, WeightLoadReport
 from megalm.models.qwen3_5.moe import Qwen35SparseMoeBlock
 
 if TYPE_CHECKING:
@@ -19,7 +19,10 @@ class Qwen35WeightError(RuntimeError):
 
 def load_qwen35_weights(
     model: Qwen35ForConditionalGeneration,
-    model_path: str | Path,
+    model_path: str | Path | None = None,
+    *,
+    source: object | None = None,
+    partial: bool = False,
 ) -> WeightLoadReport:
     parameters = dict(model.named_parameters())
     loaded: set[str] = set()
@@ -403,11 +406,15 @@ def load_qwen35_weights(
             target_name = "lm_head_weight"
         copy(target_name, tensor)
 
-    source = SafetensorsSource(model_path)
+    if source is None:
+        if model_path is None:
+            raise Qwen35WeightError("weight path or tensor source is required")
+        source = SafetensorsSource(model_path)
     report = source.stream(consume)
-    missing = sorted(set(parameters) - loaded)
-    if missing:
-        raise Qwen35WeightError(
-            f"checkpoint did not initialize native parameters: {missing}"
-        )
+    if not partial:
+        missing = sorted(set(parameters) - loaded)
+        if missing:
+            raise Qwen35WeightError(
+                f"checkpoint did not initialize native parameters: {missing}"
+            )
     return report

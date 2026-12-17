@@ -5,6 +5,7 @@ from megalm.loading.safetensors import (
     KV_SCALE_SUFFIXES,
     SafetensorsSource,
     TensorInfo,
+    TensorSource,
     WeightLoadReport,
     read_kv_scale_vectors,
 )
@@ -14,6 +15,7 @@ __all__ = [
     "LoadedLoRAAdapter",
     "SafetensorsSource",
     "TensorInfo",
+    "TensorSource",
     "WeightLoadReport",
     "load_lora_adapter",
     "read_kv_scale_vectors",

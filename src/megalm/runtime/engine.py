@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field, replace
 import logging
 from pathlib import Path
 import time
+from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
@@ -1847,6 +1848,12 @@ class Engine:
         self.weight_digest = self.model_spec.digest
         self.scheduler.cache_namespace = f"weights:{self.weight_digest}"
         self._weight_update_counter = 0
+        self._weight_source_kind = "disk"
+        self._weight_source_path = str(config.model_path)
+        self._live_weight_digest: str | None = None
+        self._sleep_level = 0
+        self._sleep_kv_unmapped = False
+        self._sleep_weights_unmapped = False
         self.sampler = Sampler(
             use_triton=config.use_triton,
             kernel_bindings=self.kernel_bindings.sampling,
@@ -2475,6 +2482,7 @@ class Engine:
         audio_output: AudioOutputOptions | None = None,
         lora_request: LoRARequest | None = None,
     ) -> str:
+        self._require_awake("admit requests")
         token_ids = tuple(int(token) for token in input_token_ids)
         if any(
             token_id < 0 or token_id >= self.model.config.vocab_size
@@ -3021,6 +3029,100 @@ class Engine:
         self.metrics.media_admission_launch_time_ns += duration_ns
         self.metrics.media_admission_batch_histogram[batch_size] += 1
 
+    @property
+    def is_asleep(self) -> bool:
+        return self._sleep_level > 0
+
+    @property
+    def sleep_level(self) -> int:
+        return self._sleep_level
+
+    def _require_awake(self, operation: str) -> None:
+        if self._sleep_level > 0:
+            raise EngineError(
+                f"cannot {operation} while the engine is asleep "
+                f"(level {self._sleep_level}); call wake() first"
+            )
+
+    def _local_and_combined_digest(self):
+        local = parameter_digest(self.model)
+        if self.tp_group.enabled:
+            rank_digests = self.tp_group.all_gather_object(local.digest)
+            return local, combine_tp_digests(rank_digests)
+        return local, local.digest
+
+    def _shared_vmm_mapped_bytes(self) -> int:
+        total = 0
+        if self.weight_arena is not None:
+            total += int(self.weight_arena.mapped_bytes)
+        if getattr(self.cache_manager, "uses_vmm", False):
+            total += int(self.cache_manager.vmm_mapped_bytes)
+        return total
+
+    def _finish_weight_update(
+        self,
+        *,
+        local,
+        digest: str,
+        before_digest: str,
+        started_ns: int,
+        expected_digest: str | None,
+        log_path: str,
+        extra_log: Mapping[str, Any] | None = None,
+        extra_result: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        released_pages = self.cache_manager.invalidate_prefix_cache()
+        kv_vmm_unmapped = False
+        if getattr(self.cache_manager, "uses_vmm", False):
+            try:
+                kv_vmm_unmapped = self.cache_manager.unmap_kv()
+            except KVCacheError:
+                # In-flight lower-tier stores retain pages; leave the
+                # physical KV mapping in place until those refs drain.
+                kv_vmm_unmapped = False
+        self.vision_cache.reset()
+        before_version = self.weight_version
+        self.weight_version = before_version + 1
+        self.weight_digest = digest
+        self._live_weight_digest = digest
+        self.scheduler.cache_namespace = f"weights:{digest}"
+        self._weight_update_counter += 1
+        elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
+        log_fields: dict[str, Any] = {
+            "path": log_path,
+            "digest": digest,
+            "before_digest": before_digest,
+            "version": self.weight_version,
+            "tensor_count": local.tensor_count,
+            "total_bytes": local.total_bytes,
+            "kv_pages_invalidated": released_pages,
+            "kv_vmm_unmapped": kv_vmm_unmapped,
+            "elapsed_ms": elapsed_ms,
+        }
+        if extra_log:
+            log_fields.update(extra_log)
+        log_event(_LOGGER, logging.INFO, "weights_updated", **log_fields)
+        if expected_digest is not None and digest != expected_digest:
+            raise EngineError(
+                "updated weight digest does not match expected digest: "
+                f"expected {expected_digest}, got {digest}"
+            )
+        result: dict[str, Any] = {
+            "ok": True,
+            "digest": digest,
+            "before_digest": before_digest,
+            "version": self.weight_version,
+            "source_bytes": getattr(local, "source_bytes", 0),
+            "tensor_count": local.tensor_count,
+            "total_bytes": local.total_bytes,
+            "kv_pages_invalidated": released_pages,
+            "kv_vmm_unmapped": kv_vmm_unmapped,
+            "elapsed_ms": elapsed_ms,
+        }
+        if extra_result:
+            result.update(extra_result)
+        return result
+
     def update_weights(
         self,
         path: str,
@@ -3038,75 +3140,352 @@ class Engine:
         are combined into one rank-independent model digest.
         """
 
-        from pathlib import Path as _Path
-
+        self._require_awake("update weights")
         if not self.scheduler.is_idle:
             raise EngineError("weight update requires an idle scheduler")
-        loaded_path = _Path(path)
+        loaded_path = Path(path)
         if not loaded_path.exists():
             raise EngineError(f"weight path does not exist: {path}")
         started_ns = time.perf_counter_ns()
-        local_before = parameter_digest(self.model)
-        if self.tp_group.enabled:
-            before_rank_digests = self.tp_group.all_gather_object(
-                local_before.digest
-            )
-            before_digest = combine_tp_digests(before_rank_digests)
-        else:
-            before_digest = local_before.digest
+        _, before_digest = self._local_and_combined_digest()
         report = self.model.load_weights(loaded_path)
-        local = parameter_digest(self.model)
-        if self.tp_group.enabled:
-            rank_digests = self.tp_group.all_gather_object(local.digest)
-            digest = combine_tp_digests(rank_digests)
-        else:
-            digest = local.digest
-        released_pages = self.cache_manager.invalidate_prefix_cache()
-        kv_vmm_unmapped = False
-        if getattr(self.cache_manager, "uses_vmm", False):
-            try:
-                kv_vmm_unmapped = self.cache_manager.unmap_kv()
-            except KVCacheError:
-                # In-flight lower-tier stores retain pages; leave the
-                # physical KV mapping in place until those refs drain.
-                kv_vmm_unmapped = False
-        self.vision_cache.reset()
-        before_version = self.weight_version
-        self.weight_version = before_version + 1
-        self.weight_digest = digest
-        self.scheduler.cache_namespace = f"weights:{digest}"
-        self._weight_update_counter += 1
-        elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
-        log_event(
-            _LOGGER,
-            logging.INFO,
-            "weights_updated",
-            path=path,
+        local, digest = self._local_and_combined_digest()
+        self._weight_source_kind = "disk"
+        self._weight_source_path = str(loaded_path)
+        return self._finish_weight_update(
+            local=SimpleNamespace(
+                tensor_count=local.tensor_count,
+                total_bytes=local.total_bytes,
+                source_bytes=getattr(report, "total_bytes", 0),
+            ),
             digest=digest,
             before_digest=before_digest,
-            version=self.weight_version,
-            tensor_count=local.tensor_count,
-            total_bytes=local.total_bytes,
-            kv_pages_invalidated=released_pages,
-            kv_vmm_unmapped=kv_vmm_unmapped,
-            elapsed_ms=elapsed_ms,
+            started_ns=started_ns,
+            expected_digest=expected_digest,
+            log_path=path,
         )
-        if expected_digest is not None and digest != expected_digest:
+
+    def update_weights_from_tensors(
+        self,
+        tensors,
+        *,
+        expected_digest: str | None = None,
+        partial: bool = False,
+    ) -> dict[str, Any]:
+        """Apply an in-memory mapping of checkpoint tensor names to a live model.
+
+        The mapping uses the same source names as the checkpoint loader, so
+        packed projections and TP sharding go through the regular loading
+        path without writing a temporary safetensors file.  With
+        ``partial=True`` only the supplied tensors are updated, enabling sparse
+        tensor-level weight sync while leaving every parameter address stable.
+        """
+
+        self._require_awake("update weights")
+        if not self.scheduler.is_idle:
+            raise EngineError("weight update requires an idle scheduler")
+        loader = getattr(self.model, "load_weight_tensors", None)
+        if loader is None:
             raise EngineError(
-                "updated weight digest does not match expected digest: "
-                f"expected {expected_digest}, got {digest}"
+                "the loaded model does not support in-memory weight updates"
             )
+        started_ns = time.perf_counter_ns()
+        _, before_digest = self._local_and_combined_digest()
+        report = loader(tensors, partial=partial)
+        local, digest = self._local_and_combined_digest()
+        self._weight_source_kind = "memory"
+        self._weight_source_path = None
+        return self._finish_weight_update(
+            local=SimpleNamespace(
+                tensor_count=local.tensor_count,
+                total_bytes=local.total_bytes,
+                source_bytes=getattr(report, "total_bytes", 0),
+            ),
+            digest=digest,
+            before_digest=before_digest,
+            started_ns=started_ns,
+            expected_digest=expected_digest,
+            log_path="<memory>",
+            extra_log={
+                "source": "tensor",
+                "source_bytes": getattr(report, "total_bytes", 0),
+            },
+            extra_result={
+                "source": "tensor",
+                "source_tensors": getattr(report, "tensor_count", 0),
+                "source_bytes": getattr(report, "total_bytes", 0),
+                "partial": bool(partial),
+            },
+        )
+
+    @staticmethod
+    def _normalize_weight_deltas(
+        deltas,
+    ) -> tuple[tuple[str, tuple[tuple[int, bytes], ...]], ...]:
+        if hasattr(deltas, "changes") and not isinstance(deltas, Mapping):
+            deltas = deltas.changes
+        if isinstance(deltas, Mapping):
+            raw_items = tuple(deltas.items())
+        else:
+            raw_items = []
+            for item in deltas:
+                if isinstance(item, tuple) and len(item) == 2:
+                    raw_items.append((item[0], item[1]))
+                else:
+                    name = getattr(item, "name", None)
+                    ranges = getattr(item, "ranges", None)
+                    if name is None or ranges is None:
+                        raise EngineError(
+                            "weight deltas must provide (name, ranges)"
+                        )
+                    raw_items.append((name, ranges))
+        normalized: list[tuple[str, tuple[tuple[int, bytes], ...]]] = []
+        for name, ranges in raw_items:
+            if not isinstance(name, str) or not name:
+                raise EngineError("weight delta name must not be empty")
+            entries: list[tuple[int, bytes]] = []
+            for item in ranges:
+                try:
+                    offset, chunk = item
+                except (TypeError, ValueError) as exc:
+                    raise EngineError(
+                        "weight delta range must be (byte_offset, bytes)"
+                    ) from exc
+                if isinstance(offset, bool) or not isinstance(offset, int):
+                    raise EngineError("weight delta offset must be an integer")
+                if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                    raise EngineError("weight delta payload must be bytes-like")
+                raw = bytes(chunk)
+                if raw:
+                    entries.append((offset, raw))
+            normalized.append((name, tuple(entries)))
+        return tuple(normalized)
+
+    def apply_weight_deltas(
+        self,
+        deltas,
+        *,
+        expected_digest: str | None = None,
+        compute_digest: bool = True,
+    ) -> dict[str, Any]:
+        """Apply sparse byte-range deltas directly into live parameter storage.
+
+        ``deltas`` maps live model parameter names (or accepts objects with
+        ``name``/``ranges`` such as megaRL ``TensorDelta`` entries) to
+        ``(byte_offset, payload)`` ranges.  Every range is validated before any
+        bytes are written.  Parameter addresses stay fixed, and the KV cache is
+        invalidated and unmapped exactly as for a full checkpoint update.
+        Set ``compute_digest=False`` with a trainer-supplied ``expected_digest``
+        to avoid a full CPU copy of the resident weights.
+        """
+
+        self._require_awake("update weights")
+        if not self.scheduler.is_idle:
+            raise EngineError("weight update requires an idle scheduler")
+        changes = self._normalize_weight_deltas(deltas)
+        parameters = dict(self.model.named_parameters())
+        prepared: list[tuple[str, int, bytes]] = []
+        changed_bytes = 0
+        for name, ranges in changes:
+            parameter = parameters.get(name)
+            if parameter is None:
+                raise EngineError(f"unknown weight parameter: {name!r}")
+            if not parameter.is_contiguous():
+                raise EngineError(
+                    f"weight parameter {name!r} is not contiguous"
+                )
+            nbytes = int(parameter.numel()) * int(parameter.element_size())
+            for offset, raw in ranges:
+                if offset < 0 or offset + len(raw) > nbytes:
+                    raise EngineError(
+                        f"weight delta for {name!r} is out of bounds: "
+                        f"offset={offset}, bytes={len(raw)}, size={nbytes}"
+                    )
+                prepared.append((name, offset, raw))
+                changed_bytes += len(raw)
+        if not compute_digest and expected_digest is None:
+            raise EngineError(
+                "apply_weight_deltas requires expected_digest when "
+                "compute_digest=False"
+            )
+        started_ns = time.perf_counter_ns()
+        if compute_digest:
+            _, before_digest = self._local_and_combined_digest()
+        else:
+            before_digest = self.weight_digest
+        with tensorplay.no_grad():
+            for name, offset, raw in prepared:
+                parameter = parameters[name]
+                flat = parameter.detach().reshape(-1).view(tensorplay.uint8)
+                source = tensorplay.frombuffer(
+                    memoryview(raw), dtype=tensorplay.uint8
+                )
+                if parameter.device.type != "cpu":
+                    source = source.to(device=parameter.device)
+                flat[offset : offset + len(raw)].copy_(source)
+        if compute_digest:
+            local, digest = self._local_and_combined_digest()
+            tensor_count = local.tensor_count
+            total_bytes = local.total_bytes
+        else:
+            assert expected_digest is not None
+            digest = expected_digest
+            tensor_count = len(parameters)
+            total_bytes = sum(
+                int(parameter.numel()) * int(parameter.element_size())
+                for parameter in parameters.values()
+            )
+        self._weight_source_kind = "memory"
+        self._weight_source_path = None
+        return self._finish_weight_update(
+            local=SimpleNamespace(
+                tensor_count=tensor_count,
+                total_bytes=total_bytes,
+                source_bytes=changed_bytes,
+            ),
+            digest=digest,
+            before_digest=before_digest,
+            started_ns=started_ns,
+            expected_digest=expected_digest,
+            log_path="<delta>",
+            extra_log={
+                "source": "delta",
+                "changed_tensors": len(changes),
+                "changed_bytes": changed_bytes,
+            },
+            extra_result={
+                "source": "delta",
+                "changed_tensors": len(changes),
+                "changed_bytes": changed_bytes,
+                "computed_digest": bool(compute_digest),
+            },
+        )
+
+    def sleep(self, level: int = 1) -> dict[str, Any]:
+        """Release VMM-backed physical pages while preserving virtual addresses.
+
+        Level 1 releases the shared KV cache pages.  Level 2 also releases the
+        weight pages; the next :meth:`wake` maps them back and reloads the
+        current on-disk checkpoint into the same parameter addresses.  The
+        scheduler must be idle and all prefix-cache pages must be releasable.
+        """
+
+        if level not in (1, 2):
+            raise EngineError("sleep level must be 1 or 2")
+        if self._sleep_level >= level:
+            return {
+                "ok": True,
+                "already_asleep": True,
+                "level": self._sleep_level,
+                "weights_unmapped": self._sleep_weights_unmapped,
+                "kv_unmapped": self._sleep_kv_unmapped,
+                "mapped_bytes_released": 0,
+                "kv_pages_invalidated": 0,
+            }
+        if not self.scheduler.is_idle:
+            raise EngineError("sleep requires an idle scheduler")
+        if level == 1 and not getattr(self.cache_manager, "uses_vmm", False):
+            raise EngineError("sleep level 1 requires kv_vmm=True")
+        if level == 2:
+            if self.weight_arena is None:
+                raise EngineError("sleep level 2 requires weight_vmm=True")
+            if self._weight_source_kind != "disk" or not self._weight_source_path:
+                raise EngineError(
+                    "cannot unmap weights without a reloadable checkpoint path"
+                )
+        released_pages = self.cache_manager.invalidate_prefix_cache()
+        before_bytes = self._shared_vmm_mapped_bytes()
+        kv_unmapped = self._sleep_kv_unmapped
+        if (
+            not kv_unmapped
+            and getattr(self.cache_manager, "uses_vmm", False)
+        ):
+            try:
+                self.cache_manager.unmap_kv()
+            except KVCacheError as exc:
+                raise EngineError(f"cannot sleep: {exc}") from exc
+            kv_unmapped = self.cache_manager.vmm_mapped_bytes == 0
+        weights_unmapped = self._sleep_weights_unmapped
+        if level == 2 and not weights_unmapped:
+            assert self.weight_arena is not None
+            weights_unmapped = self.weight_arena.unmap()
+        self.vision_cache.reset()
+        after_bytes = self._shared_vmm_mapped_bytes()
+        if kv_unmapped:
+            self._sleep_kv_unmapped = True
+        if weights_unmapped:
+            self._sleep_weights_unmapped = True
+        self._sleep_level = max(self._sleep_level, level)
         return {
             "ok": True,
-            "digest": digest,
-            "before_digest": before_digest,
-            "version": self.weight_version,
-            "source_bytes": getattr(report, "total_bytes", 0),
-            "tensor_count": local.tensor_count,
-            "total_bytes": local.total_bytes,
+            "level": self._sleep_level,
+            "weights_unmapped": self._sleep_weights_unmapped,
+            "kv_unmapped": self._sleep_kv_unmapped,
+            "mapped_bytes_released": max(0, before_bytes - after_bytes),
             "kv_pages_invalidated": released_pages,
-            "kv_vmm_unmapped": kv_vmm_unmapped,
-            "elapsed_ms": elapsed_ms,
+        }
+
+    def wake(self, *, verify_digest: bool = True) -> dict[str, Any]:
+        """Re-map VMM pages released by :meth:`sleep` and restore weight state."""
+
+        if self._sleep_level == 0:
+            return {
+                "ok": True,
+                "already_awake": True,
+                "level": 0,
+                "weights_remapped": False,
+                "weights_reloaded": False,
+                "kv_remapped": False,
+                "weight_version": self.weight_version,
+                "digest": self.weight_digest,
+            }
+        old_digest = self.weight_digest
+        old_version = self.weight_version
+        weights_remapped = False
+        weights_reloaded = False
+        if self._sleep_weights_unmapped:
+            assert self.weight_arena is not None
+            if not self._weight_source_path:
+                raise EngineError(
+                    "cannot reload unmapped weights without a checkpoint path"
+                )
+            weights_remapped = self.weight_arena.map()
+            self.model.load_weights(self._weight_source_path)
+            weights_reloaded = True
+            self._sleep_weights_unmapped = False
+        kv_remapped = False
+        if self._sleep_kv_unmapped:
+            try:
+                kv_remapped = self.cache_manager.map_kv()
+            except KVCacheError as exc:
+                raise EngineError(f"cannot wake: {exc}") from exc
+            self._sleep_kv_unmapped = False
+        digest_changed = False
+        if (
+            weights_reloaded
+            and verify_digest
+            and self._live_weight_digest is not None
+        ):
+            _, digest = self._local_and_combined_digest()
+            if digest != old_digest:
+                digest_changed = True
+                self.weight_version = old_version + 1
+                self.weight_digest = digest
+                self._live_weight_digest = digest
+                self.scheduler.cache_namespace = f"weights:{digest}"
+                self._weight_update_counter += 1
+                self.cache_manager.invalidate_prefix_cache()
+                self.vision_cache.reset()
+        self._sleep_level = 0
+        return {
+            "ok": True,
+            "level": 0,
+            "weights_remapped": weights_remapped,
+            "weights_reloaded": weights_reloaded,
+            "kv_remapped": kv_remapped,
+            "digest_changed": digest_changed,
+            "weight_version": self.weight_version,
+            "digest": self.weight_digest,
         }
 
     def cancel(self, request_id: str) -> EngineEvent:
@@ -3156,6 +3535,7 @@ class Engine:
         would violate the scheduler/cache ownership contract.
         """
 
+        self._require_awake("run inference")
         if self._pending_step is not None:
             raise EngineError("an Engine step is already in flight")
         step_started_ns = time.perf_counter_ns()

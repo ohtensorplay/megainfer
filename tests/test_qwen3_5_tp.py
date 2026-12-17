@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 import tensorplay
-from tensorplay.serialization import save
+from tensorplay.serialization import load, save
 
 from megalm.kernels.ops import KernelPolicy
 from megalm.models.qwen3_5.config import (
@@ -482,3 +482,50 @@ def test_qwen35_tp2_local_forward_runs_collectives_on_cpu(tmp_path: Path) -> Non
     assert fake.all_reduce_calls == [1] * 9
     assert kv.key.numel() > 0
     assert gdn.geometry.num_value_heads == 2
+
+
+def test_qwen35_load_weight_tensors_supports_sparse_and_full_updates(
+    tmp_path: Path,
+) -> None:
+    _write_tiny_checkpoint(tmp_path)
+    policy = KernelPolicy(use_triton=False)
+    model = Qwen35ForConditionalGeneration.from_pretrained(
+        tmp_path,
+        device="cpu",
+        dtype=tensorplay.float32,
+        kernel_policy=policy,
+    )[0]
+    pointers = {
+        name: parameter.data_ptr()
+        for name, parameter in model.named_parameters()
+    }
+    tensors = load(
+        str(tmp_path / "model.safetensors"),
+        map_location="cpu",
+        mmap=True,
+    )
+    embed_source = "model.language_model.embed_tokens.weight"
+    updated = tensors[embed_source] + 3.0
+    report = model.load_weight_tensors(
+        {embed_source: updated}, partial=True
+    )
+    assert report.tensor_count == 1
+    parameters = dict(model.named_parameters())
+    assert tensorplay.equal(
+        parameters[embed_source].detach().cpu(), updated.cpu()
+    )
+    assert {
+        name: parameter.data_ptr()
+        for name, parameter in model.named_parameters()
+    } == pointers
+
+    full_report = model.load_weight_tensors(dict(tensors))
+    assert full_report.tensor_count > 1
+    assert tensorplay.equal(
+        parameters[embed_source].detach().cpu(),
+        tensors[embed_source].cpu(),
+    )
+    assert {
+        name: parameter.data_ptr()
+        for name, parameter in model.named_parameters()
+    } == pointers

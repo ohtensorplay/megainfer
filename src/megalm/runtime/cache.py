@@ -703,6 +703,10 @@ class KVCacheManager:
     def uses_vmm(self) -> bool:
         return self._kv_vmm is not None
 
+    @property
+    def vmm_mapped_bytes(self) -> int:
+        return 0 if self._kv_vmm is None else self._kv_vmm.vmm_mapped_bytes
+
     def unmap_kv(self) -> bool:
         """Release physical KV pages when no page or prefetch is active.
 

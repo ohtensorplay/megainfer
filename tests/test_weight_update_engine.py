@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 import tensorplay
-from tensorplay.serialization import save
+from tensorplay.serialization import load, save
 
 from megalm.kernels.ops import KernelPolicy
 from megalm.models.generic_causal_lm.config import GenericCausalLMConfig
@@ -356,5 +356,205 @@ def test_engine_update_weights_releases_shared_vmm_kv_pages(tmp_path):
         assert engine.cache.key.data_ptr() == kv_pointer
         engine.cache_manager.release("next")
         engine.cache_manager.assert_integrity()
+    finally:
+        engine.tp_group.close()
+
+
+
+def _raw_bytes(tensor: tensorplay.Tensor) -> bytes:
+    flat = tensor.detach().to("cpu").contiguous().reshape(-1)
+    return bytes(memoryview(flat.view(tensorplay.uint8).numpy()).cast("B"))
+
+
+def test_engine_update_weights_from_tensors_and_sparse_deltas(tmp_path):
+    try:
+        from tensorplay.cuda import _lcuda
+
+        vmm_supported = hasattr(_lcuda, "_VMMArena")
+    except Exception:
+        vmm_supported = False
+    if not vmm_supported:
+        pytest.skip("TensorPlay build does not expose CUDA VMMArena")
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    _write_tiny_checkpoint(first)
+    _write_tiny_checkpoint(second, bump=1.0)
+    engine = Engine(replace(_config(first), weight_vmm=True))
+    try:
+        arena = engine.weight_arena
+        assert arena is not None
+        params = list(engine.model.named_parameters())
+        pointers = {name: parameter.data_ptr() for name, parameter in params}
+        before_digest = engine.weight_digest
+        source = load(
+            str(second / "model.safetensors"),
+            map_location="cpu",
+            mmap=True,
+        )
+        # Full in-memory source update goes through the regular loader.
+        result = engine.update_weights_from_tensors(dict(source))
+        assert result["source"] == "tensor"
+        assert result["version"] == 1
+        assert result["digest"] != before_digest
+        assert result["partial"] is False
+        assert {
+            name: parameter.data_ptr() for name, parameter in params
+        } == pointers
+        assert all(arena.contains(parameter) for _, parameter in params)
+        assert engine.weight_digest == result["digest"]
+
+        # A partial source mapping updates only the named checkpoint tensor.
+        target_name = "model.layers.0.mlp.down_proj.weight"
+        parameters = dict(engine.model.named_parameters())
+        original = parameters[target_name].detach().cpu()
+        updated = tensorplay.zeros(
+            tuple(original.shape), dtype=original.dtype
+        )
+        previous_embed = _raw_bytes(
+            parameters["model.embed_tokens.weight"]
+        )
+        result = engine.update_weights_from_tensors(
+            {
+                "model.layers.0.mlp.down_proj.weight": updated,
+            },
+            partial=True,
+        )
+        assert result["partial"] is True
+        assert result["source_tensors"] == 1
+        assert result["version"] == 2
+        assert _raw_bytes(parameters[target_name]) == _raw_bytes(updated)
+        # Tensors not present in the partial map are untouched.
+        assert (
+            _raw_bytes(parameters["model.embed_tokens.weight"])
+            == previous_embed
+        )
+        assert {
+            name: parameter.data_ptr() for name, parameter in params
+        } == pointers
+
+        # Sparse byte-range deltas write directly into VMM-backed storage.
+        raw = _raw_bytes(parameters[target_name])
+        desired = bytearray(raw)
+        desired[0] ^= 0x01
+        result = engine.apply_weight_deltas(
+            {
+                target_name: [(0, bytes(desired[:1]))],
+            }
+        )
+        assert result["source"] == "delta"
+        assert result["changed_tensors"] == 1
+        assert result["changed_bytes"] == 1
+        assert result["version"] == 3
+        assert _raw_bytes(parameters[target_name]) == bytes(desired)
+        assert {
+            name: parameter.data_ptr() for name, parameter in params
+        } == pointers
+        assert all(arena.contains(parameter) for _, parameter in params)
+
+        # Validation happens before any byte is written.
+        with pytest.raises(EngineError, match="unknown weight parameter"):
+            engine.apply_weight_deltas({"not.a.parameter": [(0, b"x")]})
+        with pytest.raises(EngineError, match="out of bounds"):
+            engine.apply_weight_deltas(
+                {target_name: [(10**9, b"xx")]}
+            )
+        assert engine.weight_version == 3
+        # Fast path trusts a trainer-supplied digest instead of rescanning.
+        result = engine.apply_weight_deltas(
+            {target_name: [(0, bytes([desired[0] ^ 0x02]))]},
+            expected_digest="a" * 64,
+            compute_digest=False,
+        )
+        assert result["version"] == 4
+        assert result["digest"] == "a" * 64
+        assert result["computed_digest"] is False
+        assert result["before_digest"] != result["digest"]
+        # In-memory updates make weight pages non-reloadable from disk.
+        with pytest.raises(EngineError, match="reloadable checkpoint"):
+            engine.sleep(level=2)
+    finally:
+        engine.tp_group.close()
+
+
+def test_engine_sleep_and_wake_release_and_restore_vmm_pages(tmp_path):
+    try:
+        from tensorplay.cuda import _lcuda
+
+        vmm_supported = hasattr(_lcuda, "_VMMArena")
+    except Exception:
+        vmm_supported = False
+    if not vmm_supported:
+        pytest.skip("TensorPlay build does not expose CUDA VMMArena")
+    root = tmp_path / "sleep"
+    _write_tiny_checkpoint(root)
+    engine = Engine(
+        replace(
+            _config(root),
+            weight_vmm=True,
+            kv_vmm=True,
+        )
+    )
+    try:
+        assert engine.weight_arena is not None
+        assert engine.cache_manager.uses_vmm
+        params = list(engine.model.named_parameters())
+        pointers = {name: parameter.data_ptr() for name, parameter in params}
+        weight_bytes = engine.weight_arena.mapped_bytes
+        kv_bytes = engine.cache_manager.vmm_mapped_bytes
+        assert weight_bytes > 0 and kv_bytes > 0
+        digest_before = engine.weight_digest
+        version_before = engine.weight_version
+
+        sleeping = engine.sleep(level=1)
+        assert sleeping["kv_unmapped"] is True
+        assert sleeping["weights_unmapped"] is False
+        assert sleeping["mapped_bytes_released"] == kv_bytes
+        assert engine.is_asleep and engine.sleep_level == 1
+        assert engine.cache_manager.vmm_mapped_bytes == 0
+        assert engine.weight_arena.mapped_bytes == weight_bytes
+        with pytest.raises(EngineError, match="asleep"):
+            engine.add_request(
+                [1, 2],
+                max_new_tokens=1,
+                request_id="blocked",
+            )
+        woken = engine.wake()
+        assert woken["kv_remapped"] is True
+        assert woken["weights_reloaded"] is False
+        assert engine.cache_manager.vmm_mapped_bytes == kv_bytes
+        assert engine.weight_digest == digest_before
+        assert engine.weight_version == version_before
+        assert {
+            name: parameter.data_ptr() for name, parameter in params
+        } == pointers
+
+        kv_pointer = engine.cache.key.data_ptr()
+        sleeping = engine.sleep(level=2)
+        assert sleeping["level"] == 2
+        assert sleeping["kv_unmapped"] is True
+        assert sleeping["weights_unmapped"] is True
+        assert sleeping["mapped_bytes_released"] == weight_bytes + kv_bytes
+        assert engine.cache_manager.vmm_mapped_bytes == 0
+        assert engine.weight_arena.mapped_bytes == 0
+        with pytest.raises(EngineError, match="asleep"):
+            list(engine.step())
+        woken = engine.wake()
+        assert woken["weights_remapped"] is True
+        assert woken["weights_reloaded"] is True
+        assert woken["kv_remapped"] is True
+        assert woken["digest_changed"] is False
+        assert woken["digest"] == digest_before
+        assert woken["weight_version"] == version_before
+        assert engine.weight_arena.mapped_bytes == weight_bytes
+        assert engine.cache_manager.vmm_mapped_bytes == kv_bytes
+        assert engine.cache.key.data_ptr() == kv_pointer
+        assert {
+            name: parameter.data_ptr() for name, parameter in params
+        } == pointers
+        assert all(
+            engine.weight_arena.contains(parameter)
+            for _, parameter in params
+        )
+        assert engine.cache_manager.assert_integrity() is None
     finally:
         engine.tp_group.close()
