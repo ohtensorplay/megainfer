@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 import math
 from collections import defaultdict
+from collections.abc import Mapping as _MappingABC
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable, Iterable, Iterator, Mapping
 
 import tensorplay
 from tensorplay.serialization import inspect_checkpoint, load
@@ -137,6 +138,98 @@ class WeightLoadReport:
     total_bytes: int
     source_names: tuple[str, ...]
     target_names: tuple[str, ...]
+
+
+class TensorSource:
+    """In-memory tensor source with the same ``stream`` contract as safetensors.
+
+    Loaders consume one named tensor at a time and copy it into live model
+    parameters, so an in-memory checkpoint or a sparse set of changed source
+    tensors can flow through the same packing and tensor-parallel sharding code
+    without staging a temporary checkpoint on disk.
+    """
+
+    def __init__(
+        self,
+        tensors: Mapping[str, tensorplay.Tensor]
+        | Iterable[tuple[str, tensorplay.Tensor]],
+    ) -> None:
+        raw_items = (
+            list(tensors.items())
+            if isinstance(tensors, _MappingABC)
+            else list(tensors)
+        )
+        if not raw_items:
+            raise WeightFormatError("tensor source contains no tensors")
+        seen: set[str] = set()
+        items: list[tuple[str, tensorplay.Tensor]] = []
+        for item in raw_items:
+            try:
+                name, tensor = item
+            except (TypeError, ValueError) as exc:
+                raise WeightFormatError(
+                    "tensor source items must be (name, tensor) pairs"
+                ) from exc
+            if not isinstance(name, str) or not name:
+                raise WeightFormatError("tensor source name must not be empty")
+            if name in seen:
+                raise WeightFormatError(f"duplicate tensor name {name!r}")
+            if not isinstance(tensor, tensorplay.Tensor):
+                raise WeightFormatError(
+                    f"tensor source value for {name!r} must be a Tensor"
+                )
+            seen.add(name)
+            items.append((name, tensor))
+        self._tensors = tuple(sorted(items, key=lambda item: item[0]))
+
+    @property
+    def tensor_count(self) -> int:
+        return len(self._tensors)
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(
+            int(tensor.numel()) * int(tensor.element_size())
+            for _, tensor in self._tensors
+        )
+
+    def stream(
+        self,
+        consumer: Callable[[str, tensorplay.Tensor], None],
+        *,
+        model_spec: ModelSpec | None = None,
+        device: str = "cpu",
+    ) -> WeightLoadReport:
+        source_names: list[str] = []
+        target_names: list[str] = []
+        total_bytes = 0
+        for name, tensor in self._tensors:
+            target_name = name
+            transform = WeightTransform.IDENTITY
+            if model_spec is not None:
+                target_name, transform = model_spec.map_weight_name(name)
+            if transform is not WeightTransform.IDENTITY:
+                raise WeightFormatError(
+                    f"loader cannot apply {transform.value!r} to {name!r}"
+                )
+            materialized = (
+                tensor
+                if device == "cpu" or str(tensor.device) == str(device)
+                else tensor.to(device=device)
+            )
+            consumer(target_name, materialized)
+            source_names.append(name)
+            target_names.append(target_name)
+            total_bytes += (
+                int(materialized.numel())
+                * int(materialized.element_size())
+            )
+        return WeightLoadReport(
+            tensor_count=len(source_names),
+            total_bytes=total_bytes,
+            source_names=tuple(source_names),
+            target_names=tuple(target_names),
+        )
 
 
 class SafetensorsSource:

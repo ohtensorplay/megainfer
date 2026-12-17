@@ -12,7 +12,7 @@ from tensorplay import nn
 
 from megalm.kernels.bindings import KernelBindings, bind_kernel_plan
 from megalm.kernels.ops import GroupedMoEWorkspace, KernelPolicy
-from megalm.loading import SafetensorsSource, WeightLoadReport
+from megalm.loading import SafetensorsSource, TensorSource, WeightLoadReport
 from megalm.models.generic_causal_lm.config import GenericCausalLMConfig
 from megalm.models.components.parameters import allocated_parameter
 from megalm.models.qwen3 import (
@@ -817,6 +817,21 @@ class GenericCausalLM(nn.Module):
         return tuple(token_counts)
 
     def load_weights(self, model_path: str | Path) -> WeightLoadReport:
+        return self._load_weight_source(
+            SafetensorsSource(model_path), partial=False
+        )
+
+    def load_weight_tensors(
+        self,
+        tensors,
+        *,
+        partial: bool = False,
+    ) -> WeightLoadReport:
+        return self._load_weight_source(
+            TensorSource(tensors), partial=partial
+        )
+
+    def _load_weight_source(self, source, *, partial: bool) -> WeightLoadReport:
         config = self.config
         parameters = dict(self.named_parameters())
         loaded: set[str] = set()
@@ -1146,13 +1161,13 @@ class GenericCausalLM(nn.Module):
                 target_name = "lm_head_weight"
             copy(target_name, tensor)
 
-        source = SafetensorsSource(model_path)
         report = source.stream(consume)
-        missing = sorted(set(parameters) - loaded)
-        if missing:
-            raise GenericCausalLMError(
-                f"checkpoint did not initialize parameters: {missing}"
-            )
+        if not partial:
+            missing = sorted(set(parameters) - loaded)
+            if missing:
+                raise GenericCausalLMError(
+                    f"checkpoint did not initialize parameters: {missing}"
+                )
         return report
 
 

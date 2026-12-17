@@ -15,6 +15,7 @@ from megalm.models.components.mtp import MTPTargetMixin
 from megalm.models.qwen3_5.attention import MRoPE
 from megalm.models.qwen3_5.config import Qwen35Config, Qwen35TextConfig
 from megalm.models.qwen3_5.layers import Qwen35DecoderLayer
+from megalm.loading import TensorSource
 from megalm.models.qwen3_5.loading import load_qwen35_weights
 from megalm.models.qwen3_5.moe import Qwen35SparseMoeBlock
 from megalm.models.qwen3_5.mtp import Qwen35MultiTokenPredictor
@@ -298,6 +299,18 @@ class Qwen35ForConditionalGeneration(MTPTargetMixin, nn.Module):
 
     def load_weights(self, model_path: str | Path) -> WeightLoadReport:
         return load_qwen35_weights(self, model_path)
+
+    def load_weight_tensors(
+        self,
+        tensors,
+        *,
+        partial: bool = False,
+    ) -> WeightLoadReport:
+        return load_qwen35_weights(
+            self,
+            source=TensorSource(tensors),
+            partial=partial,
+        )
 
     def forward(
         self,

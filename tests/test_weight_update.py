@@ -142,7 +142,7 @@ def test_cache_invalidation_is_a_noop_without_prefix_cache() -> None:
 
 
 def test_engine_update_weights_combines_tp_rank_digests(tmp_path, monkeypatch):
-    from types import SimpleNamespace
+    from types import MethodType, SimpleNamespace
 
     from megalm.runtime.engine import Engine
 
@@ -191,7 +191,18 @@ def test_engine_update_weights_combines_tp_rank_digests(tmp_path, monkeypatch):
             weight_version=0,
             weight_digest="startup",
             _weight_update_counter=0,
+            _sleep_level=0,
+            _sleep_kv_unmapped=False,
+            _sleep_weights_unmapped=False,
+            _weight_source_kind="disk",
+            _weight_source_path=str(checkpoint),
         )
+        for name in (
+            "_require_awake",
+            "_local_and_combined_digest",
+            "_finish_weight_update",
+        ):
+            setattr(engine, name, MethodType(getattr(Engine, name), engine))
         return engine, model
 
     rank0, model0 = make_engine(1.0, 0.5)
