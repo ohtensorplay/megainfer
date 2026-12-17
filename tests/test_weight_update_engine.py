@@ -558,3 +558,48 @@ def test_engine_sleep_and_wake_release_and_restore_vmm_pages(tmp_path):
         assert engine.cache_manager.assert_integrity() is None
     finally:
         engine.tp_group.close()
+
+
+def test_engine_weight_update_trusted_digest_fast_path(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    _write_tiny_checkpoint(first)
+    _write_tiny_checkpoint(second, bump=1.0)
+    engine = Engine(_config(first))
+    try:
+        initial_digest = engine.weight_digest
+        with pytest.raises(EngineError, match="requires expected_digest"):
+            engine.update_weights(str(second), compute_digest=False)
+        expected = "b" * 64
+        result = engine.update_weights(
+            str(second),
+            expected_digest=expected,
+            compute_digest=False,
+        )
+        assert result["digest"] == expected
+        assert result["before_digest"] == initial_digest
+        assert result["computed_digest"] is False
+        assert result["version"] == 1
+        assert engine.weight_version == 1
+
+        source = load(
+            str(first / "model.safetensors"),
+            map_location="cpu",
+            mmap=True,
+        )
+        expected_tensor = "c" * 64
+        result = engine.update_weights_from_tensors(
+            dict(source),
+            expected_digest=expected_tensor,
+            compute_digest=False,
+        )
+        assert result["digest"] == expected_tensor
+        assert result["before_digest"] == expected
+        assert result["computed_digest"] is False
+        assert result["version"] == 2
+        with pytest.raises(EngineError, match="requires expected_digest"):
+            engine.update_weights_from_tensors(
+                dict(source), compute_digest=False
+            )
+    finally:
+        engine.tp_group.close()

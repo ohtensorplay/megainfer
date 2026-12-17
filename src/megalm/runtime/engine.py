@@ -3059,6 +3059,22 @@ class Engine:
             total += int(self.cache_manager.vmm_mapped_bytes)
         return total
 
+    def _local_parameter_stats(self) -> SimpleNamespace:
+        count = 0
+        total_bytes = 0
+        for _, parameter in self.model.named_parameters():
+            if not isinstance(parameter, tensorplay.Tensor):
+                continue
+            count += 1
+            total_bytes += int(parameter.numel()) * int(
+                parameter.element_size()
+            )
+        return SimpleNamespace(
+            tensor_count=count,
+            total_bytes=total_bytes,
+            source_bytes=0,
+        )
+
     def _finish_weight_update(
         self,
         *,
@@ -3128,6 +3144,7 @@ class Engine:
         path: str,
         *,
         expected_digest: str | None = None,
+        compute_digest: bool = True,
     ) -> dict[str, Any]:
         """In-place weight swap for an idle engine.
 
@@ -3146,16 +3163,33 @@ class Engine:
         loaded_path = Path(path)
         if not loaded_path.exists():
             raise EngineError(f"weight path does not exist: {path}")
+        if not compute_digest and expected_digest is None:
+            raise EngineError(
+                "update_weights requires expected_digest when "
+                "compute_digest=False"
+            )
         started_ns = time.perf_counter_ns()
-        _, before_digest = self._local_and_combined_digest()
+        if compute_digest:
+            _, before_digest = self._local_and_combined_digest()
+        else:
+            before_digest = self.weight_digest
         report = self.model.load_weights(loaded_path)
-        local, digest = self._local_and_combined_digest()
+        if compute_digest:
+            local, digest = self._local_and_combined_digest()
+            tensor_count = local.tensor_count
+            total_bytes = local.total_bytes
+        else:
+            assert expected_digest is not None
+            digest = expected_digest
+            stats = self._local_parameter_stats()
+            tensor_count = stats.tensor_count
+            total_bytes = stats.total_bytes
         self._weight_source_kind = "disk"
         self._weight_source_path = str(loaded_path)
         return self._finish_weight_update(
             local=SimpleNamespace(
-                tensor_count=local.tensor_count,
-                total_bytes=local.total_bytes,
+                tensor_count=tensor_count,
+                total_bytes=total_bytes,
                 source_bytes=getattr(report, "total_bytes", 0),
             ),
             digest=digest,
@@ -3163,6 +3197,7 @@ class Engine:
             started_ns=started_ns,
             expected_digest=expected_digest,
             log_path=path,
+            extra_result={"computed_digest": bool(compute_digest)},
         )
 
     def update_weights_from_tensors(
@@ -3171,6 +3206,7 @@ class Engine:
         *,
         expected_digest: str | None = None,
         partial: bool = False,
+        compute_digest: bool = True,
     ) -> dict[str, Any]:
         """Apply an in-memory mapping of checkpoint tensor names to a live model.
 
@@ -3189,16 +3225,33 @@ class Engine:
             raise EngineError(
                 "the loaded model does not support in-memory weight updates"
             )
+        if not compute_digest and expected_digest is None:
+            raise EngineError(
+                "update_weights_from_tensors requires expected_digest when "
+                "compute_digest=False"
+            )
         started_ns = time.perf_counter_ns()
-        _, before_digest = self._local_and_combined_digest()
+        if compute_digest:
+            _, before_digest = self._local_and_combined_digest()
+        else:
+            before_digest = self.weight_digest
         report = loader(tensors, partial=partial)
-        local, digest = self._local_and_combined_digest()
+        if compute_digest:
+            local, digest = self._local_and_combined_digest()
+            tensor_count = local.tensor_count
+            total_bytes = local.total_bytes
+        else:
+            assert expected_digest is not None
+            digest = expected_digest
+            stats = self._local_parameter_stats()
+            tensor_count = stats.tensor_count
+            total_bytes = stats.total_bytes
         self._weight_source_kind = "memory"
         self._weight_source_path = None
         return self._finish_weight_update(
             local=SimpleNamespace(
-                tensor_count=local.tensor_count,
-                total_bytes=local.total_bytes,
+                tensor_count=tensor_count,
+                total_bytes=total_bytes,
                 source_bytes=getattr(report, "total_bytes", 0),
             ),
             digest=digest,
@@ -3215,6 +3268,7 @@ class Engine:
                 "source_tensors": getattr(report, "tensor_count", 0),
                 "source_bytes": getattr(report, "total_bytes", 0),
                 "partial": bool(partial),
+                "computed_digest": bool(compute_digest),
             },
         )
 
