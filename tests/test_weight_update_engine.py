@@ -301,3 +301,60 @@ def test_engine_shared_vmm_arena_holds_weights_and_kv_regions(tmp_path):
         engine.cache_manager.assert_integrity()
     finally:
         engine.tp_group.close()
+
+
+def test_engine_update_weights_releases_shared_vmm_kv_pages(tmp_path):
+    try:
+        from tensorplay.cuda import _lcuda
+
+        vmm_supported = hasattr(_lcuda, "_VMMArena")
+    except Exception:
+        vmm_supported = False
+    if not vmm_supported:
+        pytest.skip("TensorPlay build does not expose CUDA VMMArena")
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    _write_tiny_checkpoint(first)
+    _write_tiny_checkpoint(second, bump=1.0)
+    engine = Engine(
+        replace(_config(first), weight_vmm=True, kv_vmm=True)
+    )
+    try:
+        assert engine.weight_arena is not None
+        assert engine.cache_manager.uses_vmm
+        tokens = tuple(range(1, 34))
+        engine.cache_manager.admit_with_prefix("warm", tokens)
+        engine.cache_manager.ensure_tokens("warm", 32)
+        engine.cache_manager.publish_prefix(
+            "warm", tokens, cached_tokens=32
+        )
+        engine.cache_manager.release("warm")
+        assert engine.cache_manager.reclaimable_pages == 2
+        assert engine.cache.is_vmm_mapped
+        kv_pointer = engine.cache.key.data_ptr()
+        weight_pointers = {
+            name: parameter.data_ptr()
+            for name, parameter in engine.model.named_parameters()
+        }
+        before = parameter_digest(engine.model).digest
+        result = engine.update_weights(str(second))
+        assert result["kv_vmm_unmapped"] is True
+        assert result["kv_pages_invalidated"] == 2
+        assert result["digest"] != before
+        assert not engine.cache.is_vmm_mapped
+        assert engine.cache.vmm_mapped_bytes == 0
+        assert engine.cache.key.data_ptr() == kv_pointer
+        assert engine.weight_arena.mapped_bytes > 0
+        assert {
+            name: parameter.data_ptr()
+            for name, parameter in engine.model.named_parameters()
+        } == weight_pointers
+
+        admission = engine.cache_manager.admit_with_prefix("next", tokens)
+        assert admission.cached_tokens == 0
+        assert engine.cache.is_vmm_mapped
+        assert engine.cache.key.data_ptr() == kv_pointer
+        engine.cache_manager.release("next")
+        engine.cache_manager.assert_integrity()
+    finally:
+        engine.tp_group.close()
