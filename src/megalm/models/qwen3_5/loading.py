@@ -72,8 +72,12 @@ def load_qwen35_weights(
         )
         loaded.add(target_name)
 
+    sharder = getattr(model, "_sharder", None)
+
     @tensorplay.no_grad()
     def consume(source_name: str, tensor: tensorplay.Tensor) -> None:
+        if sharder is not None:
+            tensor = sharder.shard(source_name, tensor)
         if source_name.startswith("mtp."):
             if model.mtp is None:
                 return

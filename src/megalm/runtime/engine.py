@@ -81,7 +81,10 @@ from megalm.models.gemma4.processors import (
     Gemma4ImageProcessor,
 )
 from megalm.observability import log_event
-from megalm.planning import build_execution_plan
+from megalm.planning import (
+    build_execution_plan,
+    estimate_collective_workspace_bytes,
+)
 from megalm.providers.registry import (
     DEFAULT_REGISTRY as HARDWARE_PROVIDERS,
     ProviderEvidence,
@@ -148,6 +151,7 @@ from megalm.runtime.vision_pipeline import (
 from megalm.runtime.weight_arena import (
     VMMWeightAllocator,
     WeightArenaError,
+    adopt_parameters_into_arena,
     use_weight_allocator,
 )
 from megalm.runtime.weight_identity import (
@@ -1314,6 +1318,9 @@ class Engine:
                 tp_rank=config.tp_rank,
                 collective=self.tp_group,
             )
+            self.weight_adopted_parameters = adopt_parameters_into_arena(
+                self.model, self.weight_arena
+            )
         if self.model_spec.short_convolution is not None:
             self.model.num_state_slots = max(
                 self.model.num_state_slots, config.max_num_sequences
@@ -1498,7 +1505,16 @@ class Engine:
         workspace_bytes = self.model.configure_moe_workspace(
             config.max_num_batched_tokens
         )
-        if workspace_bytes != self.plan_draft.estimated_workspace_bytes:
+        collective_workspace_bytes = estimate_collective_workspace_bytes(
+            self.model_spec,
+            self.topology,
+            dtype=config.dtype,
+            max_batched_tokens=config.max_num_batched_tokens,
+        )
+        if (
+            workspace_bytes + collective_workspace_bytes
+            != self.plan_draft.estimated_workspace_bytes
+        ):
             raise EngineError("allocated MoE workspace differs from the PlanDraft")
         runtime_reserve_bytes = max(
             config.min_runtime_memory_bytes,
@@ -1506,7 +1522,10 @@ class Engine:
             - int(initial_free_bytes * config.gpu_memory_utilization),
         )
         cache_budget_bytes = (
-            free_after_weights_bytes - workspace_bytes - runtime_reserve_bytes
+            free_after_weights_bytes
+            - workspace_bytes
+            - collective_workspace_bytes
+            - runtime_reserve_bytes
         )
         fixed_state_bytes = estimate_gdn_state_bytes(
             self.model_spec,
@@ -1514,6 +1533,7 @@ class Engine:
                 config.max_num_sequences * (2 if self._transactional_gdn else 1)
             ),
             dtype=dtype,
+            tensor_parallel=config.tensor_parallel,
         )
         vision_cache_capacity_bytes = (
             config.vision_cache_bytes if self.image_processor is not None else 0
@@ -1654,8 +1674,29 @@ class Engine:
             assert first_gdn is not None
             if any(spec != first_gdn for spec in gdn_specs):
                 raise EngineError("one Replica requires a uniform GDN state geometry")
-            key_width = first_gdn.num_key_heads * first_gdn.key_head_dim
-            value_width = first_gdn.num_value_heads * first_gdn.value_head_dim
+            key_heads = int(
+                getattr(
+                    self.model,
+                    "cache_gdn_num_key_heads",
+                    first_gdn.num_key_heads,
+                )
+            )
+            value_heads = int(
+                getattr(
+                    self.model,
+                    "cache_gdn_num_value_heads",
+                    first_gdn.num_value_heads,
+                )
+            )
+            if (
+                int(first_gdn.num_key_heads) % key_heads
+                or int(first_gdn.num_value_heads) % value_heads
+            ):
+                raise EngineError(
+                    "model GDN head geometry is not a valid shard of the plan"
+                )
+            key_width = key_heads * first_gdn.key_head_dim
+            value_width = value_heads * first_gdn.value_head_dim
             gdn_cache = GDNStateCache(
                 layer_indices=self._gdn_layers,
                 num_slots=(
@@ -1663,7 +1704,7 @@ class Engine:
                 ),
                 conv_width=2 * key_width + value_width,
                 conv_kernel_dim=first_gdn.conv_kernel_dim,
-                num_value_heads=first_gdn.num_value_heads,
+                num_value_heads=value_heads,
                 key_head_dim=first_gdn.key_head_dim,
                 value_head_dim=first_gdn.value_head_dim,
                 dtype=dtype,
@@ -3005,7 +3046,14 @@ class Engine:
         if not loaded_path.exists():
             raise EngineError(f"weight path does not exist: {path}")
         started_ns = time.perf_counter_ns()
-        before_digest = parameter_digest(self.model).digest
+        local_before = parameter_digest(self.model)
+        if self.tp_group.enabled:
+            before_rank_digests = self.tp_group.all_gather_object(
+                local_before.digest
+            )
+            before_digest = combine_tp_digests(before_rank_digests)
+        else:
+            before_digest = local_before.digest
         report = self.model.load_weights(loaded_path)
         local = parameter_digest(self.model)
         if self.tp_group.enabled:

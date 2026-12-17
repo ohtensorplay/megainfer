@@ -92,10 +92,11 @@ def load_native_model(
         "gemma4_unified",
         "gemma4_text",
         "gemma4_unified_text",
+        "qwen3_5",
     }:
         raise NativeModelError(
             f"TP>1 is not implemented for model_type={model_type!r}; "
-            "only generic dense causal LMs are supported"
+            "only generic dense causal LMs and dense Qwen3.5 are supported"
         )
     if model_type in {
         "gemma4",
@@ -138,6 +139,9 @@ def load_native_model(
             kernel_policy=kernel_policy,
             kernel_bindings=kernel_bindings,
             enable_mtp=enable_mtp,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            collective=collective,
         )
     if model_type == "oxr":
         return OXRForConditionalGeneration.from_pretrained(

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+from typing import Callable
 
 import tensorplay
 import tensorplay.nn as nn
@@ -17,8 +19,18 @@ from megalm.models.qwen3_5.loading import load_qwen35_weights
 from megalm.models.qwen3_5.moe import Qwen35SparseMoeBlock
 from megalm.models.qwen3_5.mtp import Qwen35MultiTokenPredictor
 from megalm.models.qwen3_5.norms import OffsetRMSNorm, frozen_parameter
+from megalm.models.qwen3_5.tp import (
+    Qwen35ShardGeometry,
+    Qwen35TPSharder,
+    noop_all_reduce,
+)
 from megalm.models.qwen3_5.vision import Qwen35VisionTransformer
 from megalm.runtime.batch import ExecutionBatch
+from megalm.runtime.collectives import (
+    CollectiveGroup,
+    NOOP_COLLECTIVE,
+    bind_all_reduce,
+)
 from megalm.runtime.hybrid_cache import HybridCache
 
 
@@ -30,9 +42,11 @@ class Qwen35TextModel(nn.Module):
         device: tensorplay.device,
         dtype: tensorplay.dtype,
         kernel_bindings: KernelBindings,
+        all_reduce: Callable[[tensorplay.Tensor], None] | None = None,
     ) -> None:
         super().__init__()
         self.config = config
+        reduce = noop_all_reduce if all_reduce is None else all_reduce
         self.embed_tokens = nn.Embedding(
             config.vocab_size,
             config.hidden_size,
@@ -50,6 +64,7 @@ class Qwen35TextModel(nn.Module):
                     device=device,
                     dtype=dtype,
                     kernel_bindings=kernel_bindings,
+                    all_reduce=reduce,
                 )
                 for layer_index in range(config.num_hidden_layers)
             ]
@@ -107,6 +122,7 @@ class Qwen35Model(nn.Module):
         device: tensorplay.device,
         dtype: tensorplay.dtype,
         kernel_bindings: KernelBindings,
+        all_reduce: Callable[[tensorplay.Tensor], None] | None = None,
     ) -> None:
         super().__init__()
         self.visual = Qwen35VisionTransformer(
@@ -119,6 +135,7 @@ class Qwen35Model(nn.Module):
             device=device,
             dtype=dtype,
             kernel_bindings=kernel_bindings,
+            all_reduce=all_reduce,
         )
 
 
@@ -136,16 +153,75 @@ class Qwen35ForConditionalGeneration(MTPTargetMixin, nn.Module):
         kernel_policy: KernelPolicy,
         kernel_bindings: KernelBindings | None = None,
         enable_mtp: bool = False,
+        tp_size: int = 1,
+        tp_rank: int = 0,
+        collective: CollectiveGroup | None = None,
     ) -> None:
         super().__init__()
         if enable_mtp and config.text_config.is_moe:
             raise NotImplementedError(
                 "native MTP is available only for dense Qwen3.5 checkpoints"
             )
+        if tp_size < 1 or not 0 <= tp_rank < tp_size:
+            raise ValueError("invalid tensor-parallel rank or size")
+        if tp_size > 1:
+            if config.text_config.is_moe:
+                raise NotImplementedError(
+                    "TP>1 is not supported for Qwen3.5-MoE checkpoints"
+                )
+            if enable_mtp:
+                raise NotImplementedError(
+                    "TP>1 is not supported with Qwen3.5 MTP"
+                )
+        self.full_config = config
+        text_config = config.text_config
+        self.tp_size = tp_size
+        self.tp_rank = tp_rank
+        self._collective = (
+            collective if collective is not None else NOOP_COLLECTIVE
+        )
+        self._all_reduce = bind_all_reduce(self._collective)
+        self._sharder = Qwen35TPSharder(
+            Qwen35ShardGeometry(
+                hidden_size=text_config.hidden_size,
+                num_attention_heads=text_config.num_attention_heads,
+                num_key_value_heads=text_config.num_key_value_heads,
+                head_dim=text_config.head_dim,
+                intermediate_size=text_config.intermediate_size,
+                linear_num_key_heads=text_config.linear_num_key_heads,
+                linear_key_head_dim=text_config.linear_key_head_dim,
+                linear_num_value_heads=text_config.linear_num_value_heads,
+                linear_value_head_dim=text_config.linear_value_head_dim,
+                vocab_size=config.vocab_size,
+            ),
+            tp_size,
+            tp_rank,
+            shard_lm_head=not config.tie_word_embeddings,
+        )
+        if tp_size > 1:
+            text_config = replace(
+                text_config,
+                num_attention_heads=text_config.num_attention_heads // tp_size,
+                num_key_value_heads=(
+                    text_config.num_key_value_heads // tp_size
+                ),
+                intermediate_size=text_config.intermediate_size // tp_size,
+                linear_num_key_heads=(
+                    text_config.linear_num_key_heads // tp_size
+                ),
+                linear_num_value_heads=(
+                    text_config.linear_num_value_heads // tp_size
+                ),
+            )
+            config = replace(config, text_config=text_config)
         self.config = config
         self.device = tensorplay.device(device)
         self.dtype = dtype
         self.kernel_policy = kernel_policy
+        self.cache_num_kv_heads = text_config.num_key_value_heads
+        self.cache_head_dim = text_config.head_dim
+        self.cache_gdn_num_key_heads = text_config.linear_num_key_heads
+        self.cache_gdn_num_value_heads = text_config.linear_num_value_heads
         if kernel_bindings is None:
             kernel_bindings = bind_kernel_plan(
                 kernel_policy,
@@ -159,6 +235,7 @@ class Qwen35ForConditionalGeneration(MTPTargetMixin, nn.Module):
             device=self.device,
             dtype=dtype,
             kernel_bindings=kernel_bindings,
+            all_reduce=self._all_reduce,
         )
         self.mtp = (
             Qwen35MultiTokenPredictor(
@@ -173,12 +250,18 @@ class Qwen35ForConditionalGeneration(MTPTargetMixin, nn.Module):
             else None
         )
         self._init_mtp_state(dtype=dtype, device=self.device)
+        self._shard_lm_head = tp_size > 1 and not config.tie_word_embeddings
         if config.tie_word_embeddings:
             self.register_parameter("lm_head_weight", None)
             self.lm_head_weight = None
         else:
+            lm_head_rows = (
+                config.vocab_size // tp_size
+                if self._shard_lm_head
+                else config.vocab_size
+            )
             self.lm_head_weight = frozen_parameter(
-                (config.vocab_size, config.text_config.hidden_size),
+                (lm_head_rows, config.text_config.hidden_size),
                 device=self.device,
                 dtype=dtype,
             )
@@ -193,6 +276,9 @@ class Qwen35ForConditionalGeneration(MTPTargetMixin, nn.Module):
         kernel_policy: KernelPolicy,
         kernel_bindings: KernelBindings | None = None,
         enable_mtp: bool = False,
+        tp_size: int = 1,
+        tp_rank: int = 0,
+        collective: CollectiveGroup | None = None,
     ) -> tuple[Qwen35ForConditionalGeneration, WeightLoadReport]:
         config = Qwen35Config.from_path(model_path)
         model = cls(
@@ -202,10 +288,16 @@ class Qwen35ForConditionalGeneration(MTPTargetMixin, nn.Module):
             kernel_policy=kernel_policy,
             kernel_bindings=kernel_bindings,
             enable_mtp=enable_mtp,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            collective=collective,
         )
         report = load_qwen35_weights(model, model_path)
         model.eval()
         return model, report
+
+    def load_weights(self, model_path: str | Path) -> WeightLoadReport:
+        return load_qwen35_weights(self, model_path)
 
     def forward(
         self,
@@ -239,9 +331,14 @@ class Qwen35ForConditionalGeneration(MTPTargetMixin, nn.Module):
     ) -> tensorplay.Tensor:
         lm_head = self.lm_head()
         if batch.all_decode:
-            return F.linear(hidden_states, lm_head)
+            logits = F.linear(hidden_states, lm_head)
+            if self._shard_lm_head:
+                self._all_reduce(logits)
+            return logits
         indices = batch.sample_indices.clamp_min(0).long()
         logits = F.linear(hidden_states.index_select(0, indices), lm_head)
+        if self._shard_lm_head:
+            self._all_reduce(logits)
         return tensorplay.where(
             (batch.sample_indices >= 0)[:, None],
             logits,

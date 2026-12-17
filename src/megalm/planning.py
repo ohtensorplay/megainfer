@@ -869,21 +869,13 @@ def build_execution_plan(
     tensor_parallel = topology.tensor_parallel
     per_rank_weights = -(-resident_model_bytes // tensor_parallel)
     per_rank_cache = cache_bytes // tensor_parallel
-    collective_workspace_bytes = 0
+    collective_workspace_bytes = estimate_collective_workspace_bytes(
+        model_spec,
+        topology,
+        dtype=dtype,
+        max_batched_tokens=max_batched_tokens,
+    )
     if tensor_parallel > 1:
-        first_attention = next(
-            layer
-            for layer in model_spec.layers
-            if layer.attention is AttentionKind.FULL
-        )
-        hidden_size = first_attention.head_dim * first_attention.num_attention_heads
-        message_bytes = (
-            hidden_size
-            * max_batched_tokens
-            * _DTYPE_BYTES.get(dtype, 4)
-        )
-        # Send and receive staging buffers for one in-flight all-reduce.
-        collective_workspace_bytes = 2 * message_bytes
         committed = (
             per_rank_weights
             + graph_bytes
@@ -993,6 +985,32 @@ def build_execution_plan(
     )
 
 
+def estimate_collective_workspace_bytes(
+    model_spec: ModelSpec,
+    topology: TopologySpec,
+    *,
+    dtype: str,
+    max_batched_tokens: int,
+) -> int:
+    """Return the planned send/receive staging budget for one TP all-reduce."""
+
+    if topology.tensor_parallel <= 1:
+        return 0
+    first_attention = next(
+        layer
+        for layer in model_spec.layers
+        if layer.attention is AttentionKind.FULL
+    )
+    hidden_size = first_attention.head_dim * first_attention.num_attention_heads
+    message_bytes = (
+        hidden_size
+        * max_batched_tokens
+        * _DTYPE_BYTES.get(dtype, 4)
+    )
+    # Send and receive staging buffers for one in-flight all-reduce.
+    return 2 * message_bytes
+
+
 def _validate_tensor_parallel(
     model_spec: ModelSpec,
     tensor_parallel: int,
@@ -1009,7 +1027,8 @@ def _validate_tensor_parallel(
     """
     if tensor_parallel <= 0:
         raise PlanContractError("tensor parallel degree must be positive")
-    if gdn_layers:
+    qwen35_dense = model_spec.model_type == "qwen3_5"
+    if gdn_layers and not qwen35_dense:
         raise PlanContractError(
             "Gated DeltaNet layers do not support tensor parallelism yet"
         )
@@ -1017,7 +1036,7 @@ def _validate_tensor_parallel(
         raise PlanContractError(
             "MoE layers do not support tensor parallelism yet"
         )
-    if model_spec.vision is not None:
+    if model_spec.vision is not None and not qwen35_dense:
         raise PlanContractError(
             "vision towers do not support tensor parallelism yet"
         )
@@ -1038,6 +1057,20 @@ def _validate_tensor_parallel(
                 f"{layer.intermediate_size} does not divide by "
                 f"TP={tensor_parallel}"
             )
+        gdn = layer.gated_delta_net
+        if gdn is not None and (
+            gdn.num_key_heads % tensor_parallel
+            or gdn.num_value_heads % tensor_parallel
+        ):
+            raise PlanContractError(
+                f"layer {layer.index}: GDN heads do not divide by "
+                f"TP={tensor_parallel}"
+            )
+    if model_spec.vocab_size % tensor_parallel:
+        raise PlanContractError(
+            f"vocabulary size {model_spec.vocab_size} does not divide by "
+            f"TP={tensor_parallel}"
+        )
 
 
 def _decode_backend(

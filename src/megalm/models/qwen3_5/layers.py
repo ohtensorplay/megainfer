@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Callable
+
 import tensorplay
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
@@ -10,6 +12,7 @@ from megalm.models.qwen3_5.config import Qwen35TextConfig
 from megalm.models.qwen3_5.gdn import Qwen35GatedDeltaNet
 from megalm.models.qwen3_5.moe import Qwen35SparseMoeBlock
 from megalm.models.qwen3_5.norms import OffsetRMSNorm, frozen_parameter
+from megalm.models.qwen3_5.tp import noop_all_reduce
 from megalm.runtime.batch import ExecutionBatch
 from megalm.runtime.hybrid_cache import HybridCache
 
@@ -22,6 +25,7 @@ class PackedDenseMLP(nn.Module):
         device: tensorplay.device,
         dtype: tensorplay.dtype,
         kernel_bindings: KernelBindings,
+        all_reduce: Callable[[tensorplay.Tensor], None] | None = None,
     ) -> None:
         super().__init__()
         self.gate_up_weight = frozen_parameter(
@@ -35,13 +39,18 @@ class PackedDenseMLP(nn.Module):
             dtype=dtype,
         )
         self._silu_and_mul = kernel_bindings.core.silu_and_mul
+        self._all_reduce = (
+            noop_all_reduce if all_reduce is None else all_reduce
+        )
 
     def forward(self, hidden_states: tensorplay.Tensor) -> tensorplay.Tensor:
         gate_up = F.linear(hidden_states, self.gate_up_weight)
-        return F.linear(
+        output = F.linear(
             self._silu_and_mul(gate_up),
             self.down_proj_weight,
         )
+        self._all_reduce(output)
+        return output
 
 
 class Qwen35DecoderLayer(nn.Module):
@@ -55,8 +64,10 @@ class Qwen35DecoderLayer(nn.Module):
         dtype: tensorplay.dtype,
         kernel_bindings: KernelBindings,
         layer_type: str | None = None,
+        all_reduce: Callable[[tensorplay.Tensor], None] | None = None,
     ) -> None:
         super().__init__()
+        reduce = noop_all_reduce if all_reduce is None else all_reduce
         layer_type = (
             config.layer_types[layer_index]
             if layer_type is None
@@ -75,6 +86,7 @@ class Qwen35DecoderLayer(nn.Module):
                 device=device,
                 dtype=dtype,
                 kernel_bindings=kernel_bindings,
+                all_reduce=reduce,
             )
         else:
             self.linear_attn = Qwen35GatedDeltaNet(
@@ -83,6 +95,7 @@ class Qwen35DecoderLayer(nn.Module):
                 device=device,
                 dtype=dtype,
                 kernel_bindings=kernel_bindings,
+                all_reduce=reduce,
             )
         self.mlp: PackedDenseMLP | Qwen35SparseMoeBlock
         if config.is_moe:
@@ -98,6 +111,7 @@ class Qwen35DecoderLayer(nn.Module):
                 device=device,
                 dtype=dtype,
                 kernel_bindings=kernel_bindings,
+                all_reduce=reduce,
             )
         self.input_layernorm = OffsetRMSNorm(
             config.hidden_size,
