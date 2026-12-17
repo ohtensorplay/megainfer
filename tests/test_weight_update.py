@@ -196,6 +196,16 @@ def test_engine_update_weights_combines_tp_rank_digests(tmp_path, monkeypatch):
 
     rank0, model0 = make_engine(1.0, 0.5)
     rank1, model1 = make_engine(10.0, 0.25)
+    initial_local0 = parameter_digest(
+        _NamedParamsModel(
+            {"weight": tensorplay.tensor([1.0], dtype=tensorplay.float32)}
+        )
+    ).digest
+    initial_local1 = parameter_digest(
+        _NamedParamsModel(
+            {"weight": tensorplay.tensor([10.0], dtype=tensorplay.float32)}
+        )
+    ).digest
     expected_local0 = parameter_digest(
         _NamedParamsModel(
             {"weight": tensorplay.tensor([1.5], dtype=tensorplay.float32)}
@@ -206,20 +216,28 @@ def test_engine_update_weights_combines_tp_rank_digests(tmp_path, monkeypatch):
             {"weight": tensorplay.tensor([10.25], dtype=tensorplay.float32)}
         )
     ).digest
+    before_locals = {initial_local0, initial_local1}
+    after_locals = {expected_local0, expected_local1}
 
-    gathering = RecordingCollectiveGroup(
-        rank=0,
-        world_size=2,
-        gather=lambda value, rank: [expected_local0, expected_local1],
-    )
+    def gather(value, rank):
+        if value in before_locals:
+            return [initial_local0, initial_local1]
+        if value in after_locals:
+            return [expected_local0, expected_local1]
+        raise AssertionError(f"unexpected local digest {value!r}")
+
+    gathering = RecordingCollectiveGroup(rank=0, world_size=2, gather=gather)
     rank0.tp_group = gathering
     rank1.tp_group = gathering
 
     result0 = Engine.update_weights(rank0, str(checkpoint))
     result1 = Engine.update_weights(rank1, str(checkpoint))
+    expected_before = combine_tp_digests([initial_local0, initial_local1])
     expected_combined = combine_tp_digests([expected_local0, expected_local1])
     assert result0["digest"] == result1["digest"] == expected_combined
+    assert result0["before_digest"] == result1["before_digest"] == expected_before
     assert expected_combined not in (expected_local0, expected_local1)
+    assert expected_combined != expected_before
     assert rank0.weight_digest == rank1.weight_digest == expected_combined
     assert rank0.weight_version == rank1.weight_version == 1
     assert rank0.scheduler.cache_namespace == f"weights:{expected_combined}"

@@ -227,6 +227,7 @@ def build_plan_draft(
         model_spec,
         num_slots=workload.max_batch_size,
         dtype=tensorplay_dtype,
+        tensor_parallel=topology.tensor_parallel,
     )
     provisional = build_execution_plan(
         model_spec=model_spec,
@@ -388,11 +389,14 @@ def estimate_gdn_state_bytes(
     *,
     num_slots: int,
     dtype: tensorplay.dtype,
+    tensor_parallel: int = 1,
 ) -> int:
     """Return the fixed-address conv and FP32 recurrent arenas."""
 
     if num_slots <= 0:
         raise PlanContractError("GDN state slots must be positive")
+    if tensor_parallel <= 0:
+        raise PlanContractError("tensor parallel degree must be positive")
     element_size = tensorplay.empty((), dtype=dtype).element_size()
     total = 0
     for layer in model_spec.layers:
@@ -403,8 +407,20 @@ def estimate_gdn_state_bytes(
             raise PlanContractError(
                 f"GDN layer {layer.index} has no recurrent geometry"
             )
-        key_width = spec.num_key_heads * spec.key_head_dim
-        value_width = spec.num_value_heads * spec.value_head_dim
+        if (
+            spec.num_key_heads % tensor_parallel
+            or spec.num_value_heads % tensor_parallel
+        ):
+            raise PlanContractError(
+                f"GDN layer {layer.index} heads do not divide by "
+                f"TP={tensor_parallel}"
+            )
+        key_width = (
+            spec.num_key_heads // tensor_parallel
+        ) * spec.key_head_dim
+        value_width = (
+            spec.num_value_heads // tensor_parallel
+        ) * spec.value_head_dim
         conv_width = 2 * key_width + value_width
         total += (
             num_slots
@@ -414,7 +430,7 @@ def estimate_gdn_state_bytes(
         )
         total += (
             num_slots
-            * spec.num_value_heads
+            * (spec.num_value_heads // tensor_parallel)
             * spec.key_head_dim
             * spec.value_head_dim
             * tensorplay.empty((), dtype=tensorplay.float32).element_size()

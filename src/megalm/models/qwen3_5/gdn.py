@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Callable
+
 import tensorplay
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
@@ -8,6 +10,7 @@ from megalm.kernels.bindings import KernelBindings
 from megalm.models.qwen3_5.config import Qwen35TextConfig
 from megalm.models.components.parameters import allocated_tensor
 from megalm.models.qwen3_5.norms import GatedRMSNorm, frozen_parameter
+from megalm.models.qwen3_5.tp import noop_all_reduce
 from megalm.runtime.batch import ExecutionBatch
 from megalm.runtime.hybrid_cache import HybridCache
 
@@ -23,8 +26,12 @@ class Qwen35GatedDeltaNet(nn.Module):
         device: tensorplay.device,
         dtype: tensorplay.dtype,
         kernel_bindings: KernelBindings,
+        all_reduce: Callable[[tensorplay.Tensor], None] | None = None,
     ) -> None:
         super().__init__()
+        self._all_reduce = (
+            noop_all_reduce if all_reduce is None else all_reduce
+        )
         self.layer_index = layer_index
         self.hidden_size = config.hidden_size
         self.num_key_heads = config.linear_num_key_heads
@@ -205,7 +212,9 @@ class Qwen35GatedDeltaNet(nn.Module):
                 core,
                 z.reshape(-1, self.value_head_dim),
             ).reshape(hidden_states.shape[0], self.value_width)
-        return F.linear(gated, self.out_proj_weight)
+        output = F.linear(gated, self.out_proj_weight)
+        self._all_reduce(output)
+        return output
 
     def _decode_triton(
         self,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from typing import Callable
 
 import tensorplay
 import tensorplay.nn as nn
@@ -13,6 +14,7 @@ from megalm.kernels.fallback import (
 )
 from megalm.models.qwen3_5.config import Qwen35TextConfig
 from megalm.models.qwen3_5.norms import OffsetRMSNorm, frozen_parameter
+from megalm.models.qwen3_5.tp import noop_all_reduce
 from megalm.runtime.batch import BatchPhase, ExecutionBatch
 from megalm.runtime.hybrid_cache import HybridCache
 from megalm.runtime.kv_quant import (
@@ -149,8 +151,12 @@ class Qwen35Attention(nn.Module):
         device: tensorplay.device,
         dtype: tensorplay.dtype,
         kernel_bindings: KernelBindings,
+        all_reduce: Callable[[tensorplay.Tensor], None] | None = None,
     ) -> None:
         super().__init__()
+        self._all_reduce = (
+            noop_all_reduce if all_reduce is None else all_reduce
+        )
         self.layer_index = layer_index
         self.num_query_heads = config.num_attention_heads
         self.num_kv_heads = config.num_key_value_heads
@@ -286,10 +292,12 @@ class Qwen35Attention(nn.Module):
                 batch,
             )
         attended = attended * tensorplay.sigmoid(gate)
-        return F.linear(
+        output = F.linear(
             attended.reshape(hidden_states.shape[0], self.query_width),
             self.o_proj_weight,
         )
+        self._all_reduce(output)
+        return output
 
     def _mixed_attention_triton(
         self,

@@ -6,6 +6,7 @@ import tensorplay
 from megalm.runtime.weight_arena import (
     VMMWeightAllocator,
     WeightArenaError,
+    adopt_parameters_into_arena,
     allocated_parameter,
     allocated_tensor,
     use_weight_allocator,
@@ -142,3 +143,67 @@ def test_shared_vmm_arena_hosts_weights_and_kv_regions_independently() -> None:
     assert allocator.map() is True
     weight.copy_(expected)
     assert tensorplay.equal(weight.cpu(), expected)
+
+
+def test_adopt_parameters_into_arena_preserves_values_and_identity() -> None:
+    import tensorplay.nn as nn
+
+    class Tiny(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(16, 8, device="cuda:0")
+            self.proj = nn.Linear(8, 4, device="cuda:0")
+            # Two slots may share one parameter object (e.g. tied weights).
+            self.alias = self.proj.weight
+
+    probe = tensorplay.cuda.VMMArena(0, 4)
+    chunk = int(probe.chunk_size)
+    del probe
+    allocator = VMMWeightAllocator("cuda:0", 2 * chunk)
+    model = Tiny()
+    with tensorplay.no_grad():
+        model.embed.weight.copy_(
+            tensorplay.arange(
+                128, dtype=tensorplay.float32, device="cuda:0"
+            ).reshape(16, 8)
+        )
+        model.proj.weight.copy_(
+            tensorplay.arange(
+                32, dtype=tensorplay.float32, device="cuda:0"
+            ).reshape(4, 8)
+        )
+    old_embed = model.embed.weight.detach().cpu().clone()
+    old_proj = model.proj.weight.detach().cpu().clone()
+    old_alias = model.alias
+    assert not allocator.contains(model.embed.weight)
+    assert not allocator.contains(model.proj.weight)
+
+    # Embedding weight, Linear weight, and Linear bias are distinct
+    # parameters; the tied alias must share the adopted projection weight.
+    adopted = adopt_parameters_into_arena(model, allocator)
+    assert adopted == 3
+    assert allocator.tensor_count == 3
+    assert model.embed.weight is not old_alias
+    assert model.alias is model.proj.weight
+    assert model.proj.weight is not old_alias
+    assert allocator.contains(model.embed.weight)
+    assert allocator.contains(model.proj.weight)
+    assert allocator.contains(model.proj.bias)
+    assert tensorplay.equal(model.embed.weight.cpu(), old_embed)
+    assert tensorplay.equal(model.proj.weight.cpu(), old_proj)
+
+    pointers = {
+        name: parameter.data_ptr()
+        for name, parameter in model.named_parameters()
+    }
+    assert adopt_parameters_into_arena(model, allocator) == 0
+    assert {
+        name: parameter.data_ptr()
+        for name, parameter in model.named_parameters()
+    } == pointers
+    assert allocator.unmap() is True
+    assert allocator.map() is True
+    assert {
+        name: parameter.data_ptr()
+        for name, parameter in model.named_parameters()
+    } == pointers

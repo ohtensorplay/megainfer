@@ -221,9 +221,58 @@ def allocated_parameter(
     )
 
 
+def adopt_parameters_into_arena(
+    model: nn.Module,
+    allocator: VMMWeightAllocator | None,
+) -> int:
+    """Move any parameter created outside the allocator scope into the arena.
+
+    Module constructors such as ``nn.Linear``, ``nn.Embedding`` and the vision
+    tower allocate their parameters through the ordinary device allocator.
+    Re-allocate those tensors inside the arena after construction, copy their
+    loaded values once, and rebind every module slot while preserving shared
+    parameter identity.  Parameters already backed by the arena (including
+    views into an arena allocation) are left untouched.
+    """
+
+    if allocator is None:
+        return 0
+    replacements: dict[int, nn.Parameter] = {}
+    pending: list[tuple[nn.Module, str, nn.Parameter]] = []
+    for module in model.modules():
+        parameters = getattr(module, "_parameters", None)
+        if not parameters:
+            continue
+        for name, parameter in parameters.items():
+            if parameter is None or allocator.contains(parameter):
+                continue
+            if not allocator.matches_device(parameter.device):
+                raise WeightArenaError(
+                    "cannot adopt a parameter on a different CUDA device"
+                )
+            replacement = replacements.get(id(parameter))
+            if replacement is None:
+                storage = allocator.empty(
+                    tuple(int(dim) for dim in parameter.shape),
+                    parameter.dtype,
+                )
+                with tensorplay.no_grad():
+                    storage.copy_(parameter.detach())
+                replacement = nn.Parameter(
+                    storage,
+                    requires_grad=parameter.requires_grad,
+                )
+                replacements[id(parameter)] = replacement
+            pending.append((module, name, replacement))
+    for module, name, replacement in pending:
+        module._parameters[name] = replacement
+    return len(replacements)
+
+
 __all__ = [
     "VMMWeightAllocator",
     "WeightArenaError",
+    "adopt_parameters_into_arena",
     "allocated_parameter",
     "allocated_tensor",
     "current_weight_allocator",
