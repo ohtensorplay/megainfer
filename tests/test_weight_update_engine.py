@@ -217,3 +217,43 @@ def test_engine_vmm_kv_cache_configures_manager_and_remaps(tmp_path):
         engine.cache_manager.assert_integrity()
     finally:
         engine.tp_group.close()
+
+
+def test_engine_vmm_weight_arena_keeps_parameters_stable_across_update(tmp_path):
+    try:
+        from tensorplay.cuda import _lcuda
+
+        vmm_supported = hasattr(_lcuda, "_VMMArena")
+    except Exception:
+        vmm_supported = False
+    if not vmm_supported:
+        pytest.skip("TensorPlay build does not expose CUDA VMMArena")
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    _write_tiny_checkpoint(first)
+    _write_tiny_checkpoint(second, bump=1.0)
+    engine = Engine(replace(_config(first), weight_vmm=True))
+    try:
+        arena = engine.weight_arena
+        assert arena is not None
+        assert arena.region_name == "weights"
+        params = list(engine.model.named_parameters())
+        assert params
+        assert all(arena.contains(parameter) for _, parameter in params)
+        assert arena.tensor_count >= len(params)
+        pointers = {
+            name: parameter.data_ptr() for name, parameter in params
+        }
+        before = parameter_digest(engine.model).digest
+        result = engine.update_weights(str(second))
+        updated = list(engine.model.named_parameters())
+        assert {
+            name: parameter.data_ptr() for name, parameter in updated
+        } == pointers
+        assert all(arena.contains(parameter) for _, parameter in updated)
+        assert result["digest"] != before
+        assert result["before_digest"] == before
+        assert engine.weight_version == 1
+        assert engine.weight_digest == result["digest"]
+    finally:
+        engine.tp_group.close()

@@ -3,6 +3,8 @@ from __future__ import annotations
 import tensorplay
 import tensorplay.nn as nn
 
+from megalm.runtime.weight_arena import allocated_parameter, allocated_tensor
+
 
 def frozen_parameter(
     shape: tuple[int, ...],
@@ -10,10 +12,12 @@ def frozen_parameter(
     device: tensorplay.device,
     dtype: tensorplay.dtype,
 ) -> nn.Parameter:
-    return nn.Parameter(
-        tensorplay.empty(shape, device=device, dtype=dtype),
+    return allocated_parameter(
+        shape,
+        device=device,
+        dtype=dtype,
         requires_grad=False,
     )
 
 
-__all__ = ["frozen_parameter"]
+__all__ = ["allocated_parameter", "allocated_tensor", "frozen_parameter"]

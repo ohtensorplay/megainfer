@@ -19,6 +19,7 @@ from megalm.kernels.ops import (
     routed_moe_tensorcore,
 )
 from megalm.loading import SafetensorsSource, WeightLoadReport
+from megalm.models.components.parameters import allocated_parameter
 from megalm.runtime.batch import BatchPhase, ExecutionBatch
 from megalm.runtime.cache import PagedKVCache
 from megalm.kernels.fallback import dequantize_cache_to_dtype
@@ -170,10 +171,7 @@ def _parameter(
     device: tensorplay.device,
     dtype: tensorplay.dtype,
 ) -> nn.Parameter:
-    return nn.Parameter(
-        tensorplay.empty(shape, device=device, dtype=dtype),
-        requires_grad=False,
-    )
+    return allocated_parameter(shape, device=device, dtype=dtype)
 
 
 class WeightOnlyLinear(nn.Module):

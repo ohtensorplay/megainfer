@@ -140,6 +140,11 @@ from megalm.runtime.vision_pipeline import (
     ResolvedVideos,
     VisionPipeline,
 )
+from megalm.runtime.weight_arena import (
+    VMMWeightAllocator,
+    WeightArenaError,
+    use_weight_allocator,
+)
 from megalm.runtime.weight_identity import (
     combine_tp_digests,
     parameter_digest,
@@ -430,6 +435,7 @@ class EngineConfig:
     int4_use_rht: bool = False
     kv_host_cache_bytes: int = 0
     kv_vmm: bool = False
+    weight_vmm: bool = False
     kv_disk_cache_dir: str | None = None
     kv_disk_cache_bytes: int = 0
     kv_disk_read_threads: int = 4
@@ -1262,18 +1268,31 @@ class Engine:
             weight_tensors=len(source.manifest),
         )
         self.tokenizer = ModelTokenizer(config.model_path)
-        self.model, self.weight_report = load_native_model(
-            config.model_path,
-            device=self.device,
-            dtype=dtype,
-            kernel_policy=self.kernel_policy,
-            kernel_bindings=self.kernel_bindings,
-            enable_mtp=config.speculative_mode == "mtp",
-            mtp_model_path=config.speculative_model_path,
-            tp_size=config.tensor_parallel,
-            tp_rank=config.tp_rank,
-            collective=self.tp_group,
-        )
+        self.weight_arena: VMMWeightAllocator | None = None
+        if config.weight_vmm:
+            try:
+                self.weight_arena = VMMWeightAllocator(
+                    self.device,
+                    max(
+                        int(self.plan_draft.estimated_model_bytes) * 2,
+                        64 * 1024**2,
+                    ),
+                )
+            except WeightArenaError as exc:
+                raise EngineError(f"VMM weight arena setup failed: {exc}") from exc
+        with use_weight_allocator(self.weight_arena):
+            self.model, self.weight_report = load_native_model(
+                config.model_path,
+                device=self.device,
+                dtype=dtype,
+                kernel_policy=self.kernel_policy,
+                kernel_bindings=self.kernel_bindings,
+                enable_mtp=config.speculative_mode == "mtp",
+                mtp_model_path=config.speculative_model_path,
+                tp_size=config.tensor_parallel,
+                tp_rank=config.tp_rank,
+                collective=self.tp_group,
+            )
         if self.model_spec.short_convolution is not None:
             self.model.num_state_slots = max(
                 self.model.num_state_slots, config.max_num_sequences

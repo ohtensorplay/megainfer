@@ -32,6 +32,7 @@ from megalm.kernels.bindings import KernelBindings, bind_kernel_plan
 from megalm.kernels.ops import KernelPolicy
 from megalm.kernels.silu_mul import gelu_tanh_and_mul
 from megalm.loading import SafetensorsSource, WeightLoadReport
+from megalm.models.components.parameters import allocated_parameter
 from megalm.models.components.int4_linear import Int4GroupLinear
 from megalm.models.diffusiongemma.config import (
     DECODER_PREFIX,
@@ -57,10 +58,7 @@ def _parameter(
     device: tensorplay.device,
     dtype: tensorplay.dtype,
 ) -> nn.Parameter:
-    return nn.Parameter(
-        tensorplay.empty(shape, device=device, dtype=dtype),
-        requires_grad=False,
-    )
+    return allocated_parameter(shape, device=device, dtype=dtype)
 
 
 def _rms_norm(

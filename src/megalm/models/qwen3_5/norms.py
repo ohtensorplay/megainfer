@@ -5,6 +5,7 @@ import tensorplay.nn as nn
 import tensorplay.nn.functional as F
 
 from megalm.kernels.bindings import KernelBindings
+from megalm.models.components.parameters import allocated_parameter
 
 
 def frozen_parameter(
@@ -13,9 +14,8 @@ def frozen_parameter(
     device: tensorplay.device,
     dtype: tensorplay.dtype,
 ) -> nn.Parameter:
-    return nn.Parameter(
-        tensorplay.empty(shape, device=device, dtype=dtype),
-        requires_grad=False,
+    return allocated_parameter(
+        shape, device=device, dtype=dtype, requires_grad=False
     )
 
 
