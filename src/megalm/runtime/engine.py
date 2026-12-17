@@ -1270,14 +1270,30 @@ class Engine:
         self.tokenizer = ModelTokenizer(config.model_path)
         self.weight_arena: VMMWeightAllocator | None = None
         if config.weight_vmm:
+            weight_reserve = max(
+                int(self.plan_draft.estimated_model_bytes) * 2,
+                64 * 1024**2,
+            )
+            device_index = tensorplay.device(self.device).index
+            if device_index is None or int(device_index) < 0:
+                device_index = tensorplay.cuda.current_device()
+            device_index = int(device_index)
             try:
-                self.weight_arena = VMMWeightAllocator(
-                    self.device,
-                    max(
-                        int(self.plan_draft.estimated_model_bytes) * 2,
-                        64 * 1024**2,
-                    ),
-                )
+                if config.kv_vmm:
+                    probe = tensorplay.cuda.VMMArena(device_index, 4)
+                    chunk = int(probe.chunk_size)
+                    del probe
+                    shared = tensorplay.cuda.VMMArena(
+                        device_index,
+                        weight_reserve + 2 * int(total_bytes) + 16 * chunk,
+                    )
+                    self.weight_arena = VMMWeightAllocator(
+                        self.device, weight_reserve, arena=shared
+                    )
+                else:
+                    self.weight_arena = VMMWeightAllocator(
+                        self.device, weight_reserve
+                    )
             except WeightArenaError as exc:
                 raise EngineError(f"VMM weight arena setup failed: {exc}") from exc
         with use_weight_allocator(self.weight_arena):
@@ -1595,6 +1611,11 @@ class Engine:
             quant=kv_quant,
             compute_dtype=dtype,
             use_vmm=config.kv_vmm,
+            vmm_arena=(
+                self.weight_arena.arena
+                if config.kv_vmm and self.weight_arena is not None
+                else None
+            ),
         )
         self.mtp_cache = (
             PagedKVCache(
@@ -1609,6 +1630,12 @@ class Engine:
                 quant=kv_quant,
                 compute_dtype=dtype,
                 use_vmm=config.kv_vmm,
+                vmm_arena=(
+                    self.weight_arena.arena
+                    if config.kv_vmm and self.weight_arena is not None
+                    else None
+                ),
+                vmm_region_prefix="mtp_kv",
             )
             if config.speculative_mode == "mtp"
             else None

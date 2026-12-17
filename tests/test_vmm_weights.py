@@ -87,3 +87,58 @@ def test_vmm_weight_allocator_allocates_parameters_in_named_region() -> None:
             allocated_parameter(
                 (chunk + 1,), device="cuda:0", dtype=tensorplay.uint8
             )
+
+
+def test_shared_vmm_arena_hosts_weights_and_kv_regions_independently() -> None:
+    from megalm.runtime.cache import PagedKVCache
+
+    probe = tensorplay.cuda.VMMArena(0, 4)
+    chunk = int(probe.chunk_size)
+    del probe
+    arena = tensorplay.cuda.VMMArena(0, 4 * chunk)
+    allocator = VMMWeightAllocator("cuda:0", chunk, arena=arena)
+    with use_weight_allocator(allocator):
+        weight = allocated_parameter(
+            (8,), device="cuda:0", dtype=tensorplay.float32
+        )
+    weight.copy_(tensorplay.arange(8, dtype=tensorplay.float32))
+    expected = weight.cpu().clone()
+    cache = PagedKVCache(
+        num_layers=1,
+        num_pages=2,
+        page_size=4,
+        num_kv_heads=1,
+        head_dim=2,
+        dtype=tensorplay.float16,
+        device="cuda:0",
+        use_vmm=True,
+        vmm_arena=arena,
+    )
+    assert [info.name for info in arena.regions()] == [
+        "weights",
+        "kv_key",
+        "kv_value",
+    ]
+    assert cache.vmm_arena is allocator.arena is arena
+    weight_ptr = weight.data_ptr()
+    key_ptr = cache.key.data_ptr()
+    assert weight_ptr >= allocator.base
+    assert key_ptr >= cache.vmm_arena.base
+
+    # Releasing KV pages must leave the weights region mapped and intact.
+    assert cache.unmap_vmm() is True
+    assert not cache.is_vmm_mapped
+    assert allocator.mapped_bytes > 0
+    assert weight.data_ptr() == weight_ptr
+    assert tensorplay.equal(weight.cpu(), expected)
+    assert cache.map_vmm() is True
+    assert cache.key.data_ptr() == key_ptr
+
+    # Releasing weights likewise leaves the mapped KV region alone.
+    assert allocator.unmap() is True
+    assert allocator.mapped_bytes == 0
+    assert cache.is_vmm_mapped
+    assert cache.key.data_ptr() == key_ptr
+    assert allocator.map() is True
+    weight.copy_(expected)
+    assert tensorplay.equal(weight.cpu(), expected)

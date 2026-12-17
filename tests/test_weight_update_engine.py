@@ -257,3 +257,47 @@ def test_engine_vmm_weight_arena_keeps_parameters_stable_across_update(tmp_path)
         assert engine.weight_digest == result["digest"]
     finally:
         engine.tp_group.close()
+
+
+def test_engine_shared_vmm_arena_holds_weights_and_kv_regions(tmp_path):
+    try:
+        from tensorplay.cuda import _lcuda
+
+        vmm_supported = hasattr(_lcuda, "_VMMArena")
+    except Exception:
+        vmm_supported = False
+    if not vmm_supported:
+        pytest.skip("TensorPlay build does not expose CUDA VMMArena")
+    root = tmp_path / "shared"
+    _write_tiny_checkpoint(root)
+    engine = Engine(
+        replace(_config(root), weight_vmm=True, kv_vmm=True)
+    )
+    try:
+        assert engine.weight_arena is not None
+        arena = engine.weight_arena.arena
+        assert engine.cache.vmm_arena is arena
+        names = [info.name for info in arena.regions()]
+        assert names[:3] == ["weights", "kv_key", "kv_value"]
+        assert engine.cache_manager.uses_vmm
+        params = [
+            parameter
+            for _, parameter in engine.model.named_parameters()
+        ]
+        assert params and all(
+            engine.weight_arena.contains(parameter)
+            for parameter in params
+        )
+        pointer = params[0].data_ptr()
+        digest = parameter_digest(engine.model).digest
+        assert engine.cache_manager.unmap_kv() is True
+        assert not engine.cache.is_vmm_mapped
+        assert engine.weight_arena.mapped_bytes > 0
+        assert params[0].data_ptr() == pointer
+        assert parameter_digest(engine.model).digest == digest
+        assert engine.cache_manager.map_kv() is True
+        assert engine.cache.is_vmm_mapped
+        assert engine.cache.key.data_ptr() >= arena.base
+        engine.cache_manager.assert_integrity()
+    finally:
+        engine.tp_group.close()

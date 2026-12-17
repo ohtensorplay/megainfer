@@ -46,23 +46,32 @@ class VMMWeightAllocator:
         *,
         region_name: str = "weights",
         alignment: int = _DEFAULT_ALIGNMENT,
+        arena: object | None = None,
     ) -> None:
         index = _device_index(device)
         if index is None:
             raise WeightArenaError("VMM weight arena requires a CUDA device")
         if int(reserve_bytes) <= 0:
             raise WeightArenaError("VMM weight arena reserve must be positive")
-        try:
-            probe = tensorplay.cuda.VMMArena(index, 4)
-        except Exception as exc:
-            raise WeightArenaError(
-                f"CUDA VMM is unavailable for the weight arena: {exc}"
-            ) from exc
-        chunk = int(probe.chunk_size)
-        del probe
-        reservation = ((int(reserve_bytes) + chunk - 1) // chunk) * chunk
-        arena = tensorplay.cuda.VMMArena(index, reservation)
-        region = arena.add_region(region_name, reservation)
+        if arena is None:
+            try:
+                probe = tensorplay.cuda.VMMArena(index, 4)
+            except Exception as exc:
+                raise WeightArenaError(
+                    f"CUDA VMM is unavailable for the weight arena: {exc}"
+                ) from exc
+            chunk = int(probe.chunk_size)
+            del probe
+            reservation = ((int(reserve_bytes) + chunk - 1) // chunk) * chunk
+            arena = tensorplay.cuda.VMMArena(index, reservation)
+        else:
+            chunk = int(arena.chunk_size)
+            if int(arena.device) != index:
+                raise WeightArenaError(
+                    "shared VMM arena belongs to a different CUDA device"
+                )
+        region_bytes = ((int(reserve_bytes) + chunk - 1) // chunk) * chunk
+        region = arena.add_region(region_name, region_bytes)
         self.device_index = index
         self.chunk_size = chunk
         self.alignment = max(1, int(alignment))
@@ -71,6 +80,10 @@ class VMMWeightAllocator:
         self._offset = 0
         self._tensor_count = 0
         self._allocated_bytes = 0
+
+    @property
+    def arena(self) -> object:
+        return self._arena
 
     @property
     def device(self) -> tensorplay.device:
@@ -150,7 +163,7 @@ class VMMWeightAllocator:
     def unmap(self) -> bool:
         if self._region.mapped_bytes == 0:
             return False
-        self._arena.unmap_all()
+        self._region.unmap()
         return True
 
     def map(self) -> bool:

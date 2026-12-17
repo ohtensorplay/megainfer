@@ -284,6 +284,8 @@ class PagedKVCache:
         quant: KVQuantConfig | None = None,
         compute_dtype: tensorplay.dtype | None = None,
         use_vmm: bool = False,
+        vmm_arena: object | None = None,
+        vmm_region_prefix: str = "kv",
     ) -> None:
         values = (num_layers, num_pages, page_size, num_kv_heads, head_dim)
         if any(value <= 0 for value in values):
@@ -352,20 +354,38 @@ class PagedKVCache:
                 elements *= int(dim)
             key_bytes = elements * element_size
             value_bytes = key_bytes
-            probe = tensorplay.cuda.VMMArena(device_index, 4)
-            chunk = int(probe.chunk_size)
-            del probe
+            if vmm_arena is None:
+                probe = tensorplay.cuda.VMMArena(device_index, 4)
+                chunk = int(probe.chunk_size)
+                del probe
 
-            def round_up(value: int) -> int:
-                return ((value + chunk - 1) // chunk) * chunk
+                def round_up(value: int) -> int:
+                    return ((value + chunk - 1) // chunk) * chunk
 
-            key_region_bytes = round_up(key_bytes)
-            value_region_bytes = round_up(value_bytes)
-            arena = tensorplay.cuda.VMMArena(
-                device_index, key_region_bytes + value_region_bytes
+                key_region_bytes = round_up(key_bytes)
+                value_region_bytes = round_up(value_bytes)
+                arena = tensorplay.cuda.VMMArena(
+                    device_index, key_region_bytes + value_region_bytes
+                )
+            else:
+                arena = vmm_arena
+                if int(arena.device) != device_index:
+                    raise KVCacheError(
+                        "shared VMM arena belongs to a different CUDA device"
+                    )
+                chunk = int(arena.chunk_size)
+
+                def round_up(value: int) -> int:
+                    return ((value + chunk - 1) // chunk) * chunk
+
+                key_region_bytes = round_up(key_bytes)
+                value_region_bytes = round_up(value_bytes)
+            key_region = arena.add_region(
+                f"{vmm_region_prefix}_key", key_region_bytes
             )
-            key_region = arena.add_region("kv_key", key_region_bytes)
-            value_region = arena.add_region("kv_value", value_region_bytes)
+            value_region = arena.add_region(
+                f"{vmm_region_prefix}_value", value_region_bytes
+            )
             try:
                 key_region.map()
                 value_region.map()
@@ -441,6 +461,10 @@ class PagedKVCache:
         return self._vmm_arena is not None
 
     @property
+    def vmm_arena(self) -> object | None:
+        return self._vmm_arena
+
+    @property
     def is_vmm_mapped(self) -> bool:
         return self._vmm_arena is not None and not self._vmm_unmapped
 
@@ -464,7 +488,10 @@ class PagedKVCache:
             return False
         if self._vmm_unmapped:
             return False
-        self._vmm_arena.unmap_all()
+        assert self._vmm_key_region is not None
+        assert self._vmm_value_region is not None
+        self._vmm_key_region.unmap()
+        self._vmm_value_region.unmap()
         self._vmm_unmapped = True
         return True
 
