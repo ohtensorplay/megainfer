@@ -283,6 +283,7 @@ class PagedKVCache:
         layer_indices: tuple[int, ...] | None = None,
         quant: KVQuantConfig | None = None,
         compute_dtype: tensorplay.dtype | None = None,
+        use_vmm: bool = False,
     ) -> None:
         values = (num_layers, num_pages, page_size, num_kv_heads, head_dim)
         if any(value <= 0 for value in values):
@@ -332,8 +333,55 @@ class PagedKVCache:
             num_kv_heads,
             content_dim,
         )
-        self.key = tensorplay.zeros(shape, dtype=cache_dtype, device=device)
-        self.value = tensorplay.zeros_like(self.key)
+        self._vmm_arena = None
+        self._vmm_key_region = None
+        self._vmm_value_region = None
+        self._vmm_unmapped = False
+        if use_vmm:
+            parsed_device = tensorplay.device(device)
+            if parsed_device.type != "cuda":
+                raise KVCacheError("VMM-backed paged cache requires a CUDA device")
+            device_index = parsed_device.index
+            if device_index is None or int(device_index) < 0:
+                device_index = tensorplay.cuda.current_device()
+            element_size = int(
+                tensorplay.empty((), dtype=cache_dtype).element_size()
+            )
+            elements = 1
+            for dim in shape:
+                elements *= int(dim)
+            key_bytes = elements * element_size
+            value_bytes = key_bytes
+            probe = tensorplay.cuda.VMMArena(device_index, 4)
+            chunk = int(probe.chunk_size)
+            del probe
+
+            def round_up(value: int) -> int:
+                return ((value + chunk - 1) // chunk) * chunk
+
+            key_region_bytes = round_up(key_bytes)
+            value_region_bytes = round_up(value_bytes)
+            arena = tensorplay.cuda.VMMArena(
+                device_index, key_region_bytes + value_region_bytes
+            )
+            key_region = arena.add_region("kv_key", key_region_bytes)
+            value_region = arena.add_region("kv_value", value_region_bytes)
+            try:
+                key_region.map()
+                value_region.map()
+                self.key = key_region.tensor(shape, cache_dtype)
+                self.value = value_region.tensor(shape, cache_dtype)
+                self.key.zero_()
+                self.value.zero_()
+            except Exception:
+                arena.unmap_all()
+                raise
+            self._vmm_arena = arena
+            self._vmm_key_region = key_region
+            self._vmm_value_region = value_region
+        else:
+            self.key = tensorplay.zeros(shape, dtype=cache_dtype, device=device)
+            self.value = tensorplay.zeros_like(self.key)
         if quant is not None:
             attach_kv_quant(self.key, quant)
             attach_kv_quant(self.value, quant)
@@ -387,6 +435,56 @@ class PagedKVCache:
     @property
     def device(self) -> tensorplay.device:
         return self.key.device
+
+    @property
+    def uses_vmm(self) -> bool:
+        return self._vmm_arena is not None
+
+    @property
+    def is_vmm_mapped(self) -> bool:
+        return self._vmm_arena is not None and not self._vmm_unmapped
+
+    @property
+    def vmm_mapped_bytes(self) -> int:
+        if (
+            self._vmm_arena is None
+            or self._vmm_key_region is None
+            or self._vmm_value_region is None
+        ):
+            return 0
+        return int(
+            self._vmm_key_region.mapped_bytes
+            + self._vmm_value_region.mapped_bytes
+        )
+
+    def unmap_vmm(self) -> bool:
+        """Release physical pages while keeping the KV tensor addresses fixed."""
+
+        if self._vmm_arena is None:
+            return False
+        if self._vmm_unmapped:
+            return False
+        self._vmm_arena.unmap_all()
+        self._vmm_unmapped = True
+        return True
+
+    def map_vmm(self) -> bool:
+        """Map physical pages behind the fixed KV virtual addresses."""
+
+        if self._vmm_arena is None:
+            raise KVCacheError("paged cache is not backed by a VMM arena")
+        if not self._vmm_unmapped:
+            return False
+        assert self._vmm_key_region is not None
+        assert self._vmm_value_region is not None
+        try:
+            self._vmm_key_region.map()
+            self._vmm_value_region.map()
+        except Exception:
+            self._vmm_key_region.unmap()
+            raise
+        self._vmm_unmapped = False
+        return True
 
     def layer(self, layer_index: int) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
         try:
@@ -470,11 +568,14 @@ class KVCacheManager:
         offload_key: tensorplay.Tensor | None = None,
         offload_value: tensorplay.Tensor | None = None,
         kv_quant: KVQuantConfig | None = None,
+        kv_vmm: PagedKVCache | None = None,
     ) -> None:
         if min(num_pages, page_size, max_sequences, max_model_len) <= 0:
             raise KVCacheError("cache-manager dimensions must be positive")
         if (offload is None) != (offload_key is None and offload_value is None):
             raise KVCacheError("offload requires both GPU K and V arenas")
+        if kv_vmm is not None and not kv_vmm.uses_vmm:
+            raise KVCacheError("kv_vmm must be a VMM-backed PagedKVCache")
         self.page_size = page_size
         self.max_model_len = max_model_len
         self.max_blocks_per_sequence = math.ceil(max_model_len / page_size)
@@ -551,6 +652,7 @@ class KVCacheManager:
         self._kv_quant = kv_quant
         self._offload_key = offload_key
         self._offload_value = offload_value
+        self._kv_vmm = kv_vmm
         self._offload_chains: dict[str, KVKeyChain] = {}
         self._promotions: dict[
             str, tuple[int, int, tuple[int, ...], RadixKey]
@@ -569,6 +671,40 @@ class KVCacheManager:
 
     def promotion_pending(self, request_id: str) -> bool:
         return request_id in self._promotions
+
+    @property
+    def uses_vmm(self) -> bool:
+        return self._kv_vmm is not None
+
+    def unmap_kv(self) -> bool:
+        """Release physical KV pages when no page or prefetch is active.
+
+        The PagedKVCache virtual addresses stay fixed, so restored tensors and
+        captured graphs remain valid after the next :meth:`map_kv` call.
+        """
+
+        if self._kv_vmm is None:
+            return False
+        with self._lock:
+            if (
+                self._promotions
+                or self._store_refs
+                or self.free_pages != self.total_pages
+            ):
+                raise KVCacheError(
+                    "cannot unmap VMM KV cache while KV pages are owned"
+                )
+            return self._kv_vmm.unmap_vmm()
+
+    def map_kv(self) -> bool:
+        if self._kv_vmm is None:
+            return False
+        with self._lock:
+            return self._kv_vmm.map_vmm()
+
+    def _ensure_kv_mapped(self) -> None:
+        if self._kv_vmm is not None:
+            self._kv_vmm.map_vmm()
 
     @property
     def prefix_state(self) -> PrefixStateStore | None:
@@ -666,6 +802,7 @@ class KVCacheManager:
         """Atomically pin, attach and expose the longest safe radix hit."""
 
         with self._lock:
+            self._ensure_kv_mapped()
             current = self._directory.get(request_id)
             if current is not None:
                 cached_tokens = self._shared_prefix_tokens.get(request_id, 0)
@@ -815,6 +952,8 @@ class KVCacheManager:
             if current_pages >= required_pages:
                 return current
             needed_pages = required_pages - current_pages
+            if needed_pages > 0:
+                self._ensure_kv_mapped()
             self._evict_for_allocation(needed_pages)
             with self._directory.transaction(request_id) as transaction:
                 allocations = transaction.reserve(
