@@ -9,6 +9,7 @@ import tensorplay.nn.functional as F
 from tensorplay import nn
 
 from megalm.kernels.bindings import KernelBindings
+from megalm.models.components.parameters import allocated_parameter
 from megalm.kernels.decode_gemv import decode_gemv
 from megalm.kernels.fallback import dequantize_cache_to_dtype
 from megalm.runtime.batch import BatchPhase, ExecutionBatch
@@ -135,9 +136,8 @@ class Gemma4Attention(nn.Module):
         )
 
         def parameter(shape: tuple[int, ...]) -> nn.Parameter:
-            return nn.Parameter(
-                tensorplay.empty(shape, device=device, dtype=dtype),
-                requires_grad=False,
+            return allocated_parameter(
+                shape, device=device, dtype=dtype, requires_grad=False
             )
 
         self._fused = (

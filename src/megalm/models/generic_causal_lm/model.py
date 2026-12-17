@@ -14,6 +14,7 @@ from megalm.kernels.bindings import KernelBindings, bind_kernel_plan
 from megalm.kernels.ops import GroupedMoEWorkspace, KernelPolicy
 from megalm.loading import SafetensorsSource, WeightLoadReport
 from megalm.models.generic_causal_lm.config import GenericCausalLMConfig
+from megalm.models.components.parameters import allocated_parameter
 from megalm.models.qwen3 import (
     DenseMLP,
     Qwen3Attention,
@@ -45,10 +46,7 @@ def _parameter(
     device: tensorplay.device,
     dtype: tensorplay.dtype,
 ) -> nn.Parameter:
-    return nn.Parameter(
-        tensorplay.empty(shape, device=device, dtype=dtype),
-        requires_grad=False,
-    )
+    return allocated_parameter(shape, device=device, dtype=dtype)
 
 
 class GenericRotaryCache(nn.Module):

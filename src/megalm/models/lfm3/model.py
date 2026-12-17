@@ -10,6 +10,7 @@ import tensorplay.nn.functional as F
 from megalm.kernels.bindings import KernelBindings, bind_kernel_plan
 from megalm.kernels.ops import KernelPolicy
 from megalm.loading import SafetensorsSource, WeightLoadReport
+from megalm.models.components.parameters import allocated_parameter
 from megalm.models.lfm3.config import Lfm3Config
 from megalm.models.qwen3 import RMSNorm, TokenEmbedding
 from megalm.runtime.batch import ExecutionBatch
@@ -26,10 +27,7 @@ def _parameter(
     device: tensorplay.device,
     dtype: tensorplay.dtype,
 ) -> nn.Parameter:
-    return nn.Parameter(
-        tensorplay.empty(shape, device=device, dtype=dtype),
-        requires_grad=False,
-    )
+    return allocated_parameter(shape, device=device, dtype=dtype)
 
 
 class Lfm3RotaryCache(nn.Module):

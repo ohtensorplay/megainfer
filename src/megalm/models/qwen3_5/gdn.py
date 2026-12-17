@@ -6,6 +6,7 @@ import tensorplay.nn.functional as F
 
 from megalm.kernels.bindings import KernelBindings
 from megalm.models.qwen3_5.config import Qwen35TextConfig
+from megalm.models.components.parameters import allocated_tensor
 from megalm.models.qwen3_5.norms import GatedRMSNorm, frozen_parameter
 from megalm.runtime.batch import ExecutionBatch
 from megalm.runtime.hybrid_cache import HybridCache
@@ -53,7 +54,7 @@ class Qwen35GatedDeltaNet(nn.Module):
         )
 
         qkvz_width = self.conv_width + self.value_width
-        projection_weight = tensorplay.empty(
+        projection_weight = allocated_tensor(
             (
                 qkvz_width + 2 * self.num_value_heads,
                 self.hidden_size,

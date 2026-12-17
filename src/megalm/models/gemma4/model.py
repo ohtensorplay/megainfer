@@ -25,6 +25,7 @@ from megalm.kernels.residual_ops import add_scaled
 from megalm.kernels.rms_norm import rms_norm_add
 from megalm.kernels.silu_mul import gelu_tanh_and_mul
 from megalm.models.components.mtp import MTPTargetMixin
+from megalm.models.components.parameters import allocated_parameter
 from megalm.models.gemma4.audio import Gemma4AudioModel
 from megalm.models.gemma4.vision import Gemma4VisionModel, MultimodalEmbedder
 from megalm.loading import SafetensorsSource, WeightLoadReport
@@ -53,10 +54,7 @@ def _parameter(
     device: tensorplay.device,
     dtype: tensorplay.dtype,
 ) -> nn.Parameter:
-    return nn.Parameter(
-        tensorplay.empty(shape, device=device, dtype=dtype),
-        requires_grad=False,
-    )
+    return allocated_parameter(shape, device=device, dtype=dtype)
 
 
 class Gemma4RMSNorm(nn.Module):
