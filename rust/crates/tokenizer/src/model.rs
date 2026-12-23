@@ -615,9 +615,10 @@ fn normalize_messages(messages: &[Value]) -> Result<Vec<Value>> {
     Ok(normalized)
 }
 
-const KNOWN_TOOL_PARSERS: [&str; 21] = [
+const KNOWN_TOOL_PARSERS: [&str; 22] = [
     "deepseek_v32",
     "deepseek_v4",
+    "gemma4",
     "hermes",
     "granite4",
     "qwen3_xml",
@@ -688,7 +689,13 @@ fn detect_tool_parser(
         }
         let preserve = matches!(
             name.as_str(),
-            "deepseek_v32" | "deepseek_v4" | "internlm2" | "minicpm5" | "minicpm5_xml" | "kimi_k2"
+            "deepseek_v32"
+                | "deepseek_v4"
+                | "gemma4"
+                | "internlm2"
+                | "minicpm5"
+                | "minicpm5_xml"
+                | "kimi_k2"
         );
         return Ok((name, preserve));
     }

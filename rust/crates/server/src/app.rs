@@ -33,8 +33,8 @@ use crate::stream::{
     StreamContext,
 };
 use crate::types::{
-    normalized_response_format, normalized_tools, ChatCompletionRequest, CompletionRequest,
-    EmbeddingInput, EmbeddingRequest,
+    normalized_response_format, normalized_tools, AvatarStreamRequest, ChatCompletionRequest,
+    CompletionRequest, DiffusionGenerationRequest, EmbeddingInput, EmbeddingRequest,
 };
 
 pub type SharedState = Arc<AppState>;
@@ -53,6 +53,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/images/generations", post(images_generations))
+        .route("/v1/videos/generations", post(videos_generations))
+        .route("/v1/avatar/stream", post(avatar_stream))
         .route("/v1/load_lora_adapter", post(load_lora))
         .route("/v1/unload_lora_adapter", post(unload_lora))
         .route("/api/inference/cancel", post(cancel))
@@ -1509,6 +1512,113 @@ async fn models_list(State(state): State<SharedState>) -> Response {
         "default_models": [state.served_model_name],
     }))
     .into_response()
+}
+
+async fn dispatch_diffusion(
+    state: &SharedState,
+    endpoint: &str,
+    req: DiffusionGenerationRequest,
+) -> Response {
+    if let Some(resp) = check_paused(state) {
+        return resp;
+    }
+    if let Err(msg) = req.validate() {
+        return error(StatusCode::BAD_REQUEST, msg);
+    }
+    let model = req
+        .model
+        .clone()
+        .unwrap_or_else(|| state.served_model_name.clone());
+    let Some(graph) = &state.stage_graph else {
+        return error(
+            StatusCode::NOT_IMPLEMENTED,
+            format!(
+                "DiffusionEngine stage graph is not configured for /v1/{endpoint}/generations; \
+                 set MEGAINFER_STAGE_TOPOLOGY to attach a diffusion worker"
+            ),
+        );
+    };
+    let request_id = format!("diff-{endpoint}-{}", now());
+    let payload = serde_json::to_vec(&json!({
+        "endpoint": endpoint,
+        "model": model,
+        "request": req,
+    }))
+    .unwrap_or_default();
+    match graph.submit(&request_id, payload) {
+        Ok(ack) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "id": request_id,
+                "object": format!("{endpoint}.generation"),
+                "created": now(),
+                "model": model,
+                "ack_sequence_no": ack,
+                "result_url": format!("/stage/result/{request_id}"),
+            })),
+        )
+            .into_response(),
+        Err(msg) => error(StatusCode::SERVICE_UNAVAILABLE, msg),
+    }
+}
+
+async fn images_generations(
+    State(state): State<SharedState>,
+    Json(req): Json<DiffusionGenerationRequest>,
+) -> Response {
+    dispatch_diffusion(&state, "images", req).await
+}
+
+async fn videos_generations(
+    State(state): State<SharedState>,
+    Json(req): Json<DiffusionGenerationRequest>,
+) -> Response {
+    dispatch_diffusion(&state, "videos", req).await
+}
+
+async fn avatar_stream(
+    State(state): State<SharedState>,
+    Json(req): Json<AvatarStreamRequest>,
+) -> Response {
+    if let Some(resp) = check_paused(&state) {
+        return resp;
+    }
+    if let Err(msg) = req.validate() {
+        return error(StatusCode::BAD_REQUEST, msg);
+    }
+    let model = req
+        .model
+        .clone()
+        .unwrap_or_else(|| state.served_model_name.clone());
+    let Some(graph) = &state.stage_graph else {
+        return error(
+            StatusCode::NOT_IMPLEMENTED,
+            "Avatar stage graph is not configured for /v1/avatar/stream; \
+             set MEGAINFER_STAGE_TOPOLOGY to attach an avatar worker",
+        );
+    };
+    let request_id = format!("avatar-{}", now());
+    let payload = serde_json::to_vec(&json!({
+        "endpoint": "avatar",
+        "model": model,
+        "request": req,
+    }))
+    .unwrap_or_default();
+    match graph.submit(&request_id, payload) {
+        Ok(ack) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "id": request_id,
+                "object": "avatar.stream",
+                "created": now(),
+                "model": model,
+                "ack_sequence_no": ack,
+                "result_url": format!("/stage/result/{request_id}"),
+            })),
+        )
+            .into_response(),
+        Err(msg) => error(StatusCode::SERVICE_UNAVAILABLE, msg),
+    }
 }
 
 #[cfg(test)]

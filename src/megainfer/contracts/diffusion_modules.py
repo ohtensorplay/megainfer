@@ -493,10 +493,10 @@ class UniversalDiTModel(nn.Module):
             session = None
 
         used_graph = False
+        use_cfg = guidance_scale != 1.0 and null_context is not None
         can_graph = (
             enable_cuda_graph
             and self.device.type == "cuda"
-            and guidance_scale == 1.0
             and session is None
             and temporal_kv is None
         )
@@ -508,26 +508,42 @@ class UniversalDiTModel(nn.Module):
                 if context is not None
                 else None
             )
+            static_null_ctx = (
+                null_context.to(device=self.device, dtype=self.dtype).clone()
+                if use_cfg and null_context is not None
+                else None
+            )
             static_pool = (
                 pooled_cond.to(device=self.device, dtype=self.dtype).clone()
                 if pooled_cond is not None
                 else None
             )
+
+            def _graph_step() -> tp.Tensor:
+                v_c = self.forward(
+                    static_x, static_t, context=static_ctx, pooled_cond=static_pool
+                )
+                if static_null_ctx is not None:
+                    v_u = self.forward(
+                        static_x,
+                        static_t,
+                        context=static_null_ctx,
+                        pooled_cond=static_pool,
+                    )
+                    return v_u + guidance_scale * (v_c - v_u)
+                return v_c
+
             cap_stream = tp.cuda.Stream(device=self.device)
             cur_stream = tp.cuda.current_stream(self.device)
             cap_stream.wait_stream(cur_stream)
             with tp.cuda.stream(cap_stream):
                 for _ in range(2):
-                    static_v = self.forward(
-                        static_x, static_t, context=static_ctx, pooled_cond=static_pool
-                    )
+                    static_v = _graph_step()
             cap_stream.synchronize()
             cur_stream.wait_stream(cap_stream)
             graph = tp.cuda.CUDAGraph()
             with tp.cuda.graph(graph, stream=cap_stream):
-                static_v = self.forward(
-                    static_x, static_t, context=static_ctx, pooled_cond=static_pool
-                )
+                static_v = _graph_step()
             with tp.cuda.stream(cap_stream):
                 for i in range(steps):
                     s_cur, s_nxt = sigmas[i], sigmas[i + 1]
