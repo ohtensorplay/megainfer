@@ -129,11 +129,11 @@ def test_probe_hardware_selects_by_device_without_cuda() -> None:
 def test_planning_rejects_unsupported_provider_backend() -> None:
     from megainfer.contracts.plan import WorkloadProfile
     from megainfer.kernels.ops import KernelPolicy
-    from megainfer.adapters.inkling2 import inkling2_model_spec_from_config
+    from megainfer.adapters.registry import model_spec_from_config
     from megainfer.planning import build_execution_plan
     from synthetic_fixtures import INKLING2_CONFIG
 
-    spec = inkling2_model_spec_from_config(INKLING2_CONFIG)
+    spec = model_spec_from_config(INKLING2_CONFIG)
     hardware = HardwareSpec(
         accelerator="cpu",
         device_name="cpu-reference",
@@ -168,11 +168,11 @@ def test_planning_rejects_unsupported_provider_backend() -> None:
 def test_planning_accepts_declared_cuda_backend() -> None:
     from megainfer.contracts.plan import WorkloadProfile
     from megainfer.kernels.ops import KernelPolicy
-    from megainfer.adapters.inkling2 import inkling2_model_spec_from_config
+    from megainfer.adapters.registry import model_spec_from_config
     from megainfer.planning import build_execution_plan
     from synthetic_fixtures import INKLING2_CONFIG
 
-    spec = inkling2_model_spec_from_config(INKLING2_CONFIG)
+    spec = model_spec_from_config(INKLING2_CONFIG)
     hardware = HardwareSpec(
         accelerator="cuda",
         device_name="test-ampere",
@@ -227,12 +227,12 @@ def test_default_registry_includes_all_tensorplay_backends_without_importing() -
 
 
 def test_evidence_digest_is_sealed_into_execution_plan_digest() -> None:
-    from megainfer.adapters.generic_causal_lm import generic_causal_lm_spec_from_config
+    from megainfer.adapters.registry import model_spec_from_config
     from megainfer.contracts.plan import WorkloadProfile
     from megainfer.kernels.ops import KernelPolicy
     from megainfer.planning import build_execution_plan
 
-    spec = generic_causal_lm_spec_from_config(
+    spec = model_spec_from_config(
         {
             "model_type": "llama",
             "vocab_size": 64,

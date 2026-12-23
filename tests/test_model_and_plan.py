@@ -11,8 +11,7 @@ from synthetic_fixtures import (
     write_tiny_shard,
 )
 
-from megainfer.adapters.qwen3 import qwen3_model_spec_from_config
-from megainfer.adapters.registry import load_model_spec
+from megainfer.adapters.registry import load_model_spec, model_spec_from_config
 from megainfer.contracts.model import (
     FeedForwardKind,
     ModelContractError,
@@ -93,7 +92,7 @@ def test_qwen3_moe_sparse_step_keeps_dense_layers_explicit() -> None:
         "decoder_sparse_step": 2,
         "mlp_only_layers": [3],
     }
-    spec = qwen3_model_spec_from_config(config)
+    spec = model_spec_from_config(config)
     assert tuple(layer.feed_forward for layer in spec.layers) == (
         FeedForwardKind.DENSE,
         FeedForwardKind.MOE,
@@ -102,9 +101,9 @@ def test_qwen3_moe_sparse_step_keeps_dense_layers_explicit() -> None:
     )
 
 
-def test_model_spec_rejects_an_unowned_model_family() -> None:
-    with pytest.raises(ModelContractError, match="does not support"):
-        qwen3_model_spec_from_config({"model_type": "llama"})
+def test_model_spec_rejects_an_invalid_config() -> None:
+    with pytest.raises(ModelContractError):
+        model_spec_from_config({"model_type": "llama"})
 
 
 def test_execution_plan_is_stable_immutable_and_digest_verified(model_dir: Path) -> None:
@@ -349,7 +348,7 @@ def test_topology_allows_node_local_tp_with_cross_node_dp_only() -> None:
 
 
 def _dense_qwen3_spec() -> ModelSpec:
-    return qwen3_model_spec_from_config(
+    return model_spec_from_config(
         {
             "model_type": "qwen3",
             "hidden_size": 64,

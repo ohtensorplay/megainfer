@@ -1,8 +1,9 @@
-"""Declarative runtime traits and media-processor binding for model families.
+# Copyright 2026 TensorPlay Authors
+# SPDX-License-Identifier: Apache-2.0
+"""Declarative runtime traits and universal media-processor binding for model families.
 
 Centralizes model-family runtime capabilities so ``runtime/engine.py`` never
-branches on hardcoded ``model_type`` strings.  All lookups happen once on the
-cold startup path and are cached on ``Engine._traits``.
+branches on hardcoded ``model_type`` strings or legacy per-model modules.
 """
 
 from __future__ import annotations
@@ -35,21 +36,12 @@ _OMNI_PREFIXES = (
     "thinker.audio_tower.",
 )
 
-_INKLING_TRAITS = ModelRuntimeTraits(
-    mtp_feature_taps=4,
-    eager_mtp_draft=True,
-    uses_block_mtp_draft=True,
-    speculative_conv_snapshot=True,
-)
-
 _TRAITS_BY_MODEL_TYPE: dict[str, ModelRuntimeTraits] = {
     "qwen2_5_omni": ModelRuntimeTraits(
         weight_include_prefixes=_OMNI_PREFIXES,
         supports_omni_audio_output=True,
     ),
-    "inkling2": _INKLING_TRAITS,
-    "inkling2_loop": _INKLING_TRAITS,
-    "qwen3": ModelRuntimeTraits(speculative_graph_kind="non_hybrid"),
+    "qwen3": ModelRuntimeTraits(speculative_graph_kind="non_hybrid", supports_text_lora=True),
     "qwen3_moe": ModelRuntimeTraits(speculative_graph_kind="non_hybrid"),
     "qwen3_5": ModelRuntimeTraits(speculative_graph_kind="hybrid"),
     "qwen3_5_moe": ModelRuntimeTraits(speculative_graph_kind="hybrid"),
@@ -71,59 +63,26 @@ def build_media_processors(
     model_type: str,
     model: Any,
 ) -> tuple[Any, Any, Any]:
-    """Instantiate optional ``(image, video, audio)`` processors for ``model``."""
+    """Instantiate universal ``(image, video, audio)`` processors for ``model``."""
 
+    del model_type
     image_processor: Any = None
     video_processor: Any = None
     audio_processor: Any = None
 
-    if model_type in {"qwen3_5", "qwen3_5_moe", "qwen3_vl", "qwen3_vl_moe"}:
-        from megainfer.models.qwen3_5 import (
-            Qwen35ImageProcessor,
-            Qwen35VideoProcessor,
+    if getattr(model, "vision_tower", None) is not None:
+        from megainfer.manifest.multimodal import (
+            UniversalImageProcessor,
+            UniversalVideoProcessor,
         )
 
         vision_cfg = model.config.vision_config
-        image_processor = Qwen35ImageProcessor(vision_cfg)
-        video_processor = Qwen35VideoProcessor(vision_cfg)
-    elif model_type == "oxr":
-        from megainfer.models.oxr import OXRImageProcessor
+        image_processor = UniversalImageProcessor(vision_cfg)
+        video_processor = UniversalVideoProcessor(vision_cfg)
+    if getattr(model, "audio_tower", None) is not None:
+        from megainfer.manifest.multimodal import UniversalAudioProcessor
 
-        image_processor = OXRImageProcessor(model.config.vision_config)
-    elif model_type == "qwen2_5_omni":
-        from megainfer.models.qwen2_5_omni import (
-            Qwen25OmniAudioProcessor,
-            Qwen25OmniImageProcessor,
-            Qwen25OmniVideoProcessor,
-        )
-
-        vision_cfg = model.config.vision_config
-        image_processor = Qwen25OmniImageProcessor(vision_cfg)
-        video_processor = Qwen25OmniVideoProcessor(vision_cfg)
-        audio_processor = Qwen25OmniAudioProcessor(model.config.audio_config)
-    elif model_type in {"gemma4", "gemma4_unified"}:
-        if getattr(model, "vision_tower", None) is not None:
-            from megainfer.models.gemma4.processors import Gemma4ImageProcessor
-
-            image_processor = Gemma4ImageProcessor(model.config.vision_config)
-        if getattr(model, "audio_tower", None) is not None:
-            from megainfer.models.gemma4.processors import Gemma4AudioProcessor
-
-            audio_processor = Gemma4AudioProcessor(model.config.audio_config)
-    else:
-        if getattr(model, "vision_tower", None) is not None:
-            from megainfer.manifest.multimodal import (
-                UniversalImageProcessor,
-                UniversalVideoProcessor,
-            )
-
-            vision_cfg = model.config.vision_config
-            image_processor = UniversalImageProcessor(vision_cfg)
-            video_processor = UniversalVideoProcessor(vision_cfg)
-        if getattr(model, "audio_tower", None) is not None:
-            from megainfer.manifest.multimodal import UniversalAudioProcessor
-
-            audio_processor = UniversalAudioProcessor(model.config.audio_config)
+        audio_processor = UniversalAudioProcessor(model.config.audio_config)
 
     return image_processor, video_processor, audio_processor
 

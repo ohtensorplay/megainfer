@@ -20,9 +20,6 @@ from tensorplay.serialization import save
 
 from megainfer.contracts.lora import LoRARequest
 from megainfer.contracts.request import SamplingParams
-from megainfer.kernels.ops import KernelPolicy
-from megainfer.models.generic_causal_lm.config import GenericCausalLMConfig
-from megainfer.models.generic_causal_lm.model import GenericCausalLM
 from megainfer.runtime.engine import Engine, EngineConfig
 from megainfer.runtime.scheduler import SchedulerLoRAError
 
@@ -61,72 +58,30 @@ GEOMETRY = {
 RANK = 4
 
 
-def _tiny_model() -> GenericCausalLM:
-    config = GenericCausalLMConfig(
-        model_type="llama",
-        vocab_size=201024,
-        hidden_size=16,
-        intermediate_size=16,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=16,
-        max_position_embeddings=64,
-        rms_norm_eps=1e-6,
-        rope_theta=10_000,
-        tie_word_embeddings=False,
-        qkv_bias=False,
-        qk_norm=False,
-        num_experts=0,
-        experts_per_token=0,
-        moe_intermediate_size=0,
-        norm_topk_prob=False,
-        decoder_sparse_step=1,
-        mlp_only_layers=(),
-    )
-    return GenericCausalLM(
-        config,
-        device="cpu",
-        dtype=tensorplay.float32,
-        kernel_policy=KernelPolicy(use_triton=False),
-    )
+def _synthetic_sources() -> dict[str, tensorplay.Tensor]:
+    """Synthetic Llama-layout checkpoint tensors for ManifestModel LoRA integration."""
 
-
-def _synthetic_sources(model: GenericCausalLM) -> dict[str, tensorplay.Tensor]:
-    """Map native parameter names onto the llama source checkpoint names."""
-
-    sources: dict[str, tensorplay.Tensor] = {}
-    for name, parameter in model.named_parameters():
-        if name == "model.layers.0.self_attn.qkv_proj.weight":
-            sources["model.layers.0.attention.wqkv.weight"] = (
-                tensorplay.ones_like(parameter)
-            )
-            continue
-        if name == "model.layers.0.mlp.gate_up_weight":
-            gate, up = parameter.split(
-                (model.config.intermediate_size, model.config.intermediate_size),
-                dim=0,
-            )
-            sources["model.layers.0.feed_forward.w1.weight"] = tensorplay.ones_like(
-                gate
-            )
-            sources["model.layers.0.feed_forward.w3.weight"] = tensorplay.ones_like(
-                up
-            )
-            continue
-        source_name = (
-            "lm_head.weight" if name == "lm_head_weight" else name
-        )
-        sources[source_name] = tensorplay.ones_like(parameter)
-    return sources
+    return {
+        "model.embed_tokens.weight": tensorplay.ones((201024, 16), dtype=tensorplay.float32),
+        "model.norm.weight": tensorplay.ones((16,), dtype=tensorplay.float32),
+        "lm_head.weight": tensorplay.ones((201024, 16), dtype=tensorplay.float32),
+        "model.layers.0.input_layernorm.weight": tensorplay.ones((16,), dtype=tensorplay.float32),
+        "model.layers.0.post_attention_layernorm.weight": tensorplay.ones((16,), dtype=tensorplay.float32),
+        "model.layers.0.self_attn.q_proj.weight": tensorplay.ones((32, 16), dtype=tensorplay.float32),
+        "model.layers.0.self_attn.k_proj.weight": tensorplay.ones((16, 16), dtype=tensorplay.float32),
+        "model.layers.0.self_attn.v_proj.weight": tensorplay.ones((16, 16), dtype=tensorplay.float32),
+        "model.layers.0.self_attn.o_proj.weight": tensorplay.ones((16, 32), dtype=tensorplay.float32),
+        "model.layers.0.mlp.gate_proj.weight": tensorplay.ones((16, 16), dtype=tensorplay.float32),
+        "model.layers.0.mlp.up_proj.weight": tensorplay.ones((16, 16), dtype=tensorplay.float32),
+        "model.layers.0.mlp.down_proj.weight": tensorplay.ones((16, 16), dtype=tensorplay.float32),
+    }
 
 
 @pytest.fixture(scope="module")
 def checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
     root = tmp_path_factory.mktemp("lora_engine_checkpoint")
-    model = _tiny_model()
     save(
-        {key: value.to("cpu") for key, value in _synthetic_sources(model).items()},
+        {key: value.to("cpu") for key, value in _synthetic_sources().items()},
         str(root / "model.safetensors"),
     )
     config = {
