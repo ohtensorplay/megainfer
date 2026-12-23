@@ -144,6 +144,34 @@ def test_inspector_classifies_generic_candidate_with_onboarding_hint(tmp_path: P
     full_result = inspect_checkpoint(full_dir)
     assert full_result.status == "supported"
     assert "qkv_bias" in full_result.detected_features
+    assert full_result.supports_lora is True
+    assert full_result.supports_training_generic is True
+    assert full_result.weight_audit is not None
+    assert full_result.weight_audit.complete is True
+
+    # 1b. Unseen Day-0 checkpoint with implicit QK-Norm & tied embeddings
+    # (config omits qk_norm; detected purely from safetensors headers).
+    qknorm_dir = tmp_path / "day0_qknorm_tied"
+    qknorm_dir.mkdir()
+    qknorm_cfg = {
+        **config,
+        "model_type": "future_qknorm_lm",
+        "architectures": ["FutureQKNormForCausalLM"],
+        "tie_word_embeddings": True,
+    }
+    (qknorm_dir / "config.json").write_text(json.dumps(qknorm_cfg), encoding="utf-8")
+    _write_dummy_safetensors(
+        qknorm_dir / "model.safetensors",
+        _dense_llama_weight_specs(qk_norm=True, tied=True),
+    )
+    qknorm_result = inspect_checkpoint(qknorm_dir)
+    assert qknorm_result.status == "supported"
+    assert "qk_norm" in qknorm_result.detected_features
+    assert "tied_embeddings" in qknorm_result.detected_features
+    assert qknorm_result.supports_lora is True
+    assert qknorm_result.supports_training_generic is True
+    assert qknorm_result.weight_audit is not None
+    assert qknorm_result.weight_audit.complete is True
 
     # 2. Config-only / incomplete unseen checkpoint -> classified as generic_candidate.
     cfg_only = tmp_path / "config_only"
