@@ -34,6 +34,10 @@ from megainfer.manifest.schema import (
 from megainfer.contracts.quant import dequantize_fp8_blockwise as _dequantize_fp8_blockwise
 from megainfer.contracts.rotary import RotaryCache
 from megainfer.manifest.verify import verify_manifest, verify_manifest_package
+from megainfer.models.components.int4_linear import (
+    Int4GroupLinear,
+    unpack_packed_int4,
+)
 from megainfer.models.components.mtp import MTPTargetMixin
 from megainfer.models.components.parameters import allocated_parameter
 from megainfer.runtime.batch import BatchPhase, ExecutionBatch
@@ -43,6 +47,258 @@ from megainfer.runtime.collectives import (
     NOOP_COLLECTIVE,
     bind_all_reduce,
 )
+
+
+@dataclass(slots=True)
+class _Int4MoEWeights:
+    """Resident W4A16 expert stack for grouped Marlin / Triton INT4 / portable MoE."""
+
+    packed_u8: tensorplay.Tensor | None  # [E, N, K//2] uint8
+    scale: tensorplay.Tensor | None  # [E, N, K//g] activation dtype
+    scale_zero: tensorplay.Tensor | None  # [E, K//g, N, 2] activation dtype (zero=8)
+    marlin_q: tensorplay.Tensor | None  # [E, K//16, N*2] int32
+    marlin_s: tensorplay.Tensor | None  # [E, K//g, N] bf16
+    group_size: int
+    num_experts: int
+    out_features: int
+    in_features: int
+
+
+def _dequantize_int4_u8(
+    packed_u8: tensorplay.Tensor,
+    scale: tensorplay.Tensor,
+    group_size: int,
+    *,
+    dtype: tensorplay.dtype,
+) -> tensorplay.Tensor:
+    """Exact ``(code - 8) * scale`` dequantization for one ``[N, K//2]`` uint8 matrix."""
+
+    codes = unpack_packed_int4(packed_u8).to(dtype) - 8.0
+    n, k = int(codes.shape[0]), int(codes.shape[1])
+    num_groups = k // group_size
+    s = scale.to(device=codes.device, dtype=dtype).reshape(n, num_groups, 1)
+    return (codes.reshape(n, num_groups, group_size) * s).reshape(n, k)
+
+
+def _tp_shard_int4_pair(
+    weight_name: str,
+    packed_i32: tensorplay.Tensor,
+    scale: tensorplay.Tensor,
+    *,
+    tp_size: int,
+    tp_rank: int,
+    meta: ManifestMetadata,
+) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
+    """Shard a 2-D ``[N, K//8]`` int32 packed weight + ``[N, K//g]`` scale for TP."""
+
+    if tp_size <= 1:
+        return packed_i32, scale
+    kind = _tp_shard_kind(weight_name)
+    if kind == "replicated":
+        return packed_i32, scale
+    if kind == "col_dim0":
+        return (
+            _tp_slice_axis(packed_i32, 0, tp_size, tp_rank, weight_name),
+            _tp_slice_axis(scale, 0, tp_size, tp_rank, f"{weight_name}.scale"),
+        )
+    if kind == "row_dim1":
+        return (
+            _tp_slice_axis(packed_i32, 1, tp_size, tp_rank, weight_name),
+            _tp_slice_axis(scale, 1, tp_size, tp_rank, f"{weight_name}.scale"),
+        )
+    if kind == "qkv":
+        q_w = meta.num_attention_heads * meta.head_dim
+        kv_w = meta.num_key_value_heads * meta.head_dim
+        pq, pk, pv = packed_i32.split((q_w, kv_w, kv_w), dim=0)
+        sq, sk, sv = scale.split((q_w, kv_w, kv_w), dim=0)
+        p_out = tensorplay.cat(
+            (
+                _tp_slice_axis(pq, 0, tp_size, tp_rank, f"{weight_name}.q"),
+                _tp_slice_axis(pk, 0, tp_size, tp_rank, f"{weight_name}.k"),
+                _tp_slice_axis(pv, 0, tp_size, tp_rank, f"{weight_name}.v"),
+            ),
+            dim=0,
+        )
+        s_out = tensorplay.cat(
+            (
+                _tp_slice_axis(sq, 0, tp_size, tp_rank, f"{weight_name}.q.scale"),
+                _tp_slice_axis(sk, 0, tp_size, tp_rank, f"{weight_name}.k.scale"),
+                _tp_slice_axis(sv, 0, tp_size, tp_rank, f"{weight_name}.v.scale"),
+            ),
+            dim=0,
+        )
+        return p_out, s_out
+    if kind == "gate_up_dim0":
+        half = _tp_div(int(packed_i32.shape[0]), 2, weight_name)
+        pg, pu = packed_i32.split((half, half), dim=0)
+        sg, su = scale.split((half, half), dim=0)
+        return (
+            tensorplay.cat(
+                (
+                    _tp_slice_axis(pg, 0, tp_size, tp_rank, f"{weight_name}.gate"),
+                    _tp_slice_axis(pu, 0, tp_size, tp_rank, f"{weight_name}.up"),
+                ),
+                dim=0,
+            ),
+            tensorplay.cat(
+                (
+                    _tp_slice_axis(sg, 0, tp_size, tp_rank, f"{weight_name}.gate.scale"),
+                    _tp_slice_axis(su, 0, tp_size, tp_rank, f"{weight_name}.up.scale"),
+                ),
+                dim=0,
+            ),
+        )
+    return packed_i32, scale
+
+
+def _build_int4_moe_weights(
+    packed_i32: tensorplay.Tensor,
+    scale: tensorplay.Tensor,
+    *,
+    device: tensorplay.device,
+    dtype: tensorplay.dtype,
+    use_triton: bool,
+) -> _Int4MoEWeights:
+    """Pack a stacked ``[E, N, K//8]`` int32 expert tensor into Marlin / Triton INT4."""
+
+    num_experts, out_features, packed_words = (int(v) for v in packed_i32.shape)
+    in_features = packed_words * 8
+    num_groups = int(scale.shape[2])
+    if num_groups <= 0 or in_features % num_groups != 0:
+        raise ManifestError(
+            f"invalid INT4 MoE scale shape {tuple(scale.shape)} for in_features={in_features}"
+        )
+    group_size = in_features // num_groups
+    packed_u8 = (
+        packed_i32.to(device=device)
+        .contiguous()
+        .view(tensorplay.uint8)
+        .reshape(num_experts, out_features, in_features // 2)
+        .contiguous()
+    )
+    scale_dev = scale.to(device=device, dtype=dtype).contiguous()
+    scale_by_group = scale_dev.transpose(1, 2).contiguous()  # [E, K//g, N]
+    zeros = tensorplay.full_like(scale_by_group, 8.0)
+    scale_zero = tensorplay.stack((scale_by_group, zeros), dim=-1).contiguous()
+
+    marlin_q = None
+    marlin_s = None
+    if (
+        device.type == "cuda"
+        and dtype == tensorplay.bfloat16
+        and group_size == 32
+        and out_features % 128 == 0
+        and in_features % 128 == 0
+        and 0 < num_experts <= 256
+    ):
+        try:
+            from megainfer.kernels.marlin_moe import pack_experts, prepare_marlin_moe
+
+            dev_idx = (
+                int(device.index)
+                if device.index is not None and device.index >= 0
+                else int(tensorplay.cuda.current_device())
+            )
+            props = tensorplay.cuda.get_device_properties(dev_idx)
+            if int(props.major) >= 8:
+                prepare_marlin_moe(device)
+                marlin_q, marlin_s = pack_experts(packed_u8, scale_zero)
+        except Exception:
+            marlin_q = None
+            marlin_s = None
+
+    if marlin_q is not None:
+        # Marlin owns the expert stack; release duplicate packed/scale copies.
+        return _Int4MoEWeights(
+            packed_u8=None,
+            scale=None,
+            scale_zero=None,
+            marlin_q=marlin_q,
+            marlin_s=marlin_s,
+            group_size=group_size,
+            num_experts=num_experts,
+            out_features=out_features,
+            in_features=in_features,
+        )
+
+    return _Int4MoEWeights(
+        packed_u8=packed_u8,
+        scale=scale_dev if not (device.type == "cuda" and use_triton) else None,
+        scale_zero=scale_zero if (device.type == "cuda" and use_triton) else None,
+        marlin_q=None,
+        marlin_s=None,
+        group_size=group_size,
+        num_experts=num_experts,
+        out_features=out_features,
+        in_features=in_features,
+    )
+
+
+def _portable_int4_moe_ffn(
+    hidden: tensorplay.Tensor,
+    gate_w: tensorplay.Tensor,
+    gu_w: _Int4MoEWeights,
+    dn_w: _Int4MoEWeights,
+    *,
+    top_k: int,
+    norm_topk_prob: bool,
+    scoring_func: str = "softmax",
+    score_bias: tensorplay.Tensor | None = None,
+    router_bias: tensorplay.Tensor | None = None,
+    gate_up_bias: tensorplay.Tensor | None = None,
+    down_bias: tensorplay.Tensor | None = None,
+    swiglu_limit: float = 0.0,
+    swiglu_alpha: float = 1.702,
+) -> tensorplay.Tensor:
+    """Sparse active-expert W4A16 MoE fallback (CPU / non-Triton exact parity)."""
+
+    router_logits = F.linear(hidden, gate_w, router_bias)
+    if scoring_func == "sigmoid" or score_bias is not None:
+        scores = tensorplay.sigmoid(router_logits.float())
+        choice = scores + score_bias.float() if score_bias is not None else scores
+        _, topk_ids = tensorplay.topk(choice, top_k, dim=-1)
+        topk_weights = scores.gather(-1, topk_ids)
+    else:
+        probs = tensorplay.softmax(router_logits.float(), dim=-1)
+        topk_weights, topk_ids = tensorplay.topk(probs, top_k, dim=-1)
+    if norm_topk_prob:
+        topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+    topk_weights = topk_weights.to(hidden.dtype)
+
+    out = tensorplay.zeros_like(hidden)
+    assert gu_w.packed_u8 is not None and dn_w.packed_u8 is not None
+    assert gu_w.scale is not None and dn_w.scale is not None
+    inter = gu_w.out_features // 2
+    for e_idx in range(gu_w.num_experts):
+        matched = topk_ids == e_idx
+        token_index = matched.any(dim=-1).nonzero().reshape(-1)
+        if token_index.numel() == 0:
+            continue
+        x_e = hidden.index_select(0, token_index)
+        w13 = _dequantize_int4_u8(
+            gu_w.packed_u8[e_idx], gu_w.scale[e_idx], gu_w.group_size, dtype=hidden.dtype
+        )
+        w2 = _dequantize_int4_u8(
+            dn_w.packed_u8[e_idx], dn_w.scale[e_idx], dn_w.group_size, dtype=hidden.dtype
+        )
+        gu_b = gate_up_bias[e_idx] if gate_up_bias is not None else None
+        dn_b = down_bias[e_idx] if down_bias is not None else None
+        gu = F.linear(x_e, w13, gu_b)
+        gate_part, up_part = gu.split((inter, inter), dim=-1)
+        if swiglu_limit > 0.0:
+            gate_part = tensorplay.clamp(gate_part, max=swiglu_limit)
+            up_part = tensorplay.clamp(up_part, min=-swiglu_limit, max=swiglu_limit)
+            act = (gate_part * tensorplay.sigmoid(gate_part * swiglu_alpha)) * (
+                up_part + 1.0
+            )
+        else:
+            act = F.silu(gate_part) * up_part
+        expert_out = F.linear(act, w2, dn_b)
+        w_e = (topk_weights * matched.to(topk_weights.dtype)).sum(dim=-1, keepdim=True)[
+            token_index
+        ]
+        out = out.index_add(0, token_index, expert_out * w_e)
+    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,6 +756,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         tp_size: int = 1,
         tp_rank: int = 0,
         collective: CollectiveGroup | None = None,
+        int4_targets: frozenset[str] = frozenset(),
     ) -> None:
         super().__init__()
         if tp_size <= 0 or not (0 <= tp_rank < tp_size):
@@ -557,8 +814,12 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         )
 
         # Allocate declared weights (sharded per TP rank when tp_size > 1).
+        # Weights known to be INT4-packed skip dense FP16/BF16 allocation so
+        # quantized checkpoints never spike VRAM during model construction.
         self._weight_map: dict[str, nn.Parameter] = {}
         self._weight_params = nn.ParameterDict()
+        self._int4_linears = nn.ModuleDict()
+        self._int4_moe_weights: dict[str, _Int4MoEWeights] = {}
         for decl in manifest.weights:
             if decl.transform == "alias":
                 continue
@@ -572,7 +833,11 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 )
                 else self.dtype
             )
-            local_shape = _tp_local_shape(decl.name, decl.shape, self.tp_size)
+            local_shape = (
+                (0,)
+                if decl.name in int4_targets
+                else _tp_local_shape(decl.name, decl.shape, self.tp_size)
+            )
             param = allocated_parameter(
                 local_shape, device=self.device, dtype=param_dtype
             )
@@ -664,6 +929,21 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             manifest, _report = verify_manifest(
                 manifest, pkg_root, check_weights=True
             )
+        from megainfer.contracts.geometry import read_safetensors_shapes
+
+        raw_shapes = read_safetensors_shapes(pkg_root)
+        int4_targets: set[str] = set()
+        if raw_shapes:
+            for decl in manifest.weights:
+                if decl.transform == "alias" or not decl.sources:
+                    continue
+                if all(
+                    src.endswith(".weight")
+                    and f"{src}_packed" in raw_shapes
+                    and f"{src}_scale" in raw_shapes
+                    for src in decl.sources
+                ):
+                    int4_targets.add(decl.name)
         model = cls(
             manifest,
             package_root=pkg_root,
@@ -674,6 +954,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             tp_size=tp_size,
             tp_rank=tp_rank,
             collective=collective,
+            int4_targets=frozenset(int4_targets),
         )
         load_report = model.load_weights(pkg_root)
         model._attach_multimodal_towers(pkg_root)
@@ -778,6 +1059,21 @@ class ManifestModel(MTPTargetMixin, nn.Module):
     def lm_head(self) -> nn.Parameter:
         return self._weight_map["lm_head.weight"]
 
+    def _int4_linear_for(self, weight_name: str) -> Int4GroupLinear | None:
+        safe_key = weight_name.replace(".", "__")
+        if safe_key in self._int4_linears:
+            return self._int4_linears[safe_key]  # type: ignore[return-value]
+        return None
+
+    def _linear_dims(self, weight_name: str) -> tuple[int, int] | None:
+        int4_mod = self._int4_linear_for(weight_name)
+        if int4_mod is not None:
+            return (int4_mod.in_features, int4_mod.out_features)
+        w = self._weight_map.get(weight_name)
+        if w is None or w.dim() != 2:
+            return None
+        return (int(w.shape[1]), int(w.shape[0]))
+
     def lora_target_geometry(
         self, max_rank: int
     ) -> dict[int, dict[str, tuple[int, int, int]]] | None:
@@ -789,17 +1085,17 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         geometry: dict[int, dict[str, tuple[int, int, int]]] = {}
         for i in range(meta.num_layers):
             lp = f"layers.{i}"
-            qkv_w = self._weight_map.get(f"{lp}.self_attn.qkv.weight")
-            o_w = self._weight_map.get(f"{lp}.self_attn.o_proj.weight")
-            gu_w = self._weight_map.get(f"{lp}.mlp.gate_up.weight")
-            d_w = self._weight_map.get(f"{lp}.mlp.down_proj.weight")
-            if qkv_w is None or o_w is None or gu_w is None or d_w is None:
+            qkv_d = self._linear_dims(f"{lp}.self_attn.qkv.weight")
+            o_d = self._linear_dims(f"{lp}.self_attn.o_proj.weight")
+            gu_d = self._linear_dims(f"{lp}.mlp.gate_up.weight")
+            d_d = self._linear_dims(f"{lp}.mlp.down_proj.weight")
+            if qkv_d is None or o_d is None or gu_d is None or d_d is None:
                 return None
             geometry[i] = {
-                "qkv_proj": (int(qkv_w.shape[1]), int(qkv_w.shape[0]), 3 * max_rank),
-                "o_proj": (int(o_w.shape[1]), int(o_w.shape[0]), max_rank),
-                "gate_up_proj": (int(gu_w.shape[1]), int(gu_w.shape[0]), 2 * max_rank),
-                "down_proj": (int(d_w.shape[1]), int(d_w.shape[0]), max_rank),
+                "qkv_proj": (qkv_d[0], qkv_d[1], 3 * max_rank),
+                "o_proj": (o_d[0], o_d[1], max_rank),
+                "gate_up_proj": (gu_d[0], gu_d[1], 2 * max_rank),
+                "down_proj": (d_d[0], d_d[1], max_rank),
             }
         return geometry
 
@@ -945,12 +1241,23 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         expected_slice_counts: dict[str, int] = {}
         seen_slices: dict[str, set[int]] = {}
         alias_names: set[str] = set()
+        int4_only_targets: set[str] = set()
+        # Maps every HF source tensor name to (decl, source_index) so INT4
+        # compressed-tensors pairs (weight_packed + weight_scale) work for both
+        # pre-detected int4_targets (0-byte placeholder) and dynamic TensorSource.
+        int4_source_map: dict[str, tuple[Any, int]] = {}
+        int4_staged_parts: dict[str, list[tuple[tensorplay.Tensor, tensorplay.Tensor] | None]] = {}
 
         for decl in self.manifest.weights:
             if decl.transform == "alias":
                 alias_names.add(decl.name)
                 continue
+            for idx, src_name in enumerate(decl.sources):
+                int4_source_map[src_name] = (decl, idx)
             target = self._weight_map[decl.name]
+            if target.numel() == 0:
+                int4_only_targets.add(decl.name)
+                continue
             if decl.transform in {"identity", "transpose_last2", "deinterleave_wqkv"}:
                 identity_targets[decl.sources[0]] = (
                     decl.name,
@@ -1003,11 +1310,140 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         loaded_set: set[str] = set()
         pending_fp8: dict[str, tensorplay.Tensor] = {}
         pending_scales: dict[str, tensorplay.Tensor] = {}
+        pending_int4_packed: dict[str, tensorplay.Tensor] = {}
+        pending_int4_scale: dict[str, tensorplay.Tensor] = {}
+        int4_installed = False
 
         def _record_target(tname: str) -> None:
             if tname not in loaded_set:
                 loaded_set.add(tname)
                 loaded_targets.append(tname)
+
+        def _release_dense_placeholder(tname: str) -> None:
+            cur = self._weight_map.get(tname)
+            if cur is not None and cur.numel() > 0:
+                empty = allocated_parameter((0,), device=self.device, dtype=self.dtype)
+                self._weight_params[tname.replace(".", "__")] = empty
+                self._weight_map[tname] = empty
+
+        def _install_int4_linear(
+            tname: str,
+            packed_i32: tensorplay.Tensor,
+            scale: tensorplay.Tensor,
+        ) -> None:
+            nonlocal int4_installed
+            if self.tp_size > 1:
+                packed_i32, scale = _tp_shard_int4_pair(
+                    tname,
+                    packed_i32,
+                    scale,
+                    tp_size=self.tp_size,
+                    tp_rank=self.tp_rank,
+                    meta=self.manifest.metadata,
+                )
+            out_features = int(packed_i32.shape[0])
+            in_features = int(packed_i32.shape[1]) * 8
+            num_groups = int(scale.shape[1])
+            if num_groups <= 0 or in_features % num_groups != 0:
+                raise ManifestError(
+                    f"invalid INT4 scale shape {tuple(scale.shape)} for {tname!r}"
+                )
+            group_size = in_features // num_groups
+            mod = Int4GroupLinear(
+                in_features,
+                out_features,
+                group_size=group_size,
+                device=self.device,
+                dtype=self.dtype,
+            )
+            mod.load_compressed(packed_i32, scale)
+            self._int4_linears[tname.replace(".", "__")] = mod
+            _release_dense_placeholder(tname)
+            int4_installed = True
+            _record_target(tname)
+
+        def _apply_int4_pair(
+            base_name: str,
+            packed_i32: tensorplay.Tensor,
+            scale: tensorplay.Tensor,
+        ) -> None:
+            nonlocal int4_installed
+            entry = int4_source_map.get(base_name)
+            if entry is None:
+                if base_name == "lm_head.weight" and "lm_head.weight" in alias_names:
+                    return
+                if partial:
+                    raise ManifestError(
+                        f"unknown INT4 weight source {base_name!r} for manifest model"
+                    )
+                return
+            decl, idx = entry
+            tname = decl.name
+            with tensorplay.no_grad():
+                if decl.transform == "identity":
+                    _install_int4_linear(tname, packed_i32, scale)
+                    return
+                if decl.transform == "concat_dim0":
+                    parts = int4_staged_parts.setdefault(tname, [None] * len(decl.sources))
+                    parts[idx] = (packed_i32.detach().clone(), scale.detach().clone())
+                    if all(p is not None for p in parts):
+                        cat_p = tensorplay.cat([p[0] for p in parts if p is not None], dim=0)
+                        cat_s = tensorplay.cat([p[1] for p in parts if p is not None], dim=0)
+                        int4_staged_parts[tname] = []
+                        _install_int4_linear(tname, cat_p, cat_s)
+                    return
+                if decl.transform in {"stack_experts", "stack_experts_gate_up"}:
+                    parts = int4_staged_parts.setdefault(tname, [None] * len(decl.sources))
+                    parts[idx] = (packed_i32.detach().clone(), scale.detach().clone())
+                    if all(p is not None for p in parts):
+                        if decl.transform == "stack_experts":
+                            p_stack = tensorplay.stack(
+                                [p[0] for p in parts if p is not None], dim=0
+                            )
+                            s_stack = tensorplay.stack(
+                                [p[1] for p in parts if p is not None], dim=0
+                            )
+                            if self.tp_size > 1 and _tp_shard_kind(tname) == "experts_down_dim2":
+                                p_stack = _tp_slice_axis(
+                                    p_stack, 2, self.tp_size, self.tp_rank, tname
+                                )
+                                s_stack = _tp_slice_axis(
+                                    s_stack, 2, self.tp_size, self.tp_rank, f"{tname}.scale"
+                                )
+                        else:
+                            num_e = len(decl.sources) // 2
+                            ep_list = []
+                            es_list = []
+                            for e_i in range(num_e):
+                                g_pair = parts[2 * e_i]
+                                u_pair = parts[2 * e_i + 1]
+                                assert g_pair is not None and u_pair is not None
+                                gp, gs = g_pair
+                                up, us = u_pair
+                                if self.tp_size > 1:
+                                    gp = _tp_slice_axis(gp, 0, self.tp_size, self.tp_rank, tname)
+                                    gs = _tp_slice_axis(gs, 0, self.tp_size, self.tp_rank, tname)
+                                    up = _tp_slice_axis(up, 0, self.tp_size, self.tp_rank, tname)
+                                    us = _tp_slice_axis(us, 0, self.tp_size, self.tp_rank, tname)
+                                ep_list.append(tensorplay.cat((gp, up), dim=0))
+                                es_list.append(tensorplay.cat((gs, us), dim=0))
+                            p_stack = tensorplay.stack(ep_list, dim=0)
+                            s_stack = tensorplay.stack(es_list, dim=0)
+                        int4_staged_parts[tname] = []
+                        self._int4_moe_weights[tname] = _build_int4_moe_weights(
+                            p_stack,
+                            s_stack,
+                            device=self.device,
+                            dtype=self.dtype,
+                            use_triton=self.kernel_policy.use_triton,
+                        )
+                        _release_dense_placeholder(tname)
+                        int4_installed = True
+                        _record_target(tname)
+                    return
+                raise ManifestError(
+                    f"unsupported INT4 weight transform {decl.transform!r} for {tname!r}"
+                )
 
         def _apply_tensor(name: str, tensor: tensorplay.Tensor) -> None:
             with tensorplay.no_grad():
@@ -1111,6 +1547,24 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     )
 
         def _consume(name: str, tensor: tensorplay.Tensor) -> None:
+            if name.endswith(".weight_shape"):
+                return
+            if name.endswith(".weight_packed"):
+                base = name[: -len("_packed")]
+                scale_t = pending_int4_scale.pop(base, None)
+                if scale_t is not None:
+                    _apply_int4_pair(base, tensor, scale_t)
+                else:
+                    pending_int4_packed[base] = tensor.detach().clone()
+                return
+            if name.endswith(".weight_scale"):
+                base = name[: -len("_scale")]
+                packed_t = pending_int4_packed.pop(base, None)
+                if packed_t is not None:
+                    _apply_int4_pair(base, packed_t, tensor)
+                else:
+                    pending_int4_scale[base] = tensor.detach().clone()
+                return
             if name.endswith("_scale_inv"):
                 base = name[: -len("_scale_inv")]
                 fp8_w = pending_fp8.pop(base, None)
@@ -1142,9 +1596,16 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             )
         pending_fp8.clear()
         pending_scales.clear()
+        pending_int4_packed.clear()
+        pending_int4_scale.clear()
+        if int4_installed:
+            self._relower_programs()
         if not partial:
             expected_targets = (
-                len(identity_targets) + len(expected_slice_counts) + len(staged_decls)
+                len(identity_targets)
+                + len(expected_slice_counts)
+                + len(staged_decls)
+                + len(int4_only_targets)
             )
             if len(loaded_targets) != expected_targets:
                 raise ManifestError(
@@ -1294,13 +1755,57 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         elif call.op == "linear":
             weight = bound_weights[0]
             bias = bound_weights[1] if len(bound_weights) > 1 else None
+            int4_mod = self._int4_linear_for(call.weights[0])
             linear_fn = core.linear
             lora_binding = self._resolve_lora_linear_target(call.weights[0])
             needs_tp_reduce = (
                 self.tp_size > 1 and _tp_shard_kind(call.weights[0]) == "row_dim1"
             )
             reduce_fn = self._all_reduce
-            if lora_binding is not None and self._lora is not None:
+            if int4_mod is not None:
+                if lora_binding is not None and self._lora is not None:
+                    lora_layer_idx, lora_target = lora_binding
+                    lora_state = self._lora
+
+                    def _run_int4_lora_linear(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        x: tensorplay.Tensor,
+                        _m=int4_mod,
+                        _b=bias,
+                        _ls=lora_state,
+                        _li=lora_layer_idx,
+                        _lt=lora_target,
+                        _red=needs_tp_reduce,
+                        _rf=reduce_fn,
+                    ) -> tensorplay.Tensor:
+                        out = _m(x)
+                        if batch.lora_slots is not None:
+                            _ls.apply(_lt, x, out, batch.lora_slots, layer_index=_li)
+                        if _red:
+                            _rf(out)
+                        return out if _b is None else out + _b
+
+                    fn = _run_int4_lora_linear
+                elif needs_tp_reduce:
+                    def _run_int4_tp_linear(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        x: tensorplay.Tensor,
+                        _m=int4_mod,
+                        _b=bias,
+                        _rf=reduce_fn,
+                    ) -> tensorplay.Tensor:
+                        out = _m(x)
+                        _rf(out)
+                        return out if _b is None else out + _b
+
+                    fn = _run_int4_tp_linear
+                elif bias is None:
+                    fn = lambda batch, cache, x, _m=int4_mod: _m(x)
+                else:
+                    fn = lambda batch, cache, x, _m=int4_mod, _b=bias: _m(x) + _b
+            elif lora_binding is not None and self._lora is not None:
                 lora_layer_idx, lora_target = lora_binding
                 lora_state = self._lora
 
@@ -1794,7 +2299,151 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 or gate_up_bias is not None
                 or swiglu_limit > 0.0
             )
-            if not use_portable_moe:
+            gu_int4 = self._int4_moe_weights.get(call.weights[1])
+            dn_int4 = self._int4_moe_weights.get(call.weights[2])
+            if gu_int4 is not None and dn_int4 is not None:
+                moe_kernels = self.kernel_bindings.moe
+                linear_fn = core.linear
+                use_marlin = (
+                    gu_int4.marlin_q is not None
+                    and dn_int4.marlin_q is not None
+                    and router_bias is None
+                    and gate_up_bias is None
+                    and swiglu_limit == 0.0
+                )
+                use_grouped_int4 = (
+                    not use_marlin
+                    and self.kernel_policy.use_triton
+                    and gu_int4.scale_zero is not None
+                    and dn_int4.scale_zero is not None
+                    and router_bias is None
+                    and gate_up_bias is None
+                    and swiglu_limit == 0.0
+                )
+                if use_marlin or use_grouped_int4:
+                    def _run_cuda_int4_moe(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        x: tensorplay.Tensor,
+                        _gw=gate_w,
+                        _gu=gu_int4,
+                        _dn=dn_int4,
+                        _sb=score_bias,
+                        _tk=top_k,
+                        _nt=norm_topk,
+                        _sf=scoring_func,
+                        _rs=route_scale,
+                        _mk=moe_kernels,
+                        _lf=linear_fn,
+                        _um=use_marlin,
+                    ) -> tensorplay.Tensor:
+                        router_logits = _lf(x, _gw)
+                        if _sf == "sigmoid" or _sb is not None:
+                            scores = tensorplay.sigmoid(router_logits.float())
+                            choice = scores + _sb.float() if _sb is not None else scores
+                            _, topk_ids = tensorplay.topk(choice, _tk, dim=-1)
+                            topk_weights = scores.gather(-1, topk_ids)
+                            if _nt:
+                                topk_weights = topk_weights / (
+                                    topk_weights.sum(dim=-1, keepdim=True) + 1e-20
+                                )
+                            topk_ids = topk_ids.to(tensorplay.int32)
+                            topk_weights = topk_weights.to(tensorplay.float32)
+                        elif _tk == 1:
+                            topk_weights, topk_ids = _mk.top1(
+                                router_logits, normalize=_nt
+                            )
+                        else:
+                            topk_weights, topk_ids = _mk.topk(
+                                router_logits, _tk, normalize=_nt
+                            )
+                        if _um:
+                            from megainfer.kernels.marlin_moe import grouped_marlin_moe
+
+                            assert _gu.marlin_q is not None and _gu.marlin_s is not None
+                            assert _dn.marlin_q is not None and _dn.marlin_s is not None
+                            out = grouped_marlin_moe(
+                                x,
+                                topk_ids,
+                                topk_weights,
+                                _gu.marlin_q,
+                                _gu.marlin_s,
+                                _dn.marlin_q,
+                                _dn.marlin_s,
+                                use_gelu=(
+                                    self.manifest.metadata.hidden_act
+                                    in {"gelu", "gelu_pytorch_tanh", "gelu_new", "gelu_fast"}
+                                ),
+                            )
+                        else:
+                            from megainfer.kernels.moe_grouped_int4 import (
+                                routed_moe_grouped_int4,
+                            )
+
+                            assert _gu.packed_u8 is not None and _gu.scale_zero is not None
+                            assert _dn.packed_u8 is not None and _dn.scale_zero is not None
+                            out = routed_moe_grouped_int4(
+                                x,
+                                _gu.packed_u8,
+                                _gu.scale_zero,
+                                _dn.packed_u8,
+                                _dn.scale_zero,
+                                topk_ids,
+                                topk_weights,
+                                group_size=_gu.group_size,
+                                num_experts=_gu.num_experts,
+                                gate_softcap=0.0,
+                                up_softcap=0.0,
+                                interleaved=False,
+                                cap_fn=lambda g, u, _gs, _us: F.silu(g) * u,
+                            )
+                        out = out * _rs if _rs != 1.0 else out
+                        if self.tp_size > 1:
+                            self._all_reduce(out)
+                        return out
+
+                    fn = _run_cuda_int4_moe
+                else:
+                    def _run_portable_int4_moe(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        x: tensorplay.Tensor,
+                        _gw=gate_w,
+                        _gu=gu_int4,
+                        _dn=dn_int4,
+                        _sb=score_bias,
+                        _rb=router_bias,
+                        _gub=gate_up_bias,
+                        _dnb=down_bias,
+                        _tk=top_k,
+                        _nt=norm_topk,
+                        _sf=scoring_func,
+                        _rs=route_scale,
+                        _lim=swiglu_limit,
+                        _alp=swiglu_alpha,
+                    ) -> tensorplay.Tensor:
+                        out = _portable_int4_moe_ffn(
+                            x,
+                            _gw,
+                            _gu,
+                            _dn,
+                            top_k=_tk,
+                            norm_topk_prob=_nt,
+                            scoring_func=_sf,
+                            score_bias=_sb,
+                            router_bias=_rb,
+                            gate_up_bias=_gub,
+                            down_bias=_dnb,
+                            swiglu_limit=_lim,
+                            swiglu_alpha=_alp,
+                        )
+                        out = out * _rs if _rs != 1.0 else out
+                        if self.tp_size > 1:
+                            self._all_reduce(out)
+                        return out
+
+                    fn = _run_portable_int4_moe
+            elif not use_portable_moe:
                 moe_kernels = self.kernel_bindings.moe
                 policy = self.kernel_policy
                 linear_fn = core.linear

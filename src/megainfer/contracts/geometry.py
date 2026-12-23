@@ -45,6 +45,22 @@ class GeometryError(ValueError):
     """Raised when a manifest or config declares an invalid model geometry."""
 
 
+def normalize_quantized_shapes(
+    shapes: Mapping[str, tuple[int, ...]],
+) -> dict[str, tuple[int, ...]]:
+    """Project ``compressed-tensors`` W4A16 ``*_packed``/``*_scale`` pairs to logical ``.weight`` shapes."""
+
+    if not shapes:
+        return {}
+    out = dict(shapes)
+    for key, shape in shapes.items():
+        if key.endswith(".weight_packed") and len(shape) == 2:
+            base = key[: -len("_packed")]
+            if base not in out and f"{base}_scale" in shapes:
+                out[base] = (int(shape[0]), int(shape[1]) * 8)
+    return out
+
+
 def read_safetensors_shapes(model_path: str | Path) -> dict[str, tuple[int, ...]]:
     """Read ``{tensor_name: shape}`` directly from ``.safetensors`` headers (0 payload I/O)."""
 
@@ -281,6 +297,7 @@ class CausalLMGeometry:
 
         if not shapes:
             return self
+        shapes = normalize_quantized_shapes(shapes)
         prefix, container = detect_weight_prefix_and_container(shapes)
         hp0 = f"{prefix}{container}.0"
         lm_head_keys = (

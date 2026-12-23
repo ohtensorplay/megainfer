@@ -106,6 +106,19 @@ __global__ void gelu_mul(const nv_bfloat16* gate_up, nv_bfloat16* activation,
   }
 }
 
+__global__ void silu_mul(const nv_bfloat16* gate_up, nv_bfloat16* activation,
+                         int elements, int width) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < elements;
+       i += blockDim.x * gridDim.x) {
+    const int gate = (i / width) * width * 2 + i % width;
+    const float x = __bfloat162float(gate_up[gate]);
+    const float silu = x / (1.0f + expf(-x));
+    activation[i] = __float2bfloat16(
+        __bfloat162float(__float2bfloat16(silu)) *
+        __bfloat162float(gate_up[gate + width]));
+  }
+}
+
 __global__ void reduce_routes(const nv_bfloat16* down, const float* weights,
                               nv_bfloat16* output, int tokens, int top_k,
                               int hidden) {
@@ -262,13 +275,14 @@ extern "C" int megainfer_marlin_project(
   return cudaGetLastError();
 }
 
-extern "C" int megainfer_marlin_moe(
+extern "C" int megainfer_marlin_moe_act(
     const void* x, const int64_t* ids, const float* weights,
     const void* q13, const void* s13, const void* q2, const void* s2,
     int* sorted, int* expert_ids, int* padded, int* locks, void* temporary,
     void* stage, void* activation, void* output, int tokens, int top_k,
     int experts, int hidden, int intermediate, int block_rows, int up_config,
-    int down_config, int up_grid, int down_grid, void* raw_stream) {
+    int down_config, int up_grid, int down_grid, int use_gelu,
+    void* raw_stream) {
   const auto stream = reinterpret_cast<cudaStream_t>(raw_stream);
   const int routes = tokens * top_k;
   auto error = cudaMemsetAsync(locks, 0, std::max(up_grid, down_grid) * sizeof(int),
@@ -280,10 +294,16 @@ extern "C" int megainfer_marlin_moe(
           temporary, locks, tokens, 2 * intermediate, hidden, top_k, up_grid,
           stream);
   const int elements = routes * intermediate;
-  gelu_mul<<<std::min((elements + kThreads - 1) / kThreads, 4096),
-             kThreads, 0, stream>>>(static_cast<const nv_bfloat16*>(stage),
-                                  static_cast<nv_bfloat16*>(activation),
-                                  elements, intermediate);
+  const int act_blocks = std::min((elements + kThreads - 1) / kThreads, 4096);
+  if (use_gelu) {
+    gelu_mul<<<act_blocks, kThreads, 0, stream>>>(
+        static_cast<const nv_bfloat16*>(stage),
+        static_cast<nv_bfloat16*>(activation), elements, intermediate);
+  } else {
+    silu_mul<<<act_blocks, kThreads, 0, stream>>>(
+        static_cast<const nv_bfloat16*>(stage),
+        static_cast<nv_bfloat16*>(activation), elements, intermediate);
+  }
   project(kConfigs[down_config], activation, q2, s2, sorted, expert_ids, padded,
           stage, temporary, locks, routes, hidden, intermediate, 1, down_grid,
           stream);
@@ -292,4 +312,18 @@ extern "C" int megainfer_marlin_moe(
       static_cast<const nv_bfloat16*>(stage), weights,
       static_cast<nv_bfloat16*>(output), tokens, top_k, hidden);
   return cudaGetLastError();
+}
+
+extern "C" int megainfer_marlin_moe(
+    const void* x, const int64_t* ids, const float* weights,
+    const void* q13, const void* s13, const void* q2, const void* s2,
+    int* sorted, int* expert_ids, int* padded, int* locks, void* temporary,
+    void* stage, void* activation, void* output, int tokens, int top_k,
+    int experts, int hidden, int intermediate, int block_rows, int up_config,
+    int down_config, int up_grid, int down_grid, void* raw_stream) {
+  return megainfer_marlin_moe_act(
+      x, ids, weights, q13, s13, q2, s2, sorted, expert_ids, padded, locks,
+      temporary, stage, activation, output, tokens, top_k, experts, hidden,
+      intermediate, block_rows, up_config, down_config, up_grid, down_grid,
+      1, raw_stream);
 }

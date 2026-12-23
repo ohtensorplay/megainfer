@@ -79,6 +79,10 @@ def _library(major: int, minor: int) -> ctypes.CDLL:
         [ctypes.c_void_p] * 15 + [ctypes.c_int] * 10 + [ctypes.c_void_p]
     )
     lib.megainfer_marlin_moe.restype = ctypes.c_int
+    lib.megainfer_marlin_moe_act.argtypes = (
+        [ctypes.c_void_p] * 15 + [ctypes.c_int] * 11 + [ctypes.c_void_p]
+    )
+    lib.megainfer_marlin_moe_act.restype = ctypes.c_int
     return lib
 
 
@@ -115,10 +119,14 @@ def supports_marlin_moe(
     return int(properties.major) >= 8
 
 
+def _device_index(device: tensorplay.device) -> int:
+    idx = device.index
+    return int(idx) if idx is not None and idx >= 0 else int(tensorplay.cuda.current_device())
+
+
 def prepare_marlin_moe(device: tensorplay.device) -> None:
     """Prepare Marlin before checkpoint loading or CUDA graph capture."""
-    index = device.index if device.index is not None else tensorplay.cuda.current_device()
-    _prepare(index)
+    _prepare(_device_index(device))
 
 
 def pack_experts(
@@ -128,14 +136,15 @@ def pack_experts(
     experts, n, half_k = packed.shape
     k = half_k * 2
     device = packed.device
-    lib, _, _ = _prepare(device.index)
+    dev_idx = _device_index(device)
+    lib, _, _ = _prepare(dev_idx)
     q = tensorplay.empty(
         (experts, k // 16, n * 2), device=device, dtype=tensorplay.int32
     )
     s = tensorplay.empty(
         (experts, k // _GROUP, n), device=device, dtype=tensorplay.bfloat16
     )
-    with tensorplay.cuda.device(device.index):
+    with tensorplay.cuda.device(dev_idx):
         error = lib.megainfer_marlin_moe_pack(
             packed.data_ptr(),
             scale_zero.data_ptr(),
@@ -181,7 +190,8 @@ def marlin_project(
     device = hidden_states.device
     if not rows:
         return tensorplay.empty((0, n), device=device, dtype=hidden_states.dtype)
-    lib, sms, grids = _prepare(device.index)
+    dev_idx = _device_index(device)
+    lib, sms, grids = _prepare(dev_idx)
     block_rows = next(size for size in (8, 16, 32, 64) if rows <= size or size == 64)
     config, grid = _launch_config(block_rows, k, n, rows, sms, grids)
     blocks = (rows + block_rows - 1) // block_rows
@@ -206,7 +216,7 @@ def marlin_project(
         temporary,
         output,
     )
-    with tensorplay.cuda.device(device.index):
+    with tensorplay.cuda.device(dev_idx):
         error = lib.megainfer_marlin_project(
             *(item.data_ptr() for item in inputs),
             rows,
@@ -230,6 +240,8 @@ def grouped_marlin_moe(
     s13: tensorplay.Tensor,
     q2: tensorplay.Tensor,
     s2: tensorplay.Tensor,
+    *,
+    use_gelu: bool = True,
 ) -> tensorplay.Tensor:
     """Compute the two expert projections and sum weighted routes in FP32.
 
@@ -245,7 +257,8 @@ def grouped_marlin_moe(
     experts = int(q13.shape[0])
     intermediate = int(q2.shape[1]) * 16
     device = hidden_states.device
-    lib, sms, grids = _prepare(device.index)
+    dev_idx = _device_index(device)
+    lib, sms, grids = _prepare(dev_idx)
     for block_rows in (8, 16, 32, 48, 64):
         if routes * 10 < experts * block_rows * 9:
             break
@@ -296,8 +309,8 @@ def grouped_marlin_moe(
         activation,
         output,
     )
-    with tensorplay.cuda.device(device.index):
-        error = lib.megainfer_marlin_moe(
+    with tensorplay.cuda.device(dev_idx):
+        error = lib.megainfer_marlin_moe_act(
             *(item.data_ptr() for item in inputs),
             tokens,
             top_k,
@@ -309,6 +322,7 @@ def grouped_marlin_moe(
             down_config,
             up_grid,
             down_grid,
+            1 if use_gelu else 0,
             tensorplay.cuda.current_stream(device).cuda_stream,
         )
     if error:

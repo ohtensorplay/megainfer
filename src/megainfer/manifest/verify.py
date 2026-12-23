@@ -176,7 +176,20 @@ def verify_manifest(
                 if w.transform != "alias"
                 for src in w.sources
             }
-            missing_sources = tuple(sorted(required - present))
+
+            def _is_present(src: str) -> bool:
+                if src in present:
+                    return True
+                if src.endswith(".weight"):
+                    return (
+                        f"{src}_packed" in present
+                        and f"{src}_scale" in present
+                    )
+                return False
+
+            missing_sources = tuple(
+                sorted(src for src in required if not _is_present(src))
+            )
             if missing_sources:
                 raise ManifestError(
                     f"checkpoint is missing {len(missing_sources)} source weights "

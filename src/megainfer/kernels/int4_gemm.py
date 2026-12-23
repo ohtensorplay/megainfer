@@ -412,6 +412,10 @@ def int4_dequant_gemm(
     if block_m < 16:
         block_m = 16
     plan["block_m"] = block_m
+    block_k = int(plan["block_k"])
+    while block_k > group_size and (block_k > k or k % block_k != 0):
+        block_k //= 2
+    plan["block_k"] = max(group_size, block_k)
     splits = _split_k(plan, n, k)
     k_per_slice = triton.cdiv(k, splits)
     k_per_slice = triton.cdiv(k_per_slice, plan["block_k"]) * plan["block_k"]
