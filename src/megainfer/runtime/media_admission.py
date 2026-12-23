@@ -15,8 +15,10 @@ from megainfer.contracts.request import (
     SamplingParams,
     VideoInput,
 )
-from megainfer.models.qwen2_5_omni import build_omni_mrope_positions
-from megainfer.models.qwen3_5 import build_mrope_positions
+from megainfer.models.components.mrope import (
+    build_mrope_positions,
+    build_omni_mrope_positions,
+)
 from megainfer.runtime.audio_pipeline import ResolvedAudios
 from megainfer.runtime.tokenizer import ModelTokenizer
 from megainfer.runtime.vision_pipeline import (

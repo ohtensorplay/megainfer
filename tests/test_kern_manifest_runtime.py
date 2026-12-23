@@ -23,7 +23,7 @@ from megainfer.manifest import (
     hash_file_sha256,
     verify_manifest_package,
 )
-from megainfer.models.generic_causal_lm import GenericCausalLM
+from megainfer.models import load_native_model
 from megainfer.pack import main as pack_cli_main
 from megainfer.runtime.batch import BatchPhase, ExecutionBatch
 from megainfer.runtime.cache import PagedKVCache
@@ -152,11 +152,16 @@ def test_manifest_runtime_matches_native_generic_causal_lm_logits(
     _manifest, report = verify_manifest_package(ckpt, check_weights=True)
     assert report.ok and report.safetensors_checked
 
-    native_model, _ = GenericCausalLM.from_pretrained(
+    from megainfer.kernels.bindings import bind_kernel_plan
+
+    policy = KernelPolicy(use_triton=False)
+    bindings = bind_kernel_plan(policy, device="cpu", dtype=tensorplay.float32)
+    native_model, _ = load_native_model(
         ckpt,
         device="cpu",
         dtype=tensorplay.float32,
-        kernel_policy=KernelPolicy(use_triton=False),
+        kernel_policy=policy,
+        kernel_bindings=bindings,
     )
     manifest_rt = ManifestRuntime.load(
         ckpt,
@@ -331,9 +336,9 @@ def test_pack_cli_and_cold_verification_zero_tensorplay_import(
 def test_qwen3_moe_manifest_matches_native_qwen3_and_verifies_in_rust(
     tmp_path: Path,
 ) -> None:
-    """Sparse MoE (qwen3_moe) compiles to manifest.json, matches native Qwen3, and verifies in Rust."""
+    """Sparse MoE (qwen3_moe) compiles to manifest.json, executes via ManifestRuntime, and verifies in Rust."""
 
-    from megainfer.models.qwen3 import Qwen3ForCausalLM
+    from megainfer.kernels.bindings import bind_kernel_plan
 
     root = tmp_path / "qwen3_moe"
     root.mkdir(parents=True, exist_ok=True)
@@ -408,12 +413,14 @@ def test_qwen3_moe_manifest_matches_native_qwen3_and_verifies_in_rust(
     _m, report = verify_manifest_package(root, check_weights=True)
     assert report.ok and report.safetensors_checked
 
-    # Compare against hand-written Qwen3ForCausalLM on both prefill and decode.
-    native_model, _ = Qwen3ForCausalLM.from_pretrained(
+    policy = KernelPolicy(use_triton=False)
+    bindings = bind_kernel_plan(policy, device="cpu", dtype=tensorplay.float32)
+    native_model, _ = load_native_model(
         root,
         device="cpu",
         dtype=tensorplay.float32,
-        kernel_policy=KernelPolicy(use_triton=False),
+        kernel_policy=policy,
+        kernel_bindings=bindings,
     )
     manifest_rt = ManifestRuntime.load(
         root,
@@ -477,7 +484,7 @@ def test_nanbeige_looped_manifest_matches_native_and_runs_in_engine(
 ) -> None:
     """Looped transformer (num_loops=2) unrolls into manifest with shared weights and per-loop KV."""
 
-    from megainfer.models.nanbeige import NanbeigeForCausalLM
+    from megainfer.kernels.bindings import bind_kernel_plan
 
     root = tmp_path / "nanbeige"
     root.mkdir(parents=True, exist_ok=True)
@@ -552,11 +559,14 @@ def test_nanbeige_looped_manifest_matches_native_and_runs_in_engine(
     _m, report = verify_manifest_package(root, check_weights=True)
     assert report.ok
 
-    native_model, _ = NanbeigeForCausalLM.from_pretrained(
+    policy = KernelPolicy(use_triton=False)
+    bindings = bind_kernel_plan(policy, device="cpu", dtype=tensorplay.float32)
+    native_model, _ = load_native_model(
         root,
         device="cpu",
         dtype=tensorplay.float32,
-        kernel_policy=KernelPolicy(use_triton=False),
+        kernel_policy=policy,
+        kernel_bindings=bindings,
     )
     manifest_rt = ManifestRuntime.load(
         root,

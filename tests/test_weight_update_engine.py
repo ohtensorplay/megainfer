@@ -11,9 +11,6 @@ import pytest
 import tensorplay
 from tensorplay.serialization import load, save
 
-from megainfer.kernels.ops import KernelPolicy
-from megainfer.models.generic_causal_lm.config import GenericCausalLMConfig
-from megainfer.models.generic_causal_lm.model import GenericCausalLM
 from megainfer.runtime.cache import KVCacheManager
 from megainfer.runtime.engine import Engine, EngineConfig, EngineError
 from megainfer.runtime.weight_identity import parameter_digest
@@ -63,65 +60,25 @@ def _write_tiny_checkpoint(root: Path, *, bump: float = 0.0) -> None:
         ),
         encoding="utf-8",
     )
-    config = GenericCausalLMConfig(
-        model_type="llama",
-        vocab_size=128,
-        hidden_size=16,
-        intermediate_size=16,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=8,
-        max_position_embeddings=64,
-        rms_norm_eps=1e-6,
-        rope_theta=10_000.0,
-        tie_word_embeddings=False,
-        qkv_bias=False,
-        qk_norm=False,
-        num_experts=0,
-        experts_per_token=0,
-        moe_intermediate_size=0,
-        norm_topk_prob=False,
-        decoder_sparse_step=1,
-        mlp_only_layers=(),
-    )
     tensorplay.manual_seed(1234)
-    model = GenericCausalLM(
-        config,
-        device="cpu",
-        dtype=tensorplay.float32,
-        kernel_policy=KernelPolicy(use_triton=False),
-    )
-    sources: dict[str, tensorplay.Tensor] = {}
-    for name, parameter in model.named_parameters():
-        value = parameter.detach().clone()
-        if bump and name == "model.embed_tokens.weight":
-            value = value + bump
-        if name == "model.layers.0.self_attn.qkv_proj.weight":
-            attention = model.model.layers[0].self_attn
-            offsets = {
-                "q_proj": (0, attention.query_width),
-                "k_proj": (
-                    attention.query_width,
-                    attention.query_width + attention.kv_width,
-                ),
-                "v_proj": (
-                    attention.query_width + attention.kv_width,
-                    attention.query_width + 2 * attention.kv_width,
-                ),
-            }
-            for projection, (start, end) in offsets.items():
-                sources[
-                    f"model.layers.0.self_attn.{projection}.weight"
-                ] = value[start:end]
-            continue
-        if name == "model.layers.0.mlp.gate_up_weight":
-            intermediate = config.intermediate_size
-            sources["model.layers.0.mlp.gate_proj.weight"] = value[:intermediate]
-            sources["model.layers.0.mlp.up_proj.weight"] = value[intermediate:]
-            continue
-        source_name = "lm_head.weight" if name == "lm_head_weight" else name
-        sources[source_name] = value
+    scale = 0.05
+    embed = tensorplay.randn((128, 16), dtype=tensorplay.float32) * scale
+    if bump:
+        embed = embed + bump
+    sources: dict[str, tensorplay.Tensor] = {
+        "model.embed_tokens.weight": embed,
+        "model.norm.weight": tensorplay.ones((16,), dtype=tensorplay.float32),
+        "lm_head.weight": tensorplay.randn((128, 16), dtype=tensorplay.float32) * scale,
+        "model.layers.0.input_layernorm.weight": tensorplay.ones((16,), dtype=tensorplay.float32),
+        "model.layers.0.post_attention_layernorm.weight": tensorplay.ones((16,), dtype=tensorplay.float32),
+        "model.layers.0.self_attn.q_proj.weight": tensorplay.randn((16, 16), dtype=tensorplay.float32) * scale,
+        "model.layers.0.self_attn.k_proj.weight": tensorplay.randn((8, 16), dtype=tensorplay.float32) * scale,
+        "model.layers.0.self_attn.v_proj.weight": tensorplay.randn((8, 16), dtype=tensorplay.float32) * scale,
+        "model.layers.0.self_attn.o_proj.weight": tensorplay.randn((16, 16), dtype=tensorplay.float32) * scale,
+        "model.layers.0.mlp.gate_proj.weight": tensorplay.randn((16, 16), dtype=tensorplay.float32) * scale,
+        "model.layers.0.mlp.up_proj.weight": tensorplay.randn((16, 16), dtype=tensorplay.float32) * scale,
+        "model.layers.0.mlp.down_proj.weight": tensorplay.randn((16, 16), dtype=tensorplay.float32) * scale,
+    }
     save(sources, str(root / "model.safetensors"))
 
 
@@ -404,48 +361,53 @@ def test_engine_update_weights_from_tensors_and_sparse_deltas(tmp_path):
         assert engine.weight_digest == result["digest"]
 
         # A partial source mapping updates only the named checkpoint tensor.
-        target_name = "model.layers.0.mlp.down_proj.weight"
+        source_name = "model.layers.0.mlp.down_proj.weight"
         parameters = dict(engine.model.named_parameters())
-        original = parameters[target_name].detach().cpu()
+        param_name = (
+            source_name
+            if source_name in parameters
+            else "_weight_params.layers__0__mlp__down_proj__weight"
+        )
+        embed_param_name = (
+            "model.embed_tokens.weight"
+            if "model.embed_tokens.weight" in parameters
+            else "_weight_params.embed_tokens__weight"
+        )
+        original = parameters[param_name].detach().cpu()
         updated = tensorplay.zeros(
             tuple(original.shape), dtype=original.dtype
         )
-        previous_embed = _raw_bytes(
-            parameters["model.embed_tokens.weight"]
-        )
+        previous_embed = _raw_bytes(parameters[embed_param_name])
         result = engine.update_weights_from_tensors(
             {
-                "model.layers.0.mlp.down_proj.weight": updated,
+                source_name: updated,
             },
             partial=True,
         )
         assert result["partial"] is True
         assert result["source_tensors"] == 1
         assert result["version"] == 2
-        assert _raw_bytes(parameters[target_name]) == _raw_bytes(updated)
+        assert _raw_bytes(parameters[param_name]) == _raw_bytes(updated)
         # Tensors not present in the partial map are untouched.
-        assert (
-            _raw_bytes(parameters["model.embed_tokens.weight"])
-            == previous_embed
-        )
+        assert _raw_bytes(parameters[embed_param_name]) == previous_embed
         assert {
             name: parameter.data_ptr() for name, parameter in params
         } == pointers
 
         # Sparse byte-range deltas write directly into VMM-backed storage.
-        raw = _raw_bytes(parameters[target_name])
+        raw = _raw_bytes(parameters[param_name])
         desired = bytearray(raw)
         desired[0] ^= 0x01
         result = engine.apply_weight_deltas(
             {
-                target_name: [(0, bytes(desired[:1]))],
+                param_name: [(0, bytes(desired[:1]))],
             }
         )
         assert result["source"] == "delta"
         assert result["changed_tensors"] == 1
         assert result["changed_bytes"] == 1
         assert result["version"] == 3
-        assert _raw_bytes(parameters[target_name]) == bytes(desired)
+        assert _raw_bytes(parameters[param_name]) == bytes(desired)
         assert {
             name: parameter.data_ptr() for name, parameter in params
         } == pointers
@@ -456,12 +418,12 @@ def test_engine_update_weights_from_tensors_and_sparse_deltas(tmp_path):
             engine.apply_weight_deltas({"not.a.parameter": [(0, b"x")]})
         with pytest.raises(EngineError, match="out of bounds"):
             engine.apply_weight_deltas(
-                {target_name: [(10**9, b"xx")]}
+                {param_name: [(10**9, b"xx")]}
             )
         assert engine.weight_version == 3
         # Fast path trusts a trainer-supplied digest instead of rescanning.
         result = engine.apply_weight_deltas(
-            {target_name: [(0, bytes([desired[0] ^ 0x02]))]},
+            {param_name: [(0, bytes([desired[0] ^ 0x02]))]},
             expected_digest="a" * 64,
             compute_digest=False,
         )

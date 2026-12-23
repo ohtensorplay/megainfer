@@ -334,10 +334,7 @@ def test_fast_dllm_prefix_dual_kv_cache_and_contiguous_cache() -> None:
     assert v_all.shape == (1, 2, 12, 16)
     assert dual.prefix_len == 4 and dual.suffix_len == 5
 
-    # Verify ContiguousPrefixKVCache & DiffusionGemma unification
-    from megainfer.models.diffusiongemma.model import DiffusionKVCache
-
-    assert issubclass(DiffusionKVCache, ContiguousPrefixKVCache)
+    # Verify ContiguousPrefixKVCache pre-allocated zero-copy encoder KV store
     contig = ContiguousPrefixKVCache.allocate_specs(
         layer_num_kv_heads=[2, 4],
         layer_head_dims=[16, 16],
@@ -347,6 +344,9 @@ def test_fast_dllm_prefix_dual_kv_cache_and_contiguous_cache() -> None:
     )
     assert contig.capacity == 32
     assert contig.nbytes() == (32 * 2 * 16 + 32 * 4 * 16) * 2 * 4
+    contig.length = 10
+    contig.reset()
+    assert contig.length == 0
 
 
 def test_rolling_temporal_kv_cache_and_streaming_avatar_cpu() -> None:

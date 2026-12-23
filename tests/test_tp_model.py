@@ -1,108 +1,134 @@
+# Copyright 2026 TensorPlay Authors
+# SPDX-License-Identifier: Apache-2.0
+"""Tensor-parallel geometry and collective-call tests on declarative ManifestModel."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
 import tensorplay
 
+from megainfer.kernels.bindings import bind_kernel_plan
 from megainfer.kernels.ops import KernelPolicy
-from megainfer.models.generic_causal_lm.config import GenericCausalLMConfig
-from megainfer.models.generic_causal_lm.model import (
-    GenericCausalLM,
-    GenericDenseMLP,
-)
+from megainfer.manifest.compiler import try_compile_day0_manifest
+from megainfer.manifest.runtime import ManifestModel
+from megainfer.runtime.batch import BatchPhase, ExecutionBatch
+from megainfer.runtime.cache import PagedKVCache
 from megainfer.runtime.collectives import RecordingCollectiveGroup
 
 
-def _config(**overrides: object) -> GenericCausalLMConfig:
-    payload = dict(
-        model_type="llama",
-        vocab_size=256,
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=1,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=8,
-        max_position_embeddings=128,
-        rms_norm_eps=1e-6,
-        rope_theta=10000.0,
-        tie_word_embeddings=False,
-        qkv_bias=False,
-        qk_norm=False,
-        num_experts=0,
-        experts_per_token=0,
-        moe_intermediate_size=0,
-        norm_topk_prob=False,
-        decoder_sparse_step=1,
-        mlp_only_layers=(),
-    )
-    payload.update(overrides)
-    return GenericCausalLMConfig(**payload)  # type: ignore[arg-type]
+def _write_llama_ckpt(root: Path, *, tied: bool = False) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    vocab, hidden, inter, heads, kv_heads, hd = 64, 32, 64, 4, 2, 8
+    cfg = {
+        "model_type": "llama",
+        "vocab_size": vocab,
+        "hidden_size": hidden,
+        "intermediate_size": inter,
+        "num_hidden_layers": 1,
+        "num_attention_heads": heads,
+        "num_key_value_heads": kv_heads,
+        "head_dim": hd,
+        "max_position_embeddings": 64,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": tied,
+    }
+    (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    tensors: dict[str, tensorplay.Tensor] = {
+        "model.embed_tokens.weight": tensorplay.zeros((vocab, hidden), dtype=tensorplay.float32),
+        "model.norm.weight": tensorplay.ones((hidden,), dtype=tensorplay.float32),
+        "model.layers.0.input_layernorm.weight": tensorplay.ones((hidden,), dtype=tensorplay.float32),
+        "model.layers.0.post_attention_layernorm.weight": tensorplay.ones((hidden,), dtype=tensorplay.float32),
+        "model.layers.0.self_attn.q_proj.weight": tensorplay.zeros((heads * hd, hidden), dtype=tensorplay.float32),
+        "model.layers.0.self_attn.k_proj.weight": tensorplay.zeros((kv_heads * hd, hidden), dtype=tensorplay.float32),
+        "model.layers.0.self_attn.v_proj.weight": tensorplay.zeros((kv_heads * hd, hidden), dtype=tensorplay.float32),
+        "model.layers.0.self_attn.o_proj.weight": tensorplay.zeros((hidden, heads * hd), dtype=tensorplay.float32),
+        "model.layers.0.mlp.gate_proj.weight": tensorplay.zeros((inter, hidden), dtype=tensorplay.float32),
+        "model.layers.0.mlp.up_proj.weight": tensorplay.zeros((inter, hidden), dtype=tensorplay.float32),
+        "model.layers.0.mlp.down_proj.weight": tensorplay.zeros((hidden, inter), dtype=tensorplay.float32),
+    }
+    if not tied:
+        tensors["lm_head.weight"] = tensorplay.zeros((vocab, hidden), dtype=tensorplay.float32)
+    tensorplay.save(tensors, str(root / "model.safetensors"))
+    return root
 
 
-def test_tp1_model_keeps_full_geometry():
-    model = GenericCausalLM(
-        _config(),
+def _load(ckpt: Path, *, tp_size: int = 1, tp_rank: int = 0, collective=None) -> ManifestModel:
+    policy = KernelPolicy(use_triton=False)
+    bindings = bind_kernel_plan(policy, device="cpu", dtype=tensorplay.float32)
+    manifest = try_compile_day0_manifest(ckpt, dtype="float32")
+    assert manifest is not None
+    model, _ = ManifestModel.from_manifest(
+        manifest,
+        ckpt,
         device="cpu",
         dtype=tensorplay.float32,
-        kernel_policy=KernelPolicy(use_triton=False),
+        kernel_policy=policy,
+        kernel_bindings=bindings,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+        collective=collective,
+        _already_verified=True,
     )
-    layer = model.model.layers[0]
-    assert layer.self_attn.qkv_proj.weight.shape == (64, 32)  # q32 + k16 + v16
-    assert layer.self_attn.o_proj.weight.shape == (32, 32)
-    assert layer.mlp.gate_up_weight.shape == (128, 32)
-    assert layer.mlp.down_proj.weight.shape == (32, 64)
-    assert model.lm_head_weight is not None
-    assert model.lm_head_weight.shape == (256, 32)
+    return model
+
+
+def test_tp1_model_keeps_full_geometry(tmp_path: Path) -> None:
+    model = _load(_write_llama_ckpt(tmp_path / "tp1"))
+    assert model._weight_map["layers.0.self_attn.qkv.weight"].shape == (64, 32)
+    assert model._weight_map["layers.0.self_attn.o_proj.weight"].shape == (32, 32)
+    assert model._weight_map["layers.0.mlp.gate_up.weight"].shape == (128, 32)
+    assert model._weight_map["layers.0.mlp.down_proj.weight"].shape == (32, 64)
+    assert model._weight_map["lm_head.weight"].shape == (64, 32)
     assert model.tp_size == 1
 
 
-def test_tp2_model_builds_rank_local_geometry():
+def test_tp2_model_builds_rank_local_geometry(tmp_path: Path) -> None:
     fake = RecordingCollectiveGroup(rank=1, world_size=2)
-    model = GenericCausalLM(
-        _config(),
-        device="cpu",
-        dtype=tensorplay.float32,
-        kernel_policy=KernelPolicy(use_triton=False),
-        tp_size=2,
-        tp_rank=1,
-        collective=fake,
-    )
-    layer = model.model.layers[0]
-    assert layer.self_attn.num_query_heads == 2
-    assert layer.self_attn.num_kv_heads == 1
-    assert layer.self_attn.qkv_proj.weight.shape == (32, 32)  # q16 + k8 + v8
-    assert layer.self_attn.o_proj.weight.shape == (32, 16)
-    assert layer.mlp.gate_up_weight.shape == (64, 32)
-    assert layer.mlp.down_proj.weight.shape == (32, 32)
-    assert model.lm_head_weight is not None
-    assert model.lm_head_weight.shape == (128, 32)
-    assert model._shard_lm_head is True
+    model = _load(_write_llama_ckpt(tmp_path / "tp2"), tp_size=2, tp_rank=1, collective=fake)
+    assert model.config.num_attention_heads == 2
+    assert model.config.num_key_value_heads == 1
+    assert model._weight_map["layers.0.self_attn.qkv.weight"].shape == (32, 32)
+    assert model._weight_map["layers.0.self_attn.o_proj.weight"].shape == (32, 16)
+    assert model._weight_map["layers.0.mlp.gate_up.weight"].shape == (64, 32)
+    assert model._weight_map["layers.0.mlp.down_proj.weight"].shape == (32, 32)
     assert model._all_reduce == fake.all_reduce
 
 
-def test_tied_head_is_not_sharded():
-    model = GenericCausalLM(
-        _config(tie_word_embeddings=True),
-        device="cpu",
-        dtype=tensorplay.float32,
-        kernel_policy=KernelPolicy(use_triton=False),
-        tp_size=2,
-        tp_rank=0,
-    )
-    assert model.lm_head_weight is None
-    assert model._shard_lm_head is False
+def test_tied_head_shares_embedding_parameter(tmp_path: Path) -> None:
+    model = _load(_write_llama_ckpt(tmp_path / "tied", tied=True), tp_size=2, tp_rank=0)
+    assert model._weight_map["lm_head.weight"] is model._weight_map["embed_tokens.weight"]
 
 
-def test_dense_mlp_calls_all_reduce_after_down_projection():
+def test_tp2_forward_invokes_all_reduce_on_row_parallel_sites(tmp_path: Path) -> None:
     fake = RecordingCollectiveGroup(rank=0, world_size=2)
-    model = GenericCausalLM(
-        _config(),
-        device="cpu",
+    model = _load(_write_llama_ckpt(tmp_path / "reduce"), tp_size=2, tp_rank=0, collective=fake)
+    cache = PagedKVCache(
+        num_layers=1,
+        num_pages=2,
+        page_size=16,
+        num_kv_heads=model.config.num_key_value_heads,
+        head_dim=model.config.head_dim,
         dtype=tensorplay.float32,
-        kernel_policy=KernelPolicy(use_triton=False),
-        tp_size=2,
-        tp_rank=0,
-        collective=fake,
+        device="cpu",
     )
-    mlp = model.model.layers[0].mlp
-    assert isinstance(mlp, GenericDenseMLP)
-    hidden = tensorplay.zeros((3, 32), dtype=tensorplay.float32)
-    mlp(hidden, decode=False)
-    assert fake.all_reduce_calls == [0]
+    batch = ExecutionBatch(
+        input_ids=tensorplay.tensor([1, 2, 3], dtype=tensorplay.int64),
+        positions=tensorplay.arange(3, dtype=tensorplay.int64),
+        slot_mapping=tensorplay.arange(3, dtype=tensorplay.int64),
+        block_tables=tensorplay.tensor([[0]], dtype=tensorplay.int32),
+        sequence_lengths=tensorplay.tensor([3], dtype=tensorplay.int32),
+        token_active=tensorplay.ones((3,), dtype=tensorplay.bool),
+        query_start_loc=(0, 3),
+        query_lengths=(3,),
+        context_lengths=(0,),
+        phases=(BatchPhase.PREFILL,),
+        sample_indices=tensorplay.tensor([2], dtype=tensorplay.int64),
+        page_size=16,
+    )
+    with tensorplay.inference_mode():
+        model(batch, cache)
+    # 1 layer: o_proj + down_proj = 2 all-reduce calls
+    assert len(fake.all_reduce_calls) == 2

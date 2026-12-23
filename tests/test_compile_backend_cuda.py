@@ -4,7 +4,7 @@ import tensorplay
 
 from megainfer.kernels.bindings import bind_kernel_plan
 from megainfer.kernels.ops import KernelPolicy
-from megainfer.models.qwen3 import DenseMLP, Qwen3Config
+from megainfer.models.components.parameters import frozen_parameter
 from megainfer.runtime.compile_backend import CompilePolicy, compile_model
 
 pytestmark = __import__("pytest").mark.skipif(
@@ -13,48 +13,54 @@ pytestmark = __import__("pytest").mark.skipif(
 )
 
 
+class _CompileableMLP(tensorplay.nn.Module):
+    def __init__(self, hidden: int, inter: int, *, bindings) -> None:
+        super().__init__()
+        self.gate_up_weight = frozen_parameter(
+            (2 * inter, hidden),
+            device=tensorplay.device("cuda"),
+            dtype=tensorplay.bfloat16,
+        )
+        self.down_weight = frozen_parameter(
+            (hidden, inter),
+            device=tensorplay.device("cuda"),
+            dtype=tensorplay.bfloat16,
+        )
+        with tensorplay.no_grad():
+            self.gate_up_weight.copy_(
+                tensorplay.randn(
+                    (2 * inter, hidden), device="cuda", dtype=tensorplay.bfloat16
+                )
+                * 0.05
+            )
+            self.down_weight.copy_(
+                tensorplay.randn(
+                    (hidden, inter), device="cuda", dtype=tensorplay.bfloat16
+                )
+                * 0.05
+            )
+        self._linear = tensorplay.nn.functional.linear
+        self._silu_and_mul = bindings.core.silu_and_mul
+
+    def forward(self, x: tensorplay.Tensor, *, decode: bool = False) -> tensorplay.Tensor:
+        del decode
+        gate_up = self._linear(x, self.gate_up_weight)
+        return self._linear(self._silu_and_mul(gate_up), self.down_weight)
+
+
 class _Layer(tensorplay.nn.Module):
-    def __init__(self, mlp: DenseMLP) -> None:
+    def __init__(self, mlp: _CompileableMLP) -> None:
         super().__init__()
         self.mlp = mlp
 
 
 def _model(tokens: int):
-    config = Qwen3Config(
-        model_type="qwen3",
-        vocab_size=1024,
-        hidden_size=256,
-        intermediate_size=512,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=128,
-        max_position_embeddings=2048,
-        rms_norm_eps=1e-6,
-        rope_theta=10000.0,
-        tie_word_embeddings=False,
-        hidden_act="silu",
-        attention_bias=False,
-        num_experts=0,
-        num_experts_per_tok=0,
-        moe_intermediate_size=0,
-        norm_topk_prob=False,
-        decoder_sparse_step=1,
-        mlp_only_layers=(),
-    )
     bindings = bind_kernel_plan(
         KernelPolicy(use_triton=True),
         device="cuda",
         dtype=tensorplay.bfloat16,
-        model_type="qwen3",
     )
-    mlp = DenseMLP(
-        config,
-        device="cuda",
-        dtype=tensorplay.bfloat16,
-        kernel_bindings=bindings,
-        use_decode_gemv=False,
-    )
+    mlp = _CompileableMLP(256, 512, bindings=bindings)
     return _Layer(mlp), mlp, tokens
 
 
