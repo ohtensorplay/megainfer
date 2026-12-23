@@ -1,10 +1,10 @@
 import socket
 from types import SimpleNamespace
 
-from megalm.contracts.request import FinishReason
-from megalm.gateway.protocol import FrameType, output_from_wire, receive_frame
-from megalm.gateway.worker import ReplicaWorker, WorkerMetrics
-from megalm.runtime.scheduler import Completion
+from megainfer.contracts.request import FinishReason
+from megainfer.gateway.protocol import FrameType, output_from_wire, receive_frame
+from megainfer.gateway.worker import ReplicaWorker, WorkerMetrics
+from megainfer.runtime.scheduler import Completion
 
 
 def test_worker_coalesces_speculative_tokens_into_one_stream_output() -> None:

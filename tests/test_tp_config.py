@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from megalm.runtime.engine import EngineConfig, EngineError
+from megainfer.runtime.engine import EngineConfig, EngineError
 
 
 def _config(**overrides: object) -> EngineConfig:

@@ -4,7 +4,7 @@ Requires a running OXR vLLM service (see ``bench_oxr_vllm.py`` for startup).
 Usage::
 
     python tests/bench_oxr_service_matrix_vllm.py \
-        --output /tmp/megalm-oxr-vllm-service.json
+        --output /tmp/megainfer-oxr-vllm-service.json
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ def main() -> None:
     parser.add_argument("--url", default="http://127.0.0.1:8080/v1/chat/completions")
     parser.add_argument("--model", default="oxr")
     parser.add_argument(
-        "--output", type=Path, default=Path("/tmp/megalm-oxr-vllm-service.json")
+        "--output", type=Path, default=Path("/tmp/megainfer-oxr-vllm-service.json")
     )
     args = parser.parse_args()
 

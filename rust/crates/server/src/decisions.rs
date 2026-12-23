@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures::future::try_join_all;
-use megalm_protocol::{Submission, SubmitBatch};
+use megainfer_protocol::{Submission, SubmitBatch};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 

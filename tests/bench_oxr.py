@@ -1,9 +1,9 @@
-"""Local OXR speed comparison: native MegaLM vs the official transformers path.
+"""Local OXR speed comparison: native MegaInfer vs the official transformers path.
 
 Usage::
 
     PYTHONPATH=src:../tensorplay-main python tests/bench_oxr.py \
-        --oxr-model "$MEGALM_OXR_MODEL" \
+        --oxr-model "$MEGAINFER_OXR_MODEL" \
         --tokens 64
 
 The script builds one deterministic synthetic document, warms both runtimes,
@@ -75,10 +75,10 @@ def main() -> None:
     parser.add_argument(
         "--oxr-model",
         type=Path,
-        default=Path(os.environ.get("MEGALM_OXR_MODEL", "")),
+        default=Path(os.environ.get("MEGAINFER_OXR_MODEL", "")),
     )
     parser.add_argument("--tokens", type=int, default=64)
-    parser.add_argument("--output", type=Path, default=Path("/tmp/megalm-oxr-bench.json"))
+    parser.add_argument("--output", type=Path, default=Path("/tmp/megainfer-oxr-bench.json"))
     args = parser.parse_args()
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -87,8 +87,8 @@ def main() -> None:
 
     import tensorplay as tp
 
-    from megalm.contracts.request import ImageInput, SamplingParams
-    from megalm.runtime.engine import Engine, EngineConfig
+    from megainfer.contracts.request import ImageInput, SamplingParams
+    from megainfer.runtime.engine import Engine, EngineConfig
 
     image, payload = _make_case()
     messages = [

@@ -6,7 +6,7 @@ server. It is a two-stage build:
 | Stage | Purpose |
 | --- | --- |
 | `builder` | `nvidia/cuda:<CUDA>-devel-ubuntu<VERSION>` with Python 3.12, Rust and `uv`; installs TensorPlay and builds the PyO3/maturin extension. |
-| `runtime` | Same CUDA devel base (kernels compile JIT at runtime), the built `/opt/venv`, a non-root `megalm` user (UID 1001) and `megalm-server` as the entrypoint. |
+| `runtime` | Same CUDA devel base (kernels compile JIT at runtime), the built `/opt/venv`, a non-root `megainfer` user (UID 1001) and `megainfer-server` as the entrypoint. |
 
 Model weights are **not** baked into the image; mount them at runtime.
 
@@ -23,7 +23,7 @@ TensorPlay wheels are served from its PEP 503 index
 A plain build works when that index is reachable:
 
 ```bash
-docker build -t megalm:local .
+docker build -t megainfer:local .
 ```
 
 Override `PIP_EXTRA_INDEX_URL` only when using a mirror. Use `TENSORPLAY_SPEC`
@@ -33,7 +33,7 @@ the default constraint is `>=1.3.0.dev0,<2` and the build passes `--pre`):
 ```bash
 docker build \
   --build-arg TENSORPLAY_SPEC="tensorplay==1.3.0.dev20261124+cu130" \
-  -t megalm:local .
+  -t megainfer:local .
 ```
 
 Supported build arguments:
@@ -66,13 +66,13 @@ build fails loudly instead of shipping an image without a GPU runtime.
 ```bash
 docker run --rm --gpus all --shm-size=2g -p 8000:8000 \
   -v /path/to/models:/models:ro \
-  megalm:local /models/Qwen3-8B \
+  megainfer:local /models/Qwen3-8B \
   --served-model-name qwen3 \
   --host 0.0.0.0 --port 8000
 ```
 
-Everything after the image name is passed to `megalm-server`; run
-`docker run --rm megalm:local --help` to list the serving flags.
+Everything after the image name is passed to `megainfer-server`; run
+`docker run --rm megainfer:local --help` to list the serving flags.
 
 ```bash
 curl http://127.0.0.1:8000/health
@@ -81,14 +81,14 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"qwen3","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-The container exposes port `8000`, runs as the non-root `megalm` user and has a
+The container exposes port `8000`, runs as the non-root `megainfer` user and has a
 healthcheck on `/health`. Caches (Hugging Face, Triton) live under
-`/home/megalm/.cache`; to persist or share them, mount a writable volume there.
+`/home/megainfer/.cache`; to persist or share them, mount a writable volume there.
 
 For offline inference, override the entrypoint:
 
 ```bash
 docker run --rm --gpus all -v /path/to/models:/models:ro \
-  --entrypoint python megalm:local -m megalm \
+  --entrypoint python megainfer:local -m megainfer \
   --model /models/Qwen3-8B --prompt "Hello" --max-new-tokens 16
 ```

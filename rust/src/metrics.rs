@@ -1,11 +1,11 @@
-//! Prometheus text exposition (format 0.0.4) for the megaLM gateway.
+//! Prometheus text exposition (format 0.0.4) for the megaInfer gateway.
 //!
 //! Thin wrapper around the shared `tensorplay-observability` renderer, which
-//! pins the metric prefix to `megalm` so existing /metrics series are unchanged.
+//! pins the metric prefix to `megainfer` so existing /metrics series are unchanged.
 
 /// Render a nested snapshot as Prometheus text exposition 0.0.4.
 pub fn render_prometheus_metrics(payload_json: &str) -> Result<String, serde_json::Error> {
-    tensorplay_observability::render_prometheus_metrics(payload_json, "megalm")
+    tensorplay_observability::render_prometheus_metrics(payload_json, "megainfer")
 }
 
 #[cfg(test)]
@@ -18,11 +18,11 @@ mod metrics_tests {
             r#"{"proxy":{"admitted_requests":3},"runtime":{"gpu":{"util":0.5}}}"#,
         )
         .unwrap();
-        assert!(rendered.contains("# HELP megalm_proxy_admitted_requests megalm proxy admitted requests.\n"));
-        assert!(rendered.contains("# TYPE megalm_proxy_admitted_requests counter\n"));
-        assert!(rendered.contains("megalm_proxy_admitted_requests 3\n"));
-        assert!(rendered.contains("# TYPE megalm_runtime_gpu_util gauge\n"));
-        assert!(rendered.contains("megalm_runtime_gpu_util 0.5\n"));
+        assert!(rendered.contains("# HELP megainfer_proxy_admitted_requests megainfer proxy admitted requests.\n"));
+        assert!(rendered.contains("# TYPE megainfer_proxy_admitted_requests counter\n"));
+        assert!(rendered.contains("megainfer_proxy_admitted_requests 3\n"));
+        assert!(rendered.contains("# TYPE megainfer_runtime_gpu_util gauge\n"));
+        assert!(rendered.contains("megainfer_runtime_gpu_util 0.5\n"));
     }
 
     #[test]
@@ -31,7 +31,7 @@ mod metrics_tests {
             r#"{"engine":{"sequence_batch_histogram":{"1":5,"2":3,"10":1}}}"#,
         )
         .unwrap();
-        let name = "megalm_engine_sequence_batch_histogram";
+        let name = "megainfer_engine_sequence_batch_histogram";
         assert!(rendered.contains(&format!("# TYPE {name} histogram\n")));
         assert!(rendered.contains(&format!("{name}_bucket{{le=\"1\"}} 5\n")));
         assert!(rendered.contains(&format!("{name}_bucket{{le=\"2\"}} 8\n")));
@@ -51,14 +51,14 @@ mod metrics_tests {
         )
         .unwrap();
         assert_eq!(
-            rendered.matches("# TYPE megalm_http_requests counter\n").count(),
+            rendered.matches("# TYPE megainfer_http_requests counter\n").count(),
             1
         );
         assert!(rendered.contains(
-            "megalm_http_requests{reason=\"error\",route=\"/v1/chat\"} 2\n"
+            "megainfer_http_requests{reason=\"error\",route=\"/v1/chat\"} 2\n"
         ));
         assert!(rendered.contains(
-            "megalm_http_requests{reason=\"stop\",route=\"/v1/chat\"} 3\n"
+            "megainfer_http_requests{reason=\"stop\",route=\"/v1/chat\"} 3\n"
         ));
     }
 }

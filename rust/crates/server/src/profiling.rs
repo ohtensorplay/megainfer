@@ -1,6 +1,6 @@
 //! Opt-in request-level milestone recorder (JSONL).
 //!
-//! This is the Rust counterpart of ``src/megalm/profiling.py``. Both write the
+//! This is the Rust counterpart of ``src/megainfer/profiling.py``. Both write the
 //! same JSONL schema so a single directory (or several per-process files) can
 //! be merged by request::
 //!
@@ -9,7 +9,7 @@
 //!  "event": ..., "stage": ..., "extra": {...}}
 //! ```
 //!
-//! Disabled by default: when `MEGALM_PROFILE_FILE` is unset, `record()` is a
+//! Disabled by default: when `MEGAINFER_PROFILE_FILE` is unset, `record()` is a
 //! single `Option` check with no allocation and no file I/O. Write failures are
 //! swallowed and counted so profiling can never change serving semantics.
 
@@ -132,7 +132,7 @@ pub struct Profiler {
     run_id: String,
     path: Option<PathBuf>,
     /// Default stage used when neither the call site nor the thread binding
-    /// supplies one (from `MEGALM_PROFILE_STAGE`).
+    /// supplies one (from `MEGAINFER_PROFILE_STAGE`).
     stage: String,
     events_recorded: Arc<AtomicU64>,
     dropped_writes: Arc<AtomicU64>,
@@ -157,10 +157,10 @@ impl std::fmt::Debug for Profiler {
 
 impl Profiler {
     pub fn from_env() -> Self {
-        let run_id = std::env::var("MEGALM_PROFILE_RUN_ID")
+        let run_id = std::env::var("MEGAINFER_PROFILE_RUN_ID")
             .unwrap_or_else(|_| uuid::Uuid::new_v4().simple().to_string());
-        let stage = std::env::var("MEGALM_PROFILE_STAGE").unwrap_or_default();
-        let Ok(path) = std::env::var("MEGALM_PROFILE_FILE") else {
+        let stage = std::env::var("MEGAINFER_PROFILE_STAGE").unwrap_or_default();
+        let Ok(path) = std::env::var("MEGAINFER_PROFILE_FILE") else {
             return Self::disabled_with(run_id, stage);
         };
         let path = PathBuf::from(path);
@@ -403,7 +403,7 @@ impl IpcFrameObserver {
     }
 }
 
-impl megalm_engine_client::FrameObserver for IpcFrameObserver {
+impl megainfer_engine_client::FrameObserver for IpcFrameObserver {
     fn frame_sent(&self, request_id: &str, kind: &str) {
         self.profiler
             .record_hop(milestone::HOP_SENT, request_id, "gateway", "worker", kind);
@@ -702,7 +702,7 @@ mod tests {
     }
 
     fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("megalm-profile-{name}-{}", uuid::Uuid::new_v4().simple()))
+        std::env::temp_dir().join(format!("megainfer-profile-{name}-{}", uuid::Uuid::new_v4().simple()))
     }
 
     #[test]
@@ -823,7 +823,7 @@ mod tests {
 
     #[test]
     fn load_events_supports_file_directory_glob_and_dedup() {
-        let dir = std::env::temp_dir().join(format!("megalm-profile-glob-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("megainfer-profile-glob-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.jsonl");
         let b = dir.join("b.jsonl");
@@ -858,7 +858,7 @@ mod tests {
 
     #[test]
     fn view_files_merges_cross_process_hops() {
-        let dir = std::env::temp_dir().join(format!("megalm-profile-dir-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("megainfer-profile-dir-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let gateway = dir.join("gateway.jsonl");
         let worker = dir.join("worker.jsonl");
@@ -960,7 +960,7 @@ mod tests {
                 Some(Arc::new(Mutex::new(BufWriter::new(file))))
             },
         )));
-        use megalm_engine_client::FrameObserver;
+        use megainfer_engine_client::FrameObserver;
         observer.frame_sent("ipc-req", "submit");
         observer.frame_received("ipc-req", "submit");
 

@@ -61,24 +61,24 @@ fn env_secs(name: &str, default: f64, min: f64, max: f64) -> Duration {
 
 impl FetchConfig {
     pub fn from_env() -> Self {
-        let connect_timeout = env_secs("MEGALM_MEDIA_CONNECT_TIMEOUT_S", 5.0, 0.1, 60.0);
-        let total_timeout = env_secs("MEGALM_MEDIA_TOTAL_TIMEOUT_S", 60.0, 1.0, 300.0);
+        let connect_timeout = env_secs("MEGAINFER_MEDIA_CONNECT_TIMEOUT_S", 5.0, 0.1, 60.0);
+        let total_timeout = env_secs("MEGAINFER_MEDIA_TOTAL_TIMEOUT_S", 60.0, 1.0, 300.0);
         Self {
-            enabled: env_bool("MEGALM_MEDIA_REMOTE_URLS", true),
-            allow_http: env_bool("MEGALM_MEDIA_ALLOW_HTTP", false),
-            max_redirects: env_usize("MEGALM_MEDIA_MAX_REDIRECTS", 3, 0, 8),
-            max_attempts: env_usize("MEGALM_MEDIA_MAX_ATTEMPTS", 2, 1, 3),
-            max_concurrent: env_usize("MEGALM_MEDIA_MAX_CONCURRENT", 4, 1, 16),
+            enabled: env_bool("MEGAINFER_MEDIA_REMOTE_URLS", true),
+            allow_http: env_bool("MEGAINFER_MEDIA_ALLOW_HTTP", false),
+            max_redirects: env_usize("MEGAINFER_MEDIA_MAX_REDIRECTS", 3, 0, 8),
+            max_attempts: env_usize("MEGAINFER_MEDIA_MAX_ATTEMPTS", 2, 1, 3),
+            max_concurrent: env_usize("MEGAINFER_MEDIA_MAX_CONCURRENT", 4, 1, 16),
             connect_timeout: connect_timeout.min(total_timeout),
-            read_timeout: env_secs("MEGALM_MEDIA_READ_TIMEOUT_S", 15.0, 0.1, 120.0),
+            read_timeout: env_secs("MEGAINFER_MEDIA_READ_TIMEOUT_S", 15.0, 0.1, 120.0),
             total_timeout,
-            allowed_domains: std::env::var("MEGALM_MEDIA_ALLOWED_DOMAINS")
+            allowed_domains: std::env::var("MEGAINFER_MEDIA_ALLOWED_DOMAINS")
                 .unwrap_or_default()
                 .split(',')
                 .map(|entry| entry.trim().trim_end_matches('.').to_ascii_lowercase())
                 .filter(|entry| !entry.is_empty())
                 .collect(),
-            user_agent: "MegaLM-MediaFetch/1.0".into(),
+            user_agent: "MegaInfer-MediaFetch/1.0".into(),
         }
     }
 }

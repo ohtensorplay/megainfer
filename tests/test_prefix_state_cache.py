@@ -2,10 +2,10 @@
 
 import pytest
 
-from megalm.contracts.request import InferenceRequest, SamplingParams
-from megalm.runtime.cache import KVCacheError, KVCacheManager, PrefixStateStore
-from megalm.runtime.radix_cache import RadixKey
-from megalm.runtime.scheduler import ContinuousBatchScheduler
+from megainfer.contracts.request import InferenceRequest, SamplingParams
+from megainfer.runtime.cache import KVCacheError, KVCacheManager, PrefixStateStore
+from megainfer.runtime.radix_cache import RadixKey
+from megainfer.runtime.scheduler import ContinuousBatchScheduler
 
 
 def _hooks() -> tuple[object, object, dict[int, str], list[tuple]]:

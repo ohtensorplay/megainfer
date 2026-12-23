@@ -2,7 +2,7 @@ import pytest
 import tensorplay
 import tensorplay.nn.functional as F
 
-from megalm.models.components.int4_linear import (
+from megainfer.models.components.int4_linear import (
     Int4GroupLinear,
     unpack_packed_int4,
 )

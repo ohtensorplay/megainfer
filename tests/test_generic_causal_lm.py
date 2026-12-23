@@ -5,17 +5,17 @@ import pytest
 import tensorplay
 from tensorplay.serialization import save
 
-from megalm.adapters.generic_causal_lm import (
+from megainfer.adapters.generic_causal_lm import (
     generic_causal_lm_spec_from_config,
 )
-from megalm.kernels.ops import KernelPolicy
-from megalm.contracts.model import (
+from megainfer.kernels.ops import KernelPolicy
+from megainfer.contracts.model import (
     FeedForwardKind,
     ModelContractError,
     StateKind,
 )
-from megalm.models.generic_causal_lm.config import GenericCausalLMConfig
-from megalm.models.generic_causal_lm.model import (
+from megainfer.models.generic_causal_lm.config import GenericCausalLMConfig
+from megainfer.models.generic_causal_lm.model import (
     GenericCausalLM,
     GenericRotaryCache,
 )

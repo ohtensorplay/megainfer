@@ -4,14 +4,14 @@ import hashlib
 
 import tensorplay
 
-from megalm.contracts.request import AudioInput
-from megalm.models.qwen2_5_omni.audio_processor import (
+from megainfer.contracts.request import AudioInput
+from megainfer.models.qwen2_5_omni.audio_processor import (
     PreparedOmniAudios,
     Qwen25OmniAudioProcessor,
 )
-from megalm.models.qwen2_5_omni.config import OmniAudioConfig
-from megalm.runtime.audio_pipeline import AudioPipeline
-from megalm.runtime.vision_cache import GPUVisionCache
+from megainfer.models.qwen2_5_omni.config import OmniAudioConfig
+from megainfer.runtime.audio_pipeline import AudioPipeline
+from megainfer.runtime.vision_cache import GPUVisionCache
 
 
 def _config() -> OmniAudioConfig:

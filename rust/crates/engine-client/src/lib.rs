@@ -14,12 +14,13 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::Duration;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
 
-use megalm_protocol::{
+use megainfer_protocol::{
     decode_header, encode_json, EmbeddingResult, FrameType, Header, Inspect as InspectRequest,
     Ready, SubmitBatch, SubmitEmbeddings, SubmitMultimodalBatch, SubmitResult,
 };
@@ -124,6 +125,7 @@ pub type SharedFrameObserver = Arc<StdRwLock<Option<Arc<dyn FrameObserver>>>>;
 /// One connected worker, shared by all gateway requests.
 pub struct EngineClient {
     commands: mpsc::UnboundedSender<OutgoingFrame>,
+    closed: Arc<AtomicBool>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     outputs: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<OutputEvent>>>>,
     next_command_id: Arc<AtomicU64>,
@@ -145,6 +147,7 @@ impl EngineClient {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let outputs = Arc::new(Mutex::new(HashMap::new()));
         let descriptor = Arc::new(RwLock::new(None));
+        let closed = Arc::new(AtomicBool::new(false));
         let next_command_id = Arc::new(AtomicU64::new(1));
         let observer: SharedFrameObserver = Arc::new(StdRwLock::new(None));
 
@@ -158,6 +161,7 @@ impl EngineClient {
             Arc::clone(&pending),
             Arc::clone(&outputs),
             Arc::clone(&descriptor),
+            Arc::clone(&closed),
         ));
 
         let (batcher_tx, batcher_rx) = mpsc::unbounded_channel::<BatchItem>();
@@ -168,10 +172,12 @@ impl EngineClient {
             Arc::clone(&next_command_id),
             options,
             Arc::clone(&observer),
+            Arc::clone(&closed),
         ));
 
         Self {
             commands: command_tx,
+            closed,
             pending,
             outputs,
             next_command_id,
@@ -190,7 +196,7 @@ impl EngineClient {
         }
     }
 
-    /// Spawn `python -m megalm.gateway.worker` on a socketpair and attach.
+    /// Spawn `python -m megainfer.gateway.worker` on a socketpair and attach.
     ///
     /// For `tensor_parallel > 1` this also starts the `tp_worker` followers and
     /// allocates a rendezvous port, mirroring `ProcessReplica.start()`.
@@ -206,11 +212,26 @@ impl EngineClient {
     ) -> Result<(Self, WorkerGroup)> {
         let mut fds = [0i32; 2];
         // SAFETY: socketpair writes exactly two file descriptors into `fds`.
-        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) } != 0 {
+        if unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        } != 0
+        {
             return Err(EngineClientError::Spawn("socketpair failed".into()));
         }
-        let parent_fd = fds[0];
-        let child_fd = fds[1];
+        // SAFETY: both descriptors were just allocated by socketpair.
+        let parent_socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fds[0]) };
+        let child_socket = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let child_fd = child_socket.as_raw_fd();
+        parent_socket
+            .set_nonblocking(true)
+            .map_err(|err| EngineClientError::Spawn(err.to_string()))?;
+        let stream = UnixStream::from_std(parent_socket)
+            .map_err(|err| EngineClientError::Spawn(err.to_string()))?;
 
         let ranks = config.tensor_parallel.max(1);
         let rendezvous_port = if ranks > 1 {
@@ -229,12 +250,24 @@ impl EngineClient {
         let mut leader_command = Command::new(python);
         leader_command
             .arg("-m")
-            .arg("megalm.gateway.worker")
+            .arg("megainfer.gateway.worker")
             .arg("--fd")
             .arg(child_fd.to_string())
             .arg("--config")
             .arg(&encoded)
             .stdin(Stdio::null());
+        // The leader inherits only its endpoint. If it also holds the
+        // frontend's endpoint, frontend death never produces EOF for it.
+        // SAFETY: fcntl is async-signal-safe and the parent owns child_fd
+        // until spawn completes.
+        unsafe {
+            leader_command.pre_exec(move || {
+                if libc::fcntl(child_fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let port_string = rendezvous_port.map(|port| port.to_string());
         let ranks_string = ranks.to_string();
         if let (Some(_), Some(port_string)) = (rendezvous_port, port_string.as_deref()) {
@@ -249,13 +282,14 @@ impl EngineClient {
         let mut leader = leader_command
             .spawn()
             .map_err(|err| EngineClientError::Spawn(err.to_string()))?;
+        drop(child_socket);
 
         let mut followers = Vec::with_capacity(ranks - 1);
         for rank in 1..ranks {
             let mut command = Command::new(python);
             command
                 .arg("-m")
-                .arg("megalm.gateway.tp_worker")
+                .arg("megainfer.gateway.tp_worker")
                 .arg("--config")
                 .arg(&encoded)
                 .stdin(Stdio::null());
@@ -276,19 +310,15 @@ impl EngineClient {
                     for child in &mut followers {
                         let _ = child.kill();
                     }
+                    let _ = leader.wait();
+                    for child in &mut followers {
+                        let _ = child.wait();
+                    }
                     return Err(EngineClientError::Spawn(err.to_string()));
                 }
             }
         }
 
-        // SAFETY: parent_fd came from a successful socketpair call.
-        unsafe { libc::close(child_fd) };
-        let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(parent_fd) };
-        std_stream
-            .set_nonblocking(true)
-            .map_err(|err| EngineClientError::Spawn(err.to_string()))?;
-        let stream = UnixStream::from_std(std_stream)
-            .map_err(|err| EngineClientError::Spawn(err.to_string()))?;
         Ok((
             Self::connect_with_options(stream, options),
             WorkerGroup { leader, followers },
@@ -304,6 +334,10 @@ impl EngineClient {
         self.descriptor.read().await.clone().unwrap_or(Value::Null)
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     async fn request(&self, kind: FrameType, body: Value) -> Result<Value> {
         let command_id = self.next_command_id.fetch_add(1, Ordering::Relaxed);
         let mut body = body;
@@ -311,11 +345,12 @@ impl EngineClient {
             map.insert("command_id".into(), Value::from(command_id));
         }
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(command_id, tx);
         let frame = encode_json(kind, &body)?;
-        self.commands
-            .send(OutgoingFrame::plain(frame))
-            .map_err(|_| EngineClientError::TransportClosed)?;
+        register_reply(&self.pending, &self.closed, command_id, tx).await?;
+        if self.commands.send(OutgoingFrame::plain(frame)).is_err() {
+            self.pending.lock().await.remove(&command_id);
+            return Err(EngineClientError::TransportClosed);
+        }
         rx.await.map_err(|_| EngineClientError::TransportClosed)
     }
 
@@ -349,7 +384,7 @@ impl EngineClient {
         let frame = encode_json(FrameType::SubmitMultimodalBatch, &body)?;
 
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(command_id, tx);
+        register_reply(&self.pending, &self.closed, command_id, tx).await?;
         if self
             .commands
             .send(OutgoingFrame { bytes: frame, fds })
@@ -398,7 +433,10 @@ impl EngineClient {
     /// Register a channel that receives output events for `stream_id`.
     pub async fn subscribe(&self, stream_id: u64) -> mpsc::UnboundedReceiver<OutputEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.outputs.lock().await.insert(stream_id, tx);
+        let mut outputs = self.outputs.lock().await;
+        if !self.closed.load(Ordering::Acquire) {
+            outputs.insert(stream_id, tx);
+        }
         rx
     }
 
@@ -411,6 +449,20 @@ impl EngineClient {
         let _ = self.commands.send(OutgoingFrame::plain(frame));
         Ok(())
     }
+}
+
+async fn register_reply(
+    pending: &Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    closed: &AtomicBool,
+    command_id: u64,
+    tx: oneshot::Sender<Value>,
+) -> Result<()> {
+    let mut pending = pending.lock().await;
+    if closed.load(Ordering::Acquire) {
+        return Err(EngineClientError::TransportClosed);
+    }
+    pending.insert(command_id, tx);
+    Ok(())
 }
 
 /// Merge caller batches into a single wire batch. Pure so the fan-out logic
@@ -436,6 +488,7 @@ async fn batcher_loop(
     next_command_id: Arc<AtomicU64>,
     options: BatchingOptions,
     observer: SharedFrameObserver,
+    closed: Arc<AtomicBool>,
 ) {
     while let Some(first) = incoming.recv().await {
         let mut items = vec![first];
@@ -462,7 +515,15 @@ async fn batcher_loop(
             }
         };
         let (tx, rx) = oneshot::channel();
-        pending.lock().await.insert(command_id, tx);
+        if register_reply(&pending, &closed, command_id, tx)
+            .await
+            .is_err()
+        {
+            for item in items {
+                let _ = item.reply.send(Err(EngineClientError::TransportClosed));
+            }
+            return;
+        }
         if commands.send(OutgoingFrame::plain(frame)).is_err() {
             pending.lock().await.remove(&command_id);
             for item in items {
@@ -588,7 +649,9 @@ async fn reader_loop(
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     outputs: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<OutputEvent>>>>,
     descriptor: Arc<RwLock<Option<Value>>>,
+    closed: Arc<AtomicBool>,
 ) {
+    let mut failure = "Engine worker disconnected during generation";
     loop {
         let mut header = [0u8; 10];
         if reader.read_exact(&mut header).await.is_err() {
@@ -602,11 +665,29 @@ async fn reader_loop(
         if reader.read_exact(&mut body).await.is_err() {
             break;
         }
+        if header.kind == FrameType::Failure {
+            // The worker logs the exception locally. Fail every in-flight
+            // stream without exposing internal exception details to clients.
+            failure = "Engine worker failed during generation";
+            break;
+        }
         dispatch(header, &body, &pending, &outputs, &descriptor).await;
     }
     // Unblock every waiter when the transport dies.
+    closed.store(true, Ordering::Release);
+    *descriptor.write().await = None;
     pending.lock().await.clear();
-    outputs.lock().await.clear();
+    for (stream_id, tx) in outputs.lock().await.drain() {
+        let _ = tx.send(OutputEvent {
+            stream_id,
+            token_ids: Vec::new(),
+            audio: Value::Null,
+            finish_reason: Some("error".into()),
+            error: Some(serde_json::json!({"message": failure, "type": "server_error"})),
+            logprobs: Vec::new(),
+            top_logprobs: Vec::new(),
+        });
+    }
 }
 
 async fn dispatch(
@@ -634,12 +715,16 @@ async fn dispatch(
             }
         }
         FrameType::Outputs => {
-            if let Ok(payload) = serde_json::from_value::<megalm_protocol::Outputs>(value) {
+            if let Ok(payload) = serde_json::from_value::<megainfer_protocol::Outputs>(value) {
                 if let Ok(slots) = payload.slots() {
-                    let subscribers = outputs.lock().await;
+                    let mut subscribers = outputs.lock().await;
                     for slot in slots {
-                        if let Some(tx) = subscribers.get(&slot.stream_id) {
-                            let _ = tx.send(OutputEvent::from(slot));
+                        let stream_id = slot.stream_id;
+                        let terminal = slot.finish_reason.is_some() || slot.error.is_some();
+                        if let Some(tx) = subscribers.get(&stream_id) {
+                            if tx.send(OutputEvent::from(slot)).is_err() || terminal {
+                                subscribers.remove(&stream_id);
+                            }
                         }
                     }
                 }
@@ -662,7 +747,56 @@ impl Drop for EngineClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use megalm_protocol::Submission;
+    use megainfer_protocol::Submission;
+
+    #[tokio::test]
+    async fn worker_failure_terminates_only_unfinished_streams() {
+        let (client, mut worker) = UnixStream::pair().unwrap();
+        let (reader, _writer) = tokio::io::split(client);
+        let (finished_tx, mut finished) = mpsc::unbounded_channel();
+        let (failed_tx, mut failed) = mpsc::unbounded_channel();
+        let outputs = Arc::new(Mutex::new(HashMap::from([(1, finished_tx), (2, failed_tx)])));
+        let reader = tokio::spawn(reader_loop(
+            reader,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::clone(&outputs),
+            Arc::new(RwLock::new(None)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let frames = [
+            (
+                FrameType::Outputs,
+                serde_json::json!({"outputs": [[1, [42], null, "length", null, [], []]]}),
+            ),
+            (
+                FrameType::Failure,
+                serde_json::json!({"error": {"type": "RuntimeError", "message": "private"}}),
+            ),
+        ];
+        for (kind, payload) in frames {
+            worker
+                .write_all(&encode_json(kind, &payload).unwrap())
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("failure must close streams before socket EOF")
+            .unwrap();
+        assert_eq!(
+            finished.recv().await.unwrap().finish_reason.as_deref(),
+            Some("length")
+        );
+        assert!(finished.recv().await.is_none());
+        let event = failed.recv().await.unwrap();
+        assert_eq!(event.finish_reason.as_deref(), Some("error"));
+        assert_eq!(
+            event.error.unwrap()["message"],
+            "Engine worker failed during generation"
+        );
+        assert!(failed.recv().await.is_none());
+        assert!(outputs.lock().await.is_empty());
+    }
 
     fn item(request_id: &str, stream_id: u64) -> BatchItem {
         let (tx, _rx) = oneshot::channel();
@@ -815,6 +949,7 @@ mod tests {
                 max_batch_size: 8,
             },
             Arc::new(StdRwLock::new(None)),
+            Arc::new(AtomicBool::new(false)),
         ));
 
         let (tx_a, rx_a) = oneshot::channel();
@@ -888,6 +1023,7 @@ mod tests {
                 max_batch_size: 8,
             },
             observer,
+            Arc::new(AtomicBool::new(false)),
         ));
 
         let (tx_a, rx_a) = oneshot::channel();

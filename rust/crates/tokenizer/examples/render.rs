@@ -1,10 +1,10 @@
-use megalm_tokenizer::ModelTokenizer;
+use megainfer_tokenizer::ModelTokenizer;
 use serde_json::json;
 
 fn main() {
-    let path = std::env::var("MEGALM_TEST_MODEL").unwrap_or_else(|_| {
+    let path = std::env::var("MEGAINFER_TEST_MODEL").unwrap_or_else(|_| {
         format!(
-            "{}/projects/TensorPlay/megaLM/model",
+            "{}/projects/TensorPlay/megaInfer/model",
             std::env::var("HOME").unwrap()
         )
     });

@@ -1,11 +1,11 @@
 import pytest
 import tensorplay
 
-from megalm.kernels.attention import (
+from megainfer.kernels.attention import (
     AttentionConfig,
     build_attention_backend,
 )
-from megalm.kernels.attention.sparse import SparseIndexCache, attach_index_cache
+from megainfer.kernels.attention.sparse import SparseIndexCache, attach_index_cache
 
 
 pytestmark = pytest.mark.skipif(
@@ -84,7 +84,7 @@ def test_sparse_decode_replay_updates_pages_lengths_and_queries():
 def test_sparse_selector_cuda_matches_cpu_reference():
     import tensorplay
 
-    from megalm.kernels.attention.sparse_select import SparseTopKSelector
+    from megainfer.kernels.attention.sparse_select import SparseTopKSelector
 
     device = tensorplay.device("cuda:0")
     scores = tensorplay.randn(2, 8, device=device)

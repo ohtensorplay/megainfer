@@ -1,10 +1,10 @@
-# Gemma-4 E2B throughput: MegaLM vs vLLM
+# Gemma-4 E2B throughput: MegaInfer vs vLLM
 
 Same RTX 3090, same `google/gemma-4-E2B-it` fp16 weights, same 512-token
 greedy prompt, same batch/max-new tokens, single sync after generation.
 3 measurements after 1 warmup, median `tok/s` reported.
 
-- MegaLM: `devdoc/bench_gemma4_megalm.py` (`PYTHONPATH=src`).
+- MegaInfer: `devdoc/bench_gemma4_megainfer.py` (`PYTHONPATH=src`).
 - vLLM: `devdoc/bench_gemma4_vllm.py`, which runs the pinned `refs/vllm`
   checkout in place with `devdoc/vllm_ref_shim.py` (the bundled FA extension is
   ABI-incompatible with the local torch 2.13, so `TRITON_ATTN` is forced on
@@ -15,12 +15,12 @@ greedy prompt, same batch/max-new tokens, single sync after generation.
 
 | Engine | Batch | Prefill+1 step | Steady tok/s (gen=129) | Load time |
 | --- | ---: | ---: | ---: | ---: |
-| MegaLM | 1 | **39 ms** | 134–135 | **4–16 s** |
+| MegaInfer | 1 | **39 ms** | 134–135 | **4–16 s** |
 | vLLM (TRITON_ATTN) | 1 | 46 ms | 135 | 48–78 s |
-| MegaLM (CUDA graph, chunk=8) | 8 | — | 750–756 | 5–16 s |
+| MegaInfer (CUDA graph, chunk=8) | 8 | — | 750–756 | 5–16 s |
 | vLLM (TRITON_ATTN) | 8 | — | 807–815 | 48–78 s |
 
-MegaLM now matches the reference on batch-1 steady-state decode (within run
+MegaInfer now matches the reference on batch-1 steady-state decode (within run
 noise) and is **faster at prefill** and **~10× faster to start**. The remaining
 decode gap at batch 8 is due to vLLM's fused attention kernel. Note the box is
 shared, so absolute numbers move with co-tenant load; the ratios use matched
@@ -61,7 +61,7 @@ suite.
 ## Reproducing
 
 The box is shared with other GPU workloads. Both scripts accept `--util` and
-MegaLM accepts `--guard-gib` to hold a small allocation that keeps co-tenants
+MegaInfer accepts `--guard-gib` to hold a small allocation that keeps co-tenants
 from grabbing the device mid-load. For a quiet run use
 `--util 0.99 --cache 4096 --max-model-len 1024 --decode-chunk 8`, and re-run if
 a co-tenant starts mid-load (an OOM at model construction is a co-tenant, not

@@ -457,7 +457,7 @@ mod tests {
         });
 
         let path = std::env::temp_dir().join(format!(
-            "megalm-router-hop-{}",
+            "megainfer-router-hop-{}",
             uuid::Uuid::new_v4().simple()
         ));
         let profiler = Profiler::for_test(path.clone());

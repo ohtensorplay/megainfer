@@ -6,17 +6,17 @@ import time
 import pytest
 import tensorplay
 
-from megalm.runtime.cache import KVCacheError, KVCacheManager, PagedKVCache
-from megalm.runtime.kv_offload import (
+from megainfer.runtime.cache import KVCacheError, KVCacheManager, PagedKVCache
+from megainfer.runtime.kv_offload import (
     HostKVTier,
     TensorCopier,
     TieredKVOffload,
 )
-from megalm.runtime.radix_cache import RadixKey
+from megainfer.runtime.radix_cache import RadixKey
 
 PAGE = 4
 TOKENS = tuple(range(8))
-IDENTITY = "megalm-vmm-kv-test"
+IDENTITY = "megainfer-vmm-kv-test"
 
 
 def _vmm_supported() -> bool:
@@ -145,7 +145,7 @@ def test_vmm_paged_cache_regions_keep_addresses_across_remap() -> None:
 
 
 def test_vmm_paged_cache_quantized_inline_scale_views_survive_remap() -> None:
-    from megalm.runtime.kv_quant import KVQuantConfig, KVQuantMode, kv_scale_of
+    from megainfer.runtime.kv_quant import KVQuantConfig, KVQuantMode, kv_scale_of
 
     quant = KVQuantConfig(tensorplay.uint8, mode=KVQuantMode.INT4_PER_TOKEN_HEAD)
     cache = PagedKVCache(

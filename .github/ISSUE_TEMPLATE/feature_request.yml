@@ -1,5 +1,5 @@
 name: 🚀 Feature request
-description: Suggest a new model, capability, optimization or API for MegaLM
+description: Suggest a new model, capability, optimization or API for MegaInfer
 title: "[Feature] "
 labels: ["enhancement"]
 body:

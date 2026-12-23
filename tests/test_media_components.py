@@ -1,11 +1,11 @@
 import tensorplay
 import tensorplay.nn.functional as F
 
-from megalm.kernels.vision_attention import (
+from megainfer.kernels.vision_attention import (
     build_grouped_varlen_attention_layout,
     grouped_varlen_attention,
 )
-from megalm.models.components.media_patches import (
+from megainfer.models.components.media_patches import (
     pack_image_patches,
     pack_video_patches,
 )

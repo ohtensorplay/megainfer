@@ -1,13 +1,13 @@
 import pytest
 import tensorplay
 
-from megalm.kernels.moe_grouped_int4 import (
+from megainfer.kernels.moe_grouped_int4 import (
     Int4MoEWorkspace,
     pack_int4_expert_rowmajor,
     routed_moe_grouped_int4,
 )
-from megalm.kernels.silu_mul import capped_swiglu_cuda
-from megalm.models.inkling2.model import capped_swiglu
+from megainfer.kernels.silu_mul import capped_swiglu_cuda
+from megainfer.models.inkling2.model import capped_swiglu
 
 pytestmark = pytest.mark.skipif(
     not tensorplay.cuda.is_available(),

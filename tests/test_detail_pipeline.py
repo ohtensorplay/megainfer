@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from megalm.contracts.request import ImageInput, RequestContractError
-from megalm.gateway.media_ipc import (
+from megainfer.contracts.request import ImageInput, RequestContractError
+from megainfer.gateway.media_ipc import (
     media_inputs_from_fds,
     seal_media_inputs,
 )
-from megalm.models.components.media_resize import (
+from megainfer.models.components.media_resize import (
     LOW_DETAIL_MAX_PIXELS,
     MediaResizeError,
     detail_pixel_limits,
@@ -86,7 +86,7 @@ def test_media_hashes_separate_detail_levels() -> None:
         "input_token_ids": (1,),
         "max_new_tokens": 1,
     }
-    from megalm.contracts.request import InferenceRequest
+    from megainfer.contracts.request import InferenceRequest
 
     low = InferenceRequest(**request_kwargs, images=(_image("low"),))
     high = InferenceRequest(**request_kwargs, images=(_image("high"),))

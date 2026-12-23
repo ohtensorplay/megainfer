@@ -2,9 +2,9 @@ import random
 
 import pytest
 
-from megalm.contracts.cache import CacheCapacityError
-from megalm.runtime.cache import KVCacheError, KVCacheManager
-from megalm.runtime.radix_cache import (
+from megainfer.contracts.cache import CacheCapacityError
+from megainfer.runtime.cache import KVCacheError, KVCacheManager
+from megainfer.runtime.radix_cache import (
     RadixCacheError,
     RadixKey,
     RadixKeyBuilder,

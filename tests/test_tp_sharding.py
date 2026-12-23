@@ -1,7 +1,7 @@
 import pytest
 import tensorplay
 
-from megalm.runtime.tp_sharding import (
+from megainfer.runtime.tp_sharding import (
     ShardError,
     ShardGeometry,
     TPWeightSharder,

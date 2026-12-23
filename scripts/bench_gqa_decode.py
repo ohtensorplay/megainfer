@@ -27,7 +27,7 @@ from pathlib import Path
 import tensorplay as tp
 from triton.testing import do_bench
 
-from megalm.kernels import paged_decode_gqa as gqa
+from megainfer.kernels import paged_decode_gqa as gqa
 
 
 def _sha256(path: Path) -> str:
@@ -147,7 +147,7 @@ def main() -> None:
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
-    kernel_path = root / "src/megalm/kernels/paged_decode_gqa.py"
+    kernel_path = root / "src/megainfer/kernels/paged_decode_gqa.py"
     baseline = _load_module(str(args.baseline_file), "gqa_baseline") if args.baseline_file else None
 
     results = [

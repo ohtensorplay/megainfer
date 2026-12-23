@@ -3,14 +3,14 @@ from __future__ import annotations
 import pytest
 import tensorplay
 
-from megalm.kernels.diffusion_attention import (
+from megainfer.kernels.diffusion_attention import (
     diffusion_attention,
     prepare_diffusion_qkv,
 )
-from megalm.kernels.diffusion_sample import sample_diffusion_logits
-from megalm.kernels.marlin_int4 import _nvcc, pack_marlin_batch
-from megalm.kernels.marlin_moe import grouped_marlin_moe, marlin_project, pack_experts
-from megalm.models.diffusiongemma.model import _apply_rope, _rms_norm
+from megainfer.kernels.diffusion_sample import sample_diffusion_logits
+from megainfer.kernels.marlin_int4 import _nvcc, pack_marlin_batch
+from megainfer.kernels.marlin_moe import grouped_marlin_moe, marlin_project, pack_experts
+from megainfer.models.diffusiongemma.model import _apply_rope, _rms_norm
 
 pytestmark = pytest.mark.skipif(
     not tensorplay.cuda.is_available(), reason="requires NVIDIA CUDA"

@@ -4,14 +4,14 @@ from pathlib import Path
 
 import pytest
 
-from megalm.adapters.qwen3_5 import qwen3_5_model_spec_from_config
-from megalm.contracts.model import (
+from megainfer.adapters.qwen3_5 import qwen3_5_model_spec_from_config
+from megainfer.contracts.model import (
     AttentionKind,
     FeedForwardKind,
     ModelContractError,
     StateKind,
 )
-from megalm.models.qwen3_5.config import (
+from megainfer.models.qwen3_5.config import (
     Qwen35Config,
     Qwen35ConfigError,
     Qwen35TextConfig,

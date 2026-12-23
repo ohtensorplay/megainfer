@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "megalm-bench",
+    name = "megainfer-bench",
     version,
     about = "Serving benchmark for OpenAI-compatible inference endpoints"
 )]

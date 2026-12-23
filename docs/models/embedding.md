@@ -1,13 +1,13 @@
 # 嵌入模型（BGE / BERT 编码器）
 
-MegaLM 提供独立于生成调度器的嵌入任务路径：无采样、无解码、无 KV arena，
+MegaInfer 提供独立于生成调度器的嵌入任务路径：无采样、无解码、无 KV arena，
 一次 padded 编码器前向得到一条向量。设计参考为仓库内锁定的 `refs/vllm`
 （commit `d6dbdb9`）。最终验收以重新编译后的产物运行。
 
 ## 启动
 
 ```bash
-megalm-serve \
+megainfer-serve \
   --model BAAI/bge-base-en-v1.5 \
   --served-model-name bge-base-en-v1.5 \
   --task embed \
@@ -71,7 +71,7 @@ curl http://127.0.0.1:8000/v1/embeddings \
 3 轮取中位数；参考侧因自带 FA 扩展与本地 torch ABI 不兼容，用 harness shim
 强制 Triton attention 后端）：
 
-| 批次 × 并发 × 长度 | MegaLM texts/s | vLLM texts/s | 加速 |
+| 批次 × 并发 × 长度 | MegaInfer texts/s | vLLM texts/s | 加速 |
 | --- | ---: | ---: | ---: |
 | 1 × 32 × 32 | 566.54 | 351.88 | 1.61× |
 | 8 × 16 × 64 | 1146.53 | 827.14 | 1.39× |

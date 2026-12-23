@@ -2,10 +2,10 @@
 
 Same protocol as ``bench_qwen3vl_awq_sglang.py``: a 512-token prompt repeated
 ``--batches`` times, ``--gen`` greedy tokens, single sync after the batch
-finishes.  ``MEGALM_MARLIN=1`` selects the Marlin W4A16 kernel; unset/0 keeps
+finishes.  ``MEGAINFER_MARLIN=1`` selects the Marlin W4A16 kernel; unset/0 keeps
 the Triton int4 path.
 
-    PYTHONPATH=<tensorplay>:<megaLM/src> python bench_qwen3vl_awq.py \
+    PYTHONPATH=<tensorplay>:<megaInfer/src> python bench_qwen3vl_awq.py \
         --batches 1,8,16 --reps 3
 """
 
@@ -21,11 +21,11 @@ import torch
 import tensorplay
 import triton
 
-from megalm.contracts.request import SamplingParams
-from megalm.runtime.engine import Engine, EngineConfig
+from megainfer.contracts.request import SamplingParams
+from megainfer.runtime.engine import Engine, EngineConfig
 
 DEFAULT_MODEL = os.environ.get(
-    "MEGALM_QWEN3VL_MODEL", ""
+    "MEGAINFER_QWEN3VL_MODEL", ""
 )
 PARA = (
     "The history of computing is a history of abstraction. Each generation of "
@@ -53,7 +53,7 @@ def _metadata(model: str) -> dict:
         "tensorplay": getattr(tensorplay, "__version__", None),
         "gpu": gpu,
         "model": model,
-        "marlin": os.environ.get("MEGALM_MARLIN", "0"),
+        "marlin": os.environ.get("MEGAINFER_MARLIN", "0"),
     }
 
 
@@ -139,7 +139,7 @@ def main() -> None:
                   f"prefill~={(t1 - step) * 1e3:.1f}ms")
 
     print(json.dumps({
-        "engine": "megalm",
+        "engine": "megainfer",
         "metadata": _metadata(args.model),
         "gen": args.gen,
         "prompt_tokens": args.prompt_tokens,

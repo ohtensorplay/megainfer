@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `megalm-bench`, a Rust serving benchmark for OpenAI-compatible endpoints:
+- `megainfer-bench`, a Rust serving benchmark for OpenAI-compatible endpoints:
   shared seeded workloads (synthetic / JSONL / ShareGPT), closed- and open-loop
   arrival control, TTFT/ITL/TPOT/E2EL percentiles, SLO goodput, peak gauges,
   error taxonomy and automatic provenance (commit, source digests, workload
@@ -50,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hub-backed model loading: `mega://`, `hf://` and `ms://` references (plus bare
   repo ids with `--source`) resolved through the official `megatensors`,
   `huggingface_hub` and `modelscope` SDKs, shared by the engine, gateway and
-  `megalm-download` CLIs.
+  `megainfer-download` CLIs.
 - GitHub community infrastructure: issue and pull-request templates, code
   ownership, Dependabot, code of conduct, security policy and contributing
   guide.
@@ -66,8 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   structured output, multimodal input and multi-LoRA serving.
 - Radix and hybrid KV caching, speculative decoding, KV-cache quantization and
   CUDA-graph execution on the TensorPlay runtime.
-- Python/Rust (`PyO3` + maturin) packaging with `megalm-serve` and
-  `megalm-download` entry points.
+- Python/Rust (`PyO3` + maturin) packaging with `megainfer-serve` and
+  `megainfer-download` entry points.
 
-[Unreleased]: https://github.com/ohtensorplay/megalm/compare/v0.2.0...HEAD
-[0.2.0]: https://github.com/ohtensorplay/megalm/releases/tag/v0.2.0
+[Unreleased]: https://github.com/ohtensorplay/megainfer/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/ohtensorplay/megainfer/releases/tag/v0.2.0

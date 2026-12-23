@@ -9,22 +9,22 @@ import pytest
 import tensorplay
 from tensorplay.serialization import load, save
 
-from megalm.kernels.ops import KernelPolicy
-from megalm.models.qwen3_5.config import (
+from megainfer.kernels.ops import KernelPolicy
+from megainfer.models.qwen3_5.config import (
     Qwen35Config,
     Qwen35TextConfig,
     Qwen35VisionConfig,
 )
-from megalm.models.qwen3_5.model import Qwen35ForConditionalGeneration
-from megalm.models.qwen3_5.tp import (
+from megainfer.models.qwen3_5.model import Qwen35ForConditionalGeneration
+from megainfer.models.qwen3_5.tp import (
     Qwen35ShardError,
     Qwen35ShardGeometry,
     Qwen35TPSharder,
 )
-from megalm.runtime.batch import BatchPhase, ExecutionBatch
-from megalm.runtime.cache import PagedKVCache
-from megalm.runtime.collectives import RecordingCollectiveGroup
-from megalm.runtime.hybrid_cache import GDNStateCache, HybridCache
+from megainfer.runtime.batch import BatchPhase, ExecutionBatch
+from megainfer.runtime.cache import PagedKVCache
+from megainfer.runtime.collectives import RecordingCollectiveGroup
+from megainfer.runtime.hybrid_cache import GDNStateCache, HybridCache
 
 
 def _payload() -> dict:

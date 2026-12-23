@@ -15,7 +15,7 @@ pub enum EngineClientError {
     #[error("{0}")]
     Message(String),
     #[error(transparent)]
-    Protocol(#[from] megalm_protocol::ProtocolError),
+    Protocol(#[from] megainfer_protocol::ProtocolError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 }

@@ -420,7 +420,7 @@ mod tests {
 
     #[test]
     fn sharegpt_records_are_loaded() {
-        let dir = std::env::temp_dir().join(format!("megalm-bench-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("megainfer-bench-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("data.jsonl");
         fs::write(

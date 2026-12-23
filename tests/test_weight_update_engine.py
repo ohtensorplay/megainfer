@@ -11,12 +11,12 @@ import pytest
 import tensorplay
 from tensorplay.serialization import load, save
 
-from megalm.kernels.ops import KernelPolicy
-from megalm.models.generic_causal_lm.config import GenericCausalLMConfig
-from megalm.models.generic_causal_lm.model import GenericCausalLM
-from megalm.runtime.cache import KVCacheManager
-from megalm.runtime.engine import Engine, EngineConfig, EngineError
-from megalm.runtime.weight_identity import parameter_digest
+from megainfer.kernels.ops import KernelPolicy
+from megainfer.models.generic_causal_lm.config import GenericCausalLMConfig
+from megainfer.models.generic_causal_lm.model import GenericCausalLM
+from megainfer.runtime.cache import KVCacheManager
+from megainfer.runtime.engine import Engine, EngineConfig, EngineError
+from megainfer.runtime.weight_identity import parameter_digest
 
 pytestmark = pytest.mark.skipif(
     not tensorplay.cuda.is_available(),

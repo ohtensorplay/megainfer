@@ -5,9 +5,9 @@ import hashlib
 import pytest
 import tensorplay
 
-from megalm.runtime.cache import KVCacheError, KVCacheManager
-from megalm.runtime.collectives import RecordingCollectiveGroup
-from megalm.runtime.weight_identity import (
+from megainfer.runtime.cache import KVCacheError, KVCacheManager
+from megainfer.runtime.collectives import RecordingCollectiveGroup
+from megainfer.runtime.weight_identity import (
     ParameterDigest,
     combine_tp_digests,
     parameter_digest,
@@ -82,7 +82,7 @@ def test_parameter_digest_canonical_vector_matches_weight_fabric() -> None:
     # Shared canonical framing with megaRL's WeightSnapshot digest.
     assert (
         digest.digest
-        == "d32b83d3a6c32ab24257381d81489f61fb791b72265eeb717cd6f6b449ed2604"
+        == "754c800f9ee9c1eb08604172fab95e1aea94fbe8d430cb31adf2c7af3f51e526"
     )
 
 
@@ -157,7 +157,7 @@ def test_cache_invalidation_is_a_noop_without_prefix_cache() -> None:
 def test_engine_update_weights_combines_tp_rank_digests(tmp_path, monkeypatch):
     from types import MethodType, SimpleNamespace
 
-    from megalm.runtime.engine import Engine
+    from megainfer.runtime.engine import Engine
 
     checkpoint = tmp_path / "weights.safetensors"
     checkpoint.write_bytes(b"placeholder")

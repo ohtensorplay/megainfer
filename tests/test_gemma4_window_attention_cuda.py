@@ -60,7 +60,7 @@ def _setup(sequence: int):
 
 
 def test_windowed_decode_matches_reference() -> None:
-    from megalm.kernels.paged_decode import paged_decode_attention
+    from megainfer.kernels.paged_decode import paged_decode_attention
 
     sequence, window = 14, 6
     key, value, key_flat, value_flat, tables, lengths = _setup(sequence)
@@ -74,7 +74,7 @@ def test_windowed_decode_matches_reference() -> None:
 
 
 def test_windowed_prefill_matches_reference() -> None:
-    from megalm.kernels.paged_prefill import paged_prefill_attention
+    from megainfer.kernels.paged_prefill import paged_prefill_attention
 
     sequence, window, query_length = 14, 6, 3
     key, value, key_flat, value_flat, tables, _ = _setup(sequence)
@@ -97,7 +97,7 @@ def test_windowed_prefill_matches_reference() -> None:
 
 
 def test_window_larger_than_context_is_noop() -> None:
-    from megalm.kernels.paged_decode import paged_decode_attention
+    from megainfer.kernels.paged_decode import paged_decode_attention
 
     sequence = 14
     key, value, _, _, tables, lengths = _setup(sequence)

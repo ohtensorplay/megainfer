@@ -57,9 +57,9 @@ jobs:
       # the Rust HTTP frontend must be compiled and be the entrypoint.
       - name: Rust frontend is built and is the entrypoint
         run: |
-          grep -q 'cargo build --release --manifest-path rust/Cargo.toml -p megalm-server' Dockerfile
-          grep -q 'ENTRYPOINT \["megalm-server"\]' Dockerfile
-          ! grep -q 'ENTRYPOINT \["megalm-serve"\]' Dockerfile
+          grep -q 'cargo build --release --manifest-path rust/Cargo.toml -p megainfer-server' Dockerfile
+          grep -q 'ENTRYPOINT \["megainfer-server"\]' Dockerfile
+          ! grep -q 'ENTRYPOINT \["megainfer-serve"\]' Dockerfile
 
       # Real build: requires the private TensorPlay index. Build the wheel and
       # the Rust server in the same image and verify both are importable /
@@ -74,7 +74,7 @@ jobs:
 
       - name: Build image
         run: |
-          tags="--tag megalm:ci --tag ${IMAGE}:${{ steps.tag.outputs.value }}"
+          tags="--tag megainfer:ci --tag ${IMAGE}:${{ steps.tag.outputs.value }}"
           if [ "${{ github.event_name }}" = "push" ]; then
             tags="${tags} --tag ${IMAGE}:latest"
           fi
@@ -89,8 +89,8 @@ jobs:
 
       - name: Verify image contents
         run: |
-          docker run --rm --entrypoint python megalm:ci -c "import megalm, tensorplay; print('python deps OK')"
-          docker run --rm --entrypoint megalm-server megalm:ci --version
+          docker run --rm --entrypoint python megainfer:ci -c "import megainfer, tensorplay; print('python deps OK')"
+          docker run --rm --entrypoint megainfer-server megainfer:ci --version
 
       # Mirrors the upstream reference workflows: PRs only build, main pushes
       # publish a dated commit tag plus `latest`.

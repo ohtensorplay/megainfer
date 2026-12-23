@@ -1,6 +1,6 @@
 import pytest
 
-from megalm.runtime.collectives import (
+from megainfer.runtime.collectives import (
     NOOP_COLLECTIVE,
     CollectiveError,
     DistributedCollectiveGroup,
@@ -93,7 +93,7 @@ def test_world_size_one_creates_no_process_group():
 
 
 def test_distributed_group_all_gather_object_orders_by_rank(monkeypatch):
-    import megalm.runtime.collectives as collectives
+    import megainfer.runtime.collectives as collectives
 
     class _FakeDist:
         @staticmethod

@@ -18,13 +18,13 @@ import pytest
 tensorplay = pytest.importorskip("tensorplay")
 from tensorplay.serialization import save
 
-from megalm.contracts.lora import LoRARequest
-from megalm.contracts.request import SamplingParams
-from megalm.kernels.ops import KernelPolicy
-from megalm.models.generic_causal_lm.config import GenericCausalLMConfig
-from megalm.models.generic_causal_lm.model import GenericCausalLM
-from megalm.runtime.engine import Engine, EngineConfig
-from megalm.runtime.scheduler import SchedulerLoRAError
+from megainfer.contracts.lora import LoRARequest
+from megainfer.contracts.request import SamplingParams
+from megainfer.kernels.ops import KernelPolicy
+from megainfer.models.generic_causal_lm.config import GenericCausalLMConfig
+from megainfer.models.generic_causal_lm.model import GenericCausalLM
+from megainfer.runtime.engine import Engine, EngineConfig
+from megainfer.runtime.scheduler import SchedulerLoRAError
 
 pytestmark = pytest.mark.skipif(
     not tensorplay.cuda.is_available(),
@@ -355,7 +355,7 @@ def test_engine_dynamic_load_and_unload(
 def test_engine_allowlist_covers_startup_paths_but_blocks_others(
     checkpoint: Path, tmp_path: Path
 ) -> None:
-    from megalm.runtime.engine import EngineLoRAError
+    from megainfer.runtime.engine import EngineLoRAError
 
     startup = _write_adapter(tmp_path / "startup", name="startup")
     outside = _write_adapter(tmp_path / "outside", name="outside")

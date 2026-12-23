@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import tensorplay
 
-from megalm.kernels.bindings import bind_kernel_plan
-from megalm.kernels.ops import KernelPolicy
-from megalm.models.qwen3 import DenseMLP, Qwen3Config
-from megalm.runtime.compile_backend import CompilePolicy, compile_model
+from megainfer.kernels.bindings import bind_kernel_plan
+from megainfer.kernels.ops import KernelPolicy
+from megainfer.models.qwen3 import DenseMLP, Qwen3Config
+from megainfer.runtime.compile_backend import CompilePolicy, compile_model
 
 pytestmark = __import__("pytest").mark.skipif(
     not tensorplay.cuda.is_available(),

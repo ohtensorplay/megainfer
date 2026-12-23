@@ -1,9 +1,9 @@
-"""Guard against a stale ``megalm_rs`` native extension in the source tree.
+"""Guard against a stale ``megainfer_rs`` native extension in the source tree.
 
-``src/megalm/megalm_rs*.so`` is built by maturin and is loaded directly by the
+``src/megainfer/megainfer_rs*.so`` is built by maturin and is loaded directly by the
 worker. Editing ``rust/src/**/*.rs`` without rebuilding leaves the old binary
 in place, which makes tests and production load different parser code. This
-test fails loudly in that situation. Set ``MEGALM_SKIP_SO_FRESHNESS=1`` only
+test fails loudly in that situation. Set ``MEGAINFER_SKIP_SO_FRESHNESS=1`` only
 for source-only jobs that deliberately do not build the extension.
 """
 
@@ -16,11 +16,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_native_extension_is_newer_than_rust_sources() -> None:
-    if os.environ.get("MEGALM_SKIP_SO_FRESHNESS"):
+    if os.environ.get("MEGAINFER_SKIP_SO_FRESHNESS"):
         return
 
-    extensions = sorted((ROOT / "src/megalm").glob("megalm_rs*.so"))
-    assert extensions, "megalm_rs native extension is missing; run `maturin develop --release --skip-install`"
+    extensions = sorted((ROOT / "src/megainfer").glob("megainfer_rs*.so"))
+    assert extensions, "megainfer_rs native extension is missing; run `maturin develop --release --skip-install`"
 
     # maturin builds the PyO3 extension from the workspace root crate only.
     # The server / tokenizer / engine-client crates are separate binaries and

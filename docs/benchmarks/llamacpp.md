@@ -1,6 +1,6 @@
-# MegaLM vs llama.cpp
+# MegaInfer vs llama.cpp
 
-同一单卡 RTX 3090、同一 GGUF、同一启动参数。llama.cpp 在 MegaLM 前后各测一次以夹住时钟漂移；每点为预热时钟上 5 次实测的中位数。484-token prompt、96 个贪心输出 token、`--parallel 4` / `--max-num-seqs 4`。
+同一单卡 RTX 3090、同一 GGUF、同一启动参数。llama.cpp 在 MegaInfer 前后各测一次以夹住时钟漂移；每点为预热时钟上 5 次实测的中位数。484-token prompt、96 个贪心输出 token、`--parallel 4` / `--max-num-seqs 4`。
 
 ![单卡对比](llamacpp_comparison.png)
 
@@ -20,7 +20,7 @@
 | E2E p95 | 冷 | 2.13 → **1.81** (−15%) | 2.86 → **2.76** (−4%) | 4.56 → **4.05** (−11%) |
 | E2E p95 | 共享前缀 | 1.82 → **1.62** (−11%) | 2.41 → **2.34** (−3%) | 3.31 → **2.88** (−13%) |
 
-18 个点全部偏向 MegaLM。最窄的是冷 c=2：两个 prompt 都是 484 token，512-token step budget 每步只容纳一个 prefill，两个 prefill 无法共调度；llama.cpp 同理，剩余差距是每步开销而非缓存。
+18 个点全部偏向 MegaInfer。最窄的是冷 c=2：两个 prompt 都是 484 token，512-token step budget 每步只容纳一个 prefill，两个 prefill 无法共调度；llama.cpp 同理，剩余差距是每步开销而非缓存。
 
 ![前缀命中路径](llamacpp_prefix_hit.png)
 
@@ -30,7 +30,7 @@
 
 - 模型：Inkling-2-Mini（int4 MoE，128 experts，top-8，24 层 × 2 passes），1 × RTX 3090。
 - llama.cpp：`-c 4096 --parallel 4 --flash-attn on`，贪心（`temperature 0`、`ignore_eos`）。
-- MegaLM：`--dtype bfloat16 --max-model-len 4096 --max-cache-tokens 4096 --max-num-seqs 4 --max-num-batched-tokens 512 --prefill-chunk-size 512 --mixed-prefill-chunk-size 512 --cuda-graph-batches 1,2,4 --replica-mode process`。冷启动点来自以 `--no-prefix-cache` 启动的服务，不是带缓存但恰好 miss 的服务。
-- 前缀复用是测出来的：llama.cpp 报 96.9% prompt token 命中（`timings.cache_n`），MegaLM 报 95.9%（464/484）。1 个百分点来自页粒度：MegaLM 只发布完整 16-token 页，llama.cpp 可复用不完整的尾页。
+- MegaInfer：`--dtype bfloat16 --max-model-len 4096 --max-cache-tokens 4096 --max-num-seqs 4 --max-num-batched-tokens 512 --prefill-chunk-size 512 --mixed-prefill-chunk-size 512 --cuda-graph-batches 1,2,4 --replica-mode process`。冷启动点来自以 `--no-prefix-cache` 启动的服务，不是带缓存但恰好 miss 的服务。
+- 前缀复用是测出来的：llama.cpp 报 96.9% prompt token 命中（`timings.cache_n`），MegaInfer 报 95.9%（464/484）。1 个百分点来自页粒度：MegaInfer 只发布完整 16-token 页，llama.cpp 可复用不完整的尾页。
 - 贪心输出在完整 prefill 与缓存命中之间逐 token 相同；短卷积状态恢复后 `parity miss==hit`，不只是分布相近。
 - 数字来自单卡单次实测，描述的是上述参数与负载，不是通用结论。图表直接由该次运行的 JSON 产物渲染。

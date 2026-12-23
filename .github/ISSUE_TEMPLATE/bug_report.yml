@@ -1,5 +1,5 @@
 name: 🐞 Bug report
-description: Report reproducible incorrect behavior in MegaLM
+description: Report reproducible incorrect behavior in MegaInfer
 title: "[Bug] "
 labels: ["bug"]
 body:
@@ -30,7 +30,7 @@ body:
         model and adapter involved. Attach the full traceback or server log if
         possible (redact secrets and personal data).
       placeholder: |
-        megalm-server --model ... --dtype bfloat16 ...
+        megainfer-server --model ... --dtype bfloat16 ...
         curl http://localhost:8000/v1/chat/completions -d '...'
     validations:
       required: true
@@ -40,9 +40,9 @@ body:
       label: Environment
       description: |
         Please provide: OS, GPU model and driver, CUDA version, Python version,
-        MegaLM version/commit, TensorPlay version, and how you installed it.
+        MegaInfer version/commit, TensorPlay version, and how you installed it.
       placeholder: |
-        MegaLM: 0.2.0 (commit ...)
+        MegaInfer: 0.2.0 (commit ...)
         Python: 3.12.x, CUDA: 12.x, GPU: RTX 3090
         TensorPlay: 1.3.x, install: pip install -e .
     validations:

@@ -1,7 +1,7 @@
-# Gemma 4 in megaLM
+# Gemma 4 in megaInfer
 
 This document describes the first-party Gemma 4 executor in
-`src/megalm/models/gemma4/`. It is a native TensorPlay implementation; no
+`src/megainfer/models/gemma4/`. It is a native TensorPlay implementation; no
 PyTorch/Transformers model is invoked in the serving path.
 
 ## Supported checkpoint families
@@ -36,7 +36,7 @@ dense and MoE paths (max logit diff < 1e-4).
 target model's paged cache. Each assistant layer is bound to the last
 non-shared target layer of the same attention type. The shared engine contract
 (graph-stable hidden buffer, `compute_logits`, optional centroid-masked logits)
-lives in `src/megalm/models/components/mtp.py` and is also used by Qwen 3.5.
+lives in `src/megainfer/models/components/mtp.py` and is also used by Qwen 3.5.
 
 To serve with an assistant checkpoint, pass `--speculative-mode mtp` and
 `--speculative-model-path <assistant-checkpoint>`.

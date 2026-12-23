@@ -11,15 +11,15 @@ from synthetic_fixtures import (
     write_tiny_shard,
 )
 
-from megalm.adapters.qwen3 import qwen3_model_spec_from_config
-from megalm.adapters.registry import load_model_spec
-from megalm.contracts.model import (
+from megainfer.adapters.qwen3 import qwen3_model_spec_from_config
+from megainfer.adapters.registry import load_model_spec
+from megainfer.contracts.model import (
     FeedForwardKind,
     ModelContractError,
     ModelSpec,
     StateKind,
 )
-from megalm.contracts.plan import (
+from megainfer.contracts.plan import (
     CollectiveKind,
     CollectiveSite,
     HardwareSpec,
@@ -27,18 +27,18 @@ from megalm.contracts.plan import (
     TopologySpec,
     WorkloadProfile,
 )
-from megalm.loading import SafetensorsSource
-from megalm.kernels.bindings import (
+from megainfer.loading import SafetensorsSource
+from megainfer.kernels.bindings import (
     bind_kernel_plan,
     discover_kernel_plan,
 )
-from megalm.kernels.binding_types import (
+from megainfer.kernels.binding_types import (
     TENSORPLAY_CUBLAS_LINEAR_BACKEND,
     TENSORPLAY_SDPA_PAGED_PREFILL_BACKEND,
 )
-from megalm.kernels.ops import GroupedMoEWorkspace, KernelPolicy
-from megalm.planning import build_execution_plan
-from megalm.startup import build_plan_draft
+from megainfer.kernels.ops import GroupedMoEWorkspace, KernelPolicy
+from megainfer.planning import build_execution_plan
+from megainfer.startup import build_plan_draft
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _MIB = 1024**2
@@ -144,18 +144,18 @@ def test_execution_plan_is_stable_immutable_and_digest_verified(model_dir: Path)
     assert first.plan_digest == second.plan_digest
     assert len(first.plan_digest) == 64
     assert first.cache.capacity_bytes == first.memory.elastic_cache_bytes
-    assert first.cache.prefix_backend == "megalm.radix.page_aligned.v1"
+    assert first.cache.prefix_backend == "megainfer.radix.page_aligned.v1"
     assert first.cache.copy_on_write
     assert first.memory.graph_bytes == 8 * 1024**2
     assert first.memory.reserved_bytes > 0
     assert first.cuda_graph_buckets == (1, 2, 4, 8, 16)
     assert all("transformers" not in kernel.backend for kernel in first.kernels)
     assert any(
-        kernel.backend == "megalm.triton.split_kv_online_softmax"
+        kernel.backend == "megainfer.triton.split_kv_online_softmax"
         for kernel in first.kernels
     )
     assert any(
-        kernel.backend == "megalm.triton.radix_rejection_sampling"
+        kernel.backend == "megainfer.triton.radix_rejection_sampling"
         for kernel in first.kernels
     )
     assert any(

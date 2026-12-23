@@ -1,6 +1,6 @@
-# Contributing to MegaLM
+# Contributing to MegaInfer
 
-Thanks for taking the time to improve MegaLM. This document describes the
+Thanks for taking the time to improve MegaInfer. This document describes the
 development setup, repository layout, checks, and pull-request process.
 
 By participating you agree to abide by our [Code of Conduct](CODE_OF_CONDUCT.md).
@@ -10,7 +10,7 @@ of opening a public issue.
 ## 🌱 Your first PR
 
 New here? Pick an issue labelled
-[`good first issue`](https://github.com/ohtensorplay/megalm/labels/good%20first%20issue),
+[`good first issue`](https://github.com/ohtensorplay/megainfer/labels/good%20first%20issue),
 comment that you would like to work on it, then:
 
 1. Follow [Development setup](#development-setup) and create a branch.
@@ -35,8 +35,8 @@ Requirements:
   development and the majority of the unit tests work without a GPU
 
 ```bash
-git clone https://github.com/ohtensorplay/megalm.git
-cd megalm
+git clone https://github.com/ohtensorplay/megainfer.git
+cd megainfer
 python -m venv .venv && source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e ".[test]"
@@ -57,12 +57,12 @@ Optional extras: `.[structured]` enables engine-level constrained decoding
 
 | Path | Contents |
 | --- | --- |
-| `src/megalm/adapters/` | Model adapters (Qwen3/3.5, Qwen2.5-Omni, Inkling-2, OXR, Nanbeige, ...) |
-| `src/megalm/contracts/` | Canonical request / plan / cache / LoRA data contracts |
-| `src/megalm/kernels/` | TensorPlay and Triton kernels plus their fallback paths |
-| `src/megalm/runtime/` | Engine, scheduler, KV cache, sampler, multimodal pipelines |
-| `src/megalm/gateway/` | HTTP serving layer, OpenAI-compatible APIs, protocol parsing |
-| `src/megalm/models/`, `loading/` | Model definitions and weight / tokenizer loading |
+| `src/megainfer/adapters/` | Model adapters (Qwen3/3.5, Qwen2.5-Omni, Inkling-2, OXR, Nanbeige, ...) |
+| `src/megainfer/contracts/` | Canonical request / plan / cache / LoRA data contracts |
+| `src/megainfer/kernels/` | TensorPlay and Triton kernels plus their fallback paths |
+| `src/megainfer/runtime/` | Engine, scheduler, KV cache, sampler, multimodal pipelines |
+| `src/megainfer/gateway/` | HTTP serving layer, OpenAI-compatible APIs, protocol parsing |
+| `src/megainfer/models/`, `loading/` | Model definitions and weight / tokenizer loading |
 | `rust/` | PyO3 extension, Rust frontend, and `crates/bench` serving benchmark |
 | `tests/` | Unit tests (`test_*.py`) and standalone benchmarks (`bench_*.py`) |
 | `docs/` | Quickstart, design notes, model notes and benchmark artifacts |
@@ -79,14 +79,14 @@ Run these before opening a pull request — the same gates run in CI:
 ruff check src tests                                  # syntax / undefined-name gate
 python -m pytest tests -q                             # CPU tests; GPU tests skip without CUDA
 cargo check --manifest-path rust/Cargo.toml --locked
-cargo test --manifest-path rust/Cargo.toml --locked -p megalm-bench  # mock-SSE serving bench tests
+cargo test --manifest-path rust/Cargo.toml --locked -p megainfer-bench  # mock-SSE serving bench tests
 ```
 
 Tests whose names end in `_cuda` and tests guarded by `requires CUDA` skip
 automatically when no device is available. If you have a GPU, run them with
 `python -m pytest tests -q -k cuda`. The `tests/bench_*.py` files are manual
 benchmarks and are not collected by pytest. New serving comparisons should use
-[`megalm-bench`](docs/benchmarks/serving.md) so the request set, timing and
+[`megainfer-bench`](docs/benchmarks/serving.md) so the request set, timing and
 provenance are shared across engines.
 
 To install the repository hygiene hooks:
@@ -107,7 +107,7 @@ build at your TensorPlay index:
 ```bash
 docker build \
   --build-arg PIP_EXTRA_INDEX_URL=https://download.tensorplay.cn/simple \
-  -t megalm:local .
+  -t megainfer:local .
 ```
 
 See [Docker deployment](docs/deployment/docker.md) for runtime instructions.

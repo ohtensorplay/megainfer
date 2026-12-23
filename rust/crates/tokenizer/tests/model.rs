@@ -1,12 +1,12 @@
 //! Compare the Rust frontend against the Python frontend on a local model.
 
-use megalm_tokenizer::ModelTokenizer;
+use megainfer_tokenizer::ModelTokenizer;
 use serde_json::json;
 
 fn model_path() -> Option<std::path::PathBuf> {
-    std::env::var("MEGALM_TEST_MODEL")
+    std::env::var("MEGAINFER_TEST_MODEL")
         .or_else(|_| {
-            std::env::var("HOME").map(|home| format!("{home}/projects/TensorPlay/megaLM/model"))
+            std::env::var("HOME").map(|home| format!("{home}/projects/TensorPlay/megaInfer/model"))
         })
         .ok()
         .map(std::path::PathBuf::from)
@@ -16,7 +16,7 @@ fn model_path() -> Option<std::path::PathBuf> {
 #[test]
 fn rendered_prompts_match_python_frontend() {
     let Some(path) = model_path() else {
-        eprintln!("skipping: no local model at MEGALM_TEST_MODEL");
+        eprintln!("skipping: no local model at MEGAINFER_TEST_MODEL");
         return;
     };
     let tokenizer = ModelTokenizer::new(&path).expect("load tokenizer");
@@ -64,7 +64,7 @@ fn rendered_prompts_match_python_frontend() {
 #[test]
 fn template_kwargs_reach_the_chat_template() {
     let Some(path) = model_path() else {
-        eprintln!("skipping: no local model at MEGALM_TEST_MODEL");
+        eprintln!("skipping: no local model at MEGAINFER_TEST_MODEL");
         return;
     };
     let tokenizer = ModelTokenizer::new(&path).expect("load tokenizer");
@@ -83,7 +83,7 @@ fn template_kwargs_reach_the_chat_template() {
 #[test]
 fn renders_and_encodes_local_model() {
     let Some(path) = model_path() else {
-        eprintln!("skipping: no local model at MEGALM_TEST_MODEL");
+        eprintln!("skipping: no local model at MEGAINFER_TEST_MODEL");
         return;
     };
     let tokenizer = ModelTokenizer::new(&path).expect("load tokenizer");

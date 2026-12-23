@@ -1,9 +1,9 @@
 [package]
-name = "megalm-server"
+name = "megainfer-server"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Native Rust OpenAI-compatible frontend for MegaLM"
+description = "Native Rust OpenAI-compatible frontend for MegaInfer"
 
 [dependencies]
 serde = { workspace = true }
@@ -24,7 +24,8 @@ libc = { workspace = true }
 subtle = { workspace = true }
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
-megalm-rs = { path = "../.." }
-megalm-tokenizer = { workspace = true }
-megalm-engine-client = { workspace = true }
-megalm-protocol = { workspace = true }
+megainfer-rs = { path = "../.." }
+megainfer-manifest = { workspace = true }
+megainfer-tokenizer = { workspace = true }
+megainfer-engine-client = { workspace = true }
+megainfer-protocol = { workspace = true }

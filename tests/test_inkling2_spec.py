@@ -3,12 +3,12 @@ from pathlib import Path
 
 import pytest
 
-from megalm.adapters.inkling2 import (
+from megainfer.adapters.inkling2 import (
     inkling2_model_spec_from_config,
     load_inkling2_model_spec,
 )
-from megalm.adapters.registry import load_model_spec
-from megalm.contracts.model import (
+from megainfer.adapters.registry import load_model_spec
+from megainfer.contracts.model import (
     AttentionKind,
     AttentionResidualSpec,
     FeedForwardKind,

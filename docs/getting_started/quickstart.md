@@ -15,13 +15,13 @@ python -m pip install -e '.[hub]'   # 从 Hub 仓库 ID 加载时需要
 ## 离线推理
 
 ```bash
-python -m megalm --model <model> --prompt "Introduce yourself in one sentence." --max-new-tokens 16
+python -m megainfer --model <model> --prompt "Introduce yourself in one sentence." --max-new-tokens 16
 ```
 
 ## 在线服务
 
 ```bash
-megalm-server --model <model> --served-model-name <name> --host 127.0.0.1 --port 8000
+megainfer-server --model <model> --served-model-name <name> --host 127.0.0.1 --port 8000
 ```
 
 ```bash

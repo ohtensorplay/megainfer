@@ -3,9 +3,9 @@ from types import SimpleNamespace
 import pytest
 import tensorplay
 
-from megalm.kernels.decode_relay import relay_decode_batch
-from megalm.kernels.speculative_relay import relay_speculative_chain
-from megalm.runtime.graphs import DecodeGraphRunner
+from megainfer.kernels.decode_relay import relay_decode_batch
+from megainfer.kernels.speculative_relay import relay_speculative_chain
+from megainfer.runtime.graphs import DecodeGraphRunner
 
 
 pytestmark = pytest.mark.skipif(

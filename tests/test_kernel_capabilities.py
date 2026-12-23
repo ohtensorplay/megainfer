@@ -1,7 +1,7 @@
 import pytest
 
-from megalm.contracts.plan import ShapeGuard
-from megalm.kernels.capabilities import (
+from megainfer.contracts.plan import ShapeGuard
+from megainfer.kernels.capabilities import (
     CAUSAL,
     GQA,
     MLA,
@@ -94,7 +94,7 @@ def test_every_backend_guard_accepts_its_boundaries(capability):
 def test_sealed_kernels_carry_capabilities_from_the_registry():
     from tests.test_model_and_plan import _tp_plan_kwargs
 
-    from megalm.planning import build_execution_plan
+    from megainfer.planning import build_execution_plan
 
     plan = build_execution_plan(**_tp_plan_kwargs())
     attention = [

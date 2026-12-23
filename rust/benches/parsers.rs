@@ -5,7 +5,7 @@
 //! hot loop (one cross-language call per token batch).
 
 use criterion::{criterion_group, criterion_main, Criterion};
-use megalm_rs::parser::{InklingOutput, InklingParser, OutputParser, ToolCallParser};
+use megainfer_rs::parser::{InklingOutput, InklingParser, OutputParser, ToolCallParser};
 use std::hint::black_box;
 
 const INKLING_DELTA: &str = concat!(

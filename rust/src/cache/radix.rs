@@ -1,5 +1,5 @@
 //! Page-aligned compressed radix cache — Rust port of
-//! `megalm.runtime.radix_cache.RadixPrefixCache`.
+//! `megainfer.runtime.radix_cache.RadixPrefixCache`.
 //!
 //! Semantics are preserved one-to-one (namespaces, pin accounting, LRU with
 //! lazy invalidation, page-ownership validation, integrity contract); the

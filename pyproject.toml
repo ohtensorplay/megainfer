@@ -4,12 +4,12 @@ build-backend = "maturin"
 
 [tool.maturin]
 python-source = "src"
-module-name = "megalm.megalm_rs"
+module-name = "megainfer.megainfer_rs"
 manifest = "rust/Cargo.toml"
-include = ["megalm/kernels/csrc/**/*"]
+include = ["megainfer/kernels/csrc/**/*"]
 
 [project]
-name = "megalm-runtime"
+name = "megainfer-runtime"
 version = "0.2.0"
 description = "A first-party production inference runtime for Qwen3 and Qwen3.5"
 readme = "README.md"
@@ -28,7 +28,7 @@ dependencies = [
 ]
 
 [project.scripts]
-megalm-download = "megalm.download:main"
+megainfer-download = "megainfer.download:main"
 
 [project.optional-dependencies]
 # Model sources use each Hub's official SDK; install this extra to resolve

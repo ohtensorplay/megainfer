@@ -1,9 +1,9 @@
 [package]
-name = "megalm-renderer"
+name = "megainfer-renderer"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Rust chat-template renderer for MegaLM"
+description = "Rust chat-template renderer for MegaInfer"
 
 [dependencies]
 serde = { workspace = true }

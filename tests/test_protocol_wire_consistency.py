@@ -1,7 +1,7 @@
 """Guard the MGLM v6 wire contract across Python, PyO3 and the Rust protocol crate.
 
 The gateway host path moved to Rust, but the GPU worker still speaks MGLM v6
-through ``megalm.gateway.protocol``. A change to the frame layout in only one
+through ``megainfer.gateway.protocol``. A change to the frame layout in only one
 of the three definitions would fail at runtime in the most expensive possible
 way, so the constants and the actual encoded bytes are asserted here.
 """
@@ -12,10 +12,10 @@ import re
 import struct
 from pathlib import Path
 
-from megalm import megalm_rs
+from megainfer import megainfer_rs
 
 ROOT = Path(__file__).resolve().parents[1]
-PY_PROTOCOL = (ROOT / "src/megalm/gateway/protocol.py").read_text()
+PY_PROTOCOL = (ROOT / "src/megainfer/gateway/protocol.py").read_text()
 RS_PYO3 = (ROOT / "rust/src/frames.rs").read_text()
 RS_PROTOCOL = (ROOT / "rust/crates/protocol/src/lib.rs").read_text()
 
@@ -95,7 +95,7 @@ def test_pyo3_encoder_matches_struct_pack_for_every_frame_type() -> None:
     body = '{"hello":"world"}'
     for frame_type in range(1, 14):
         expected = struct.pack("!4sBBI", b"MGLM", 6, frame_type, len(body)) + body.encode()
-        encoded = megalm_rs.encode_replica_frame(frame_type, body)
+        encoded = megainfer_rs.encode_replica_frame(frame_type, body)
         assert bytes(encoded) == expected
-        kind, size = megalm_rs.decode_replica_frame_header(encoded[:10])
+        kind, size = megainfer_rs.decode_replica_frame_header(encoded[:10])
         assert (kind, size) == (frame_type, len(body))

@@ -24,12 +24,12 @@ from typing import Any
 import tensorplay
 from tensorplay.serialization import save
 
-from megalm.contracts.lora import LoRARequest
-from megalm.contracts.request import SamplingParams
-from megalm.kernels.ops import KernelPolicy
-from megalm.models.generic_causal_lm.config import GenericCausalLMConfig
-from megalm.models.generic_causal_lm.model import GenericCausalLM
-from megalm.runtime.engine import Engine, EngineConfig
+from megainfer.contracts.lora import LoRARequest
+from megainfer.contracts.request import SamplingParams
+from megainfer.kernels.ops import KernelPolicy
+from megainfer.models.generic_causal_lm.config import GenericCausalLMConfig
+from megainfer.models.generic_causal_lm.model import GenericCausalLM
+from megainfer.runtime.engine import Engine, EngineConfig
 
 TARGETS = (
     "q_proj",

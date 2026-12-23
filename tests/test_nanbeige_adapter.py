@@ -6,11 +6,11 @@ import copy
 
 import pytest
 
-from megalm.adapters.nanbeige import (
+from megainfer.adapters.nanbeige import (
     load_nanbeige_model_spec,
     nanbeige_model_spec_from_config,
 )
-from megalm.contracts.model import (
+from megainfer.contracts.model import (
     AttentionKind,
     FeedForwardKind,
     ModelContractError,
@@ -110,7 +110,7 @@ def test_native_config_parses_loop_schedule(tmp_path) -> None:
     pytest.importorskip("tensorplay")
     import json
 
-    from megalm.models.nanbeige.config import NanbeigeConfig
+    from megainfer.models.nanbeige.config import NanbeigeConfig
 
     (tmp_path / "config.json").write_text(
         json.dumps(_RELEASE_CONFIG), encoding="utf-8"

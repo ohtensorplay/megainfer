@@ -1,7 +1,7 @@
 # 统一 serving benchmark
 
-`megalm-bench` 是一个用 Rust 实现的 OpenAI 兼容服务基准工具。它不绑定 MegaLM：
-MegaLM、vLLM、SGLang、llama.cpp server 只要暴露 `/v1/chat/completions` 或
+`megainfer-bench` 是一个用 Rust 实现的 OpenAI 兼容服务基准工具。它不绑定 MegaInfer：
+MegaInfer、vLLM、SGLang、llama.cpp server 只要暴露 `/v1/chat/completions` 或
 `/v1/completions`，就能用**同一份请求集、同一套采样参数、同一个计时口径**测量。
 设计参考 `refs/vllm` 的 `vllm bench serve`（`vllm/vllm/benchmarks/serve.py`）、
 `refs/sglang-omni` 的 stage/spec harness 与 `refs/UPSTREAMS.md` 的记录要求。
@@ -15,14 +15,14 @@ MegaLM、vLLM、SGLang、llama.cpp server 只要暴露 `/v1/chat/completions` �
 
 ```bash
 cd rust
-cargo build --release -p megalm-bench
-./target/release/megalm-bench --help
+cargo build --release -p megainfer-bench
+./target/release/megainfer-bench --help
 
 # 也可装到 ~/.cargo/bin，直接在任意目录使用
 cargo install --path crates/bench --locked
 ```
 
-`cargo test -p megalm-bench` 会用本地 mock SSE server 跑端到端测试，无需 GPU。
+`cargo test -p megainfer-bench` 会用本地 mock SSE server 跑端到端测试，无需 GPU。
 CI 里 `cargo test --locked` 与 `--dry-run` smoke gate 覆盖该工具。
 
 ## 快速开始
@@ -30,20 +30,20 @@ CI 里 `cargo test --locked` 与 `--dry-run` smoke gate 覆盖该工具。
 单引擎：
 
 ```bash
-rust/target/release/megalm-bench serve \
-  --engine megalm=http://127.0.0.1:8000 \
+rust/target/release/megainfer-bench serve \
+  --engine megainfer=http://127.0.0.1:8000 \
   --model "$MODEL_ID" \
   --dataset synthetic --prompt-tokens 512 --max-tokens 128 \
   --concurrency 1,8,16 --trials 3 --warmup 2 \
   --num-prompts 64 --seed 0 \
-  --output /tmp/opencode/serve-megalm.json
+  --output /tmp/opencode/serve-megainfer.json
 ```
 
 多引擎顺序对比（单卡时**必须**顺序跑，避免互相抢 GPU；请求集和随机种子共享）：
 
 ```bash
-rust/target/release/megalm-bench serve \
-  --engine megalm=http://127.0.0.1:8000 \
+rust/target/release/megainfer-bench serve \
+  --engine megainfer=http://127.0.0.1:8000 \
   --engine vllm=http://127.0.0.1:8001 \
   --model "$MODEL_ID" \
   --dataset synthetic --prompt-tokens 512 --max-tokens 128 \
@@ -52,7 +52,7 @@ rust/target/release/megalm-bench serve \
   --output /tmp/opencode/serve-ab.json \
   --markdown /tmp/opencode/serve-ab.md
 
-rust/target/release/megalm-bench report \
+rust/target/release/megainfer-bench report \
   --input /tmp/opencode/serve-ab.json --format markdown
 ```
 

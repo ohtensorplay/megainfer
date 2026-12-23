@@ -1,10 +1,10 @@
 <div align="center">
-  <img src="brand/assets/github-banner-1280x320.png" alt="MegaLM — Inference in motion. An inference engine by TensorPlay" width="1000">
+  <img src="brand/assets/github-banner-1280x320.png" alt="MegaInfer — Inference in motion. An inference engine by TensorPlay" width="1000">
 
-  <p><strong>A high-performance LLM inference engine built on <a href="https://github.com/lexing-2026/TensorPlay">TensorPlay</a></strong></p>
+  <p><strong>A high-performance LLM inference engine built on <a href="https://github.com/bluemoon-o2/TensorPlay">TensorPlay</a></strong></p>
 
   <p>
-    <a href="#about-megalm">About</a> ·
+    <a href="#about-megainfer">About</a> ·
     <a href="#-news">News</a> ·
     <a href="#-built-on-tensorplay">Built on TensorPlay</a> ·
     <a href="#-key-features">Key Features</a> ·
@@ -22,9 +22,9 @@
     <img src="https://img.shields.io/badge/python-%E2%89%A53.12-23347A?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+">
     <img src="https://img.shields.io/badge/platform-Linux-23347A?style=flat-square" alt="Linux">
     <img src="https://img.shields.io/badge/CUDA-Ampere%2B-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="NVIDIA Ampere+">
-    <a href="https://github.com/ohtensorplay/megalm/stargazers"><img src="https://img.shields.io/github/stars/ohtensorplay/megalm?style=flat-square&label=stars" alt="stars"></a>
-    <a href="https://github.com/ohtensorplay/megalm/actions/workflows/lint.yml"><img src="https://github.com/ohtensorplay/megalm/actions/workflows/lint.yml/badge.svg" alt="Lint"></a>
-    <a href="https://github.com/ohtensorplay/megalm/actions/workflows/test.yml"><img src="https://github.com/ohtensorplay/megalm/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
+    <a href="https://github.com/ohtensorplay/megainfer/stargazers"><img src="https://img.shields.io/github/stars/ohtensorplay/megainfer?style=flat-square&label=stars" alt="stars"></a>
+    <a href="https://github.com/ohtensorplay/megainfer/actions/workflows/lint.yml"><img src="https://github.com/ohtensorplay/megainfer/actions/workflows/lint.yml/badge.svg" alt="Lint"></a>
+    <a href="https://github.com/ohtensorplay/megainfer/actions/workflows/test.yml"><img src="https://github.com/ohtensorplay/megainfer/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-23347A?style=flat-square" alt="License: Apache-2.0"></a>
   </p>
 </div>
@@ -33,21 +33,21 @@
 
 ## 📰 News
 
-- **[2026/11] Native Nanbeige4.2-3B adaptation** — a 22-layer dense RoPE/GQA decoder whose full stack is replayed twice with shared weights (3B non-embedding parameters). MegaLM reuses the Llama-family TensorPlay hot path and streaming loader, adds loop scheduling with per-loop KV cache layers, and loads weights through the official Hub SDKs. \[[Model](https://huggingface.co/Nanbeige/Nanbeige4.2-3B)\] \[[Usage](docs/models/nanbeige.md)\]
-- **[2026/11] Native Inkling-2 support** — MegaLM now runs `thinkingmachines/Inkling-2-Mini` end to end: a 26.4B-parameter recurrent model (3.4B active) with 24 mixed local/global attention layers, a 48-step loop, and NVFP4/MXFP8 expert weights resident during decode. The hot path stays free of Transformers. \[[Model](https://huggingface.co/thinkingmachines/Inkling-2-Mini)\] \[[Blog](https://thinkingmachines.ai/news/inkling-2-mini/)\]
+- **[2026/11] Native Nanbeige4.2-3B adaptation** — a 22-layer dense RoPE/GQA decoder whose full stack is replayed twice with shared weights (3B non-embedding parameters). MegaInfer reuses the Llama-family TensorPlay hot path and streaming loader, adds loop scheduling with per-loop KV cache layers, and loads weights through the official Hub SDKs. \[[Model](https://huggingface.co/Nanbeige/Nanbeige4.2-3B)\] \[[Usage](docs/models/nanbeige.md)\]
+- **[2026/11] Native Inkling-2 support** — MegaInfer now runs `thinkingmachines/Inkling-2-Mini` end to end: a 26.4B-parameter recurrent model (3.4B active) with 24 mixed local/global attention layers, a 48-step loop, and NVFP4/MXFP8 expert weights resident during decode. The hot path stays free of Transformers. \[[Model](https://huggingface.co/thinkingmachines/Inkling-2-Mini)\] \[[Blog](https://thinkingmachines.ai/news/inkling-2-mini/)\]
 - **[2026/11] Native OXR-1.0 vision-language support** — the LLM and vision tower both execute on the TensorPlay hot path, with image placeholder expansion and full visual-cache semantics. \[[Model](https://huggingface.co/SoMarkAI/OXR-1.0)\] \[[GitHub](https://github.com/SoMarkAI/OXR)\]
-- **[2026/11] Head-to-head serving results** — on a single RTX 3090, native MegaLM leads official vLLM 0.25 across four serving scenarios, and leads llama.cpp on all 18 throughput/latency points with identical greedy output. \[[vs vLLM](docs/benchmarks/oxr_vllm_comparison.png)\] \[[vs llama.cpp](docs/benchmarks/llamacpp_comparison.png)\]
+- **[2026/11] Head-to-head serving results** — on a single RTX 3090, native MegaInfer leads official vLLM 0.25 across four serving scenarios, and leads llama.cpp on all 18 throughput/latency points with identical greedy output. \[[vs vLLM](docs/benchmarks/oxr_vllm_comparison.png)\] \[[vs llama.cpp](docs/benchmarks/llamacpp_comparison.png)\]
 - **[2026/11] ModelBest MiniCPM5 adaptation** — MiniCPM5-1B/2B run on the native Llama-family hot path with explicitly declared (decoupled) `head_dim`; the family's `<function name=...><param name=...>` XML tool calls are parsed by the new `minicpm5` parser. \[[Model](https://www.modelscope.cn/models/OpenBMB/MiniCPM5-1B)\]
 - **[2026/11] ModelBest MiniCPM4-0.5B adaptation** — MiniCPM4 runs on the `minicpm` family path with native LongRoPE short/long-factor interpolation, `scale_emb`/`scale_depth`/`dim_model_base` scaling, and tied embedding/lm_head weights. Greedy output matches the official implementation token for token. \[[Model](https://www.modelscope.cn/models/OpenBMB/MiniCPM4-0.5B)\]
 - **[2026/11] Native LiquidAI LFM3-1.7B adaptation** — 24-layer tri-hybrid architecture (13 gated short convs, 5 sliding-window attention, 6 global attention) with QK-RMSNorm, per-head sigmoid gates, sandwich norm and managed convolution state on the paged KV path. \[[Model](https://huggingface.co/LiquidAI/LFM3-1.7B)\]
 
 ---
 
-## About MegaLM
+## About MegaInfer
 
-MegaLM is the LLM inference and serving engine of the **[TensorPlay](https://github.com/lexing-2026/TensorPlay) ecosystem**, targeting mainstream models such as Qwen3 / Qwen3.5 and designed for low-latency, high-throughput online serving.
+MegaInfer is the LLM inference and serving engine of the **[TensorPlay](https://github.com/bluemoon-o2/TensorPlay) ecosystem**, targeting mainstream models such as Qwen3 / Qwen3.5 and designed for low-latency, high-throughput online serving.
 
-If [TensorPlay](https://github.com/lexing-2026/TensorPlay) provides the low-level foundation for tensors, operators, and kernels, then MegaLM is the **inference and serving layer** built on top of it — applying TensorPlay's tensor runtime and kernel system to LLM inference, with a complete set of model capabilities, scheduling strategies, and serving protocols.
+If [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) provides the low-level foundation for tensors, operators, and kernels, then MegaInfer is the **inference and serving layer** built on top of it — applying TensorPlay's tensor runtime and kernel system to LLM inference, with a complete set of model capabilities, scheduling strategies, and serving protocols.
 
 - ⚡ **Fast**: Custom fused operators and continuous batching, competitive for both single-request and high-concurrency workloads.
 - 🪶 **Light**: Hot paths do not depend on Transformers; streaming weight loading for faster startup.
@@ -60,21 +60,21 @@ If [TensorPlay](https://github.com/lexing-2026/TensorPlay) provides the low-leve
 
 ## 🧱 Built on TensorPlay
 
-MegaLM and TensorPlay form a top-to-bottom technology stack:
+MegaInfer and TensorPlay form a top-to-bottom technology stack:
 
 | Layer | Project | Responsibility |
 | --- | --- | --- |
-| **Inference & serving** | **MegaLM** | Model execution, continuous batching, KV cache, sampling, serving gateway, and protocols |
-| **Tensor & kernel foundation** | [TensorPlay](https://github.com/lexing-2026/TensorPlay) | Tensor runtime, operator dispatch, kernel system, serialization, and device abstraction |
-| **Compiler backends** (optional) | [tensorplay-tensorrt](https://github.com/lexing-2026/tensorplay-tensorrt) and others | Compilation and backend acceleration for TensorPlay |
+| **Inference & serving** | **MegaInfer** | Model execution, continuous batching, KV cache, sampling, serving gateway, and protocols |
+| **Tensor & kernel foundation** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | Tensor runtime, operator dispatch, kernel system, serialization, and device abstraction |
+| **Compiler backends** (optional) | [tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt) and others | Compilation and backend acceleration for TensorPlay |
 
-![MegaLM system architecture](docs/assets/architecture.png)
+![MegaInfer system architecture](docs/assets/architecture.png)
 
-MegaLM's compute kernels and weight loading are all built on TensorPlay — from tensor operations and operator dispatch to checkpoint serialization, the entire execution stack shares one set of underlying semantics. This means:
+MegaInfer's compute kernels and weight loading are all built on TensorPlay — from tensor operations and operator dispatch to checkpoint serialization, the entire execution stack shares one set of underlying semantics. This means:
 
 - **One foundation, many uses**: the same TensorPlay capabilities serve both framework learning and production inference.
 - **End-to-end control**: from low-level kernels to serving protocols, everything is connected within one ecosystem, reducing heterogeneous dependencies.
-- **Extensible**: TensorPlay's backend and hardware ecosystem can continuously bring new acceleration possibilities to MegaLM.
+- **Extensible**: TensorPlay's backend and hardware ecosystem can continuously bring new acceleration possibilities to MegaInfer.
 
 ---
 
@@ -130,20 +130,20 @@ python -m pip install -e '.[hub]'
 ```
 
 > **Docker alternative:** build with
-> `docker build --build-arg PIP_EXTRA_INDEX_URL=https://download.tensorplay.cn/simple -t megalm:local .`
-> and run with `docker run --gpus all -p 8000:8000 -v /path/to/models:/models:ro megalm:local /models/<model> --host 0.0.0.0`.
+> `docker build --build-arg PIP_EXTRA_INDEX_URL=https://download.tensorplay.cn/simple -t megainfer:local .`
+> and run with `docker run --gpus all -p 8000:8000 -v /path/to/models:/models:ro megainfer:local /models/<model> --host 0.0.0.0`.
 > See [Docker deployment](docs/deployment/docker.md).
 
 ### 3. Offline Inference
 
 ```bash
-python -m megalm \
+python -m megainfer \
   --model <your-model> \
   --prompt "Introduce yourself in one sentence." \
   --max-new-tokens 16
 
 # Hub repo ids are downloaded through the official SDKs before startup
-python -m megalm --model Qwen/Qwen3-8B --source hf --prompt "Hello"
+python -m megainfer --model Qwen/Qwen3-8B --source hf --prompt "Hello"
 # mega://models/<ns>/<repo>, hf:<ns>/<repo>, ms:<ns>/<repo> also work
 ```
 
@@ -152,7 +152,7 @@ See [Model sources: MegaHub / Hugging Face / ModelScope](docs/getting_started/mo
 ### 4. Launch the API Server
 
 ```bash
-megalm-server --model <your-model> \
+megainfer-server --model <your-model> \
   --served-model-name <model-name> \
   --host 127.0.0.1 \
   --port 8000
@@ -205,7 +205,7 @@ Set `"stream": true` to receive Server-Sent Events. Model and runtime informatio
 
 ## 📊 Performance
 
-### Native MegaLM vs. official vLLM 0.25
+### Native MegaInfer vs. official vLLM 0.25
 
 Test configuration:
 
@@ -215,18 +215,18 @@ Test configuration:
 - Baseline: official vLLM 0.25
 - Workload: decode throughput and end-to-end latency across output lengths 16 / 32 / 64 / 128; time to first token; aggregate throughput across 1 / 2 / 4 / 8 concurrent requests
 
-![OXR-1.0 serving: native MegaLM vs official vLLM 0.25](docs/benchmarks/oxr_vllm_comparison.png)
+![OXR-1.0 serving: native MegaInfer vs official vLLM 0.25](docs/benchmarks/oxr_vllm_comparison.png)
 
 Full configuration: [`docs/benchmarks/oxr_vllm_comparison.pdf`](docs/benchmarks/oxr_vllm_comparison.pdf).
 
-### MegaLM vs. llama.cpp — same GPU, same GGUF, same launch flags
+### MegaInfer vs. llama.cpp — same GPU, same GGUF, same launch flags
 
 One interleaved session on a single RTX 3090: llama.cpp is measured once before
-and once after MegaLM so clock drift is bracketed, and every point is the median
+and once after MegaInfer so clock drift is bracketed, and every point is the median
 of 5 measured trials on a warmed clock. Same 484-token prompt, 96 greedy output
 tokens, `--parallel 4` / `--max-num-seqs 4`.
 
-![MegaLM vs llama.cpp on one RTX 3090](docs/benchmarks/llamacpp_comparison.png)
+![MegaInfer vs llama.cpp on one RTX 3090](docs/benchmarks/llamacpp_comparison.png)
 
 **Throughput — tok/s (higher is better)**
 
@@ -244,7 +244,7 @@ tokens, `--parallel 4` / `--max-num-seqs 4`.
 | E2E, p95 | cold | 2.13 → **1.81** (−15%) | 2.86 → **2.76** (−4%) | 4.56 → **4.05** (−11%) |
 | E2E, p95 | shared prefix | 1.82 → **1.62** (−11%) | 2.41 → **2.34** (−3%) | 3.31 → **2.88** (−13%) |
 
-All 18 points favour MegaLM. The narrowest is cold c=2: both prompts are 484
+All 18 points favour MegaInfer. The narrowest is cold c=2: both prompts are 484
 tokens, so the 512-token step budget admits one prompt per prefill step and the
 two prefills cannot be co-scheduled — llama.cpp is in the same position, and the
 remaining gap is per-step overhead rather than caching.
@@ -260,14 +260,14 @@ server sustains 60.7 / 88.6 / 134.6 tok/s at c = 1 / 2 / 4 with TTFT p95 of
 
 - Model: Inkling-2-Mini (int4 MoE, 128 experts, top-8, 24 layers × 2 passes) on
   1 × RTX 3090. llama.cpp: `-c 4096 --parallel 4 --flash-attn on`, greedy
-  (`temperature 0`, `ignore_eos`). MegaLM: `--dtype bfloat16 --max-model-len 4096
+  (`temperature 0`, `ignore_eos`). MegaInfer: `--dtype bfloat16 --max-model-len 4096
   --max-cache-tokens 4096 --max-num-seqs 4 --max-num-batched-tokens 512
   --prefill-chunk-size 512 --mixed-prefill-chunk-size 512 --cuda-graph-batches 1,2,4
-  --replica-mode process`. Cold MegaLM points come from a server started with
+  --replica-mode process`. Cold MegaInfer points come from a server started with
   `--no-prefix-cache`, never from a cache-capable server that happens to miss.
 - Prompt reuse is measured, not assumed: llama.cpp reports 96.9% of prompt tokens
-  cached (`timings.cache_n`); MegaLM reports 95.9% (464/484) from its engine
-  counters — the 1-point difference is page granularity, since MegaLM publishes
+  cached (`timings.cache_n`); MegaInfer reports 95.9% (464/484) from its engine
+  counters — the 1-point difference is page granularity, since MegaInfer publishes
   only complete 16-token pages while llama.cpp can reuse a partial final page.
 - Greedy output is token-identical between a full prefill and a cache hit: the
   restored short-convolution state reproduces the same tokens (`parity
@@ -286,7 +286,7 @@ server sustains 60.7 / 88.6 / 134.6 tok/s at c = 1 / 2 / 4 with TTFT p95 of
 - [Architecture](docs/design/architecture.md) · [Scheduler](docs/design/scheduler.md) · [KV Cache](docs/design/kv-cache.md) · [ExecutionPlan](docs/design/execution-plan.md)
 - [Multi-LoRA](docs/design/lora.md) · [Structured output](docs/design/structured-output.md) · [Observability](docs/design/observability.md)
 - [Benchmarks](docs/benchmarks/README.md) — [serving benchmark tool](docs/benchmarks/serving.md) · [vs vLLM](docs/benchmarks/oxr-vllm.md) · [vs llama.cpp](docs/benchmarks/llamacpp.md)
-- [TensorPlay website](https://tensorplay.cn) · [TensorPlay source](https://github.com/lexing-2026/TensorPlay) · [Community forum](https://forum.tensorplay.org)
+- [TensorPlay website](https://tensorplay.cn) · [TensorPlay source](https://github.com/bluemoon-o2/TensorPlay) · [Community forum](https://forum.tensorplay.org)
 - [MEGA Hub](https://mega.tensorplay.cn) · [ohtensorplay organization](https://github.com/ohtensorplay)
 
 ---
@@ -295,10 +295,10 @@ server sustains 60.7 / 88.6 / 134.6 tok/s at c = 1 / 2 / 4 with TTFT p95 of
 
 - [Contributing guide](CONTRIBUTING.md) — development setup, checks, and pull-request process.
 - [Code of Conduct](CODE_OF_CONDUCT.md) · [Security policy](SECURITY.md) · [Changelog](CHANGELOG.md)
-- MegaLM is released under the [Apache License 2.0](LICENSE).
+- MegaInfer is released under the [Apache License 2.0](LICENSE).
 
 ---
 
 <div align="center">
-  <p>MegaLM is part of the TensorPlay ecosystem. If it's useful to you, feel free to Star and share feedback.</p>
+  <p>MegaInfer is part of the TensorPlay ecosystem. If it's useful to you, feel free to Star and share feedback.</p>
 </div>
