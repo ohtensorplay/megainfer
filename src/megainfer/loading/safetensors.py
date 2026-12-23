@@ -393,9 +393,13 @@ class SafetensorsSource:
         if not shards:
             raise WeightFormatError(f"no safetensors files under {self._root}")
         if len(shards) > 1:
-            raise WeightFormatError(
-                "multiple safetensors files require a versioned index"
-            )
+            non_sidecar = tuple(s for s in shards if s.name != "mtp.safetensors")
+            if len(non_sidecar) == 1:
+                shards = non_sidecar
+            else:
+                raise WeightFormatError(
+                    "multiple safetensors files require a versioned index"
+                )
         return tuple(shard.resolve() for shard in shards)
 
     @staticmethod

@@ -252,7 +252,30 @@ class ManifestMultiTokenPredictor(nn.Module):
         kernel_policy: KernelPolicy,
         kernel_bindings: KernelBindings,
         mtp_model_path: str | Path | None = None,
-    ) -> ManifestMultiTokenPredictor:
+        lm_head_weight: tp.Tensor | None = None,
+        embed_norm_weight: tp.Tensor | None = None,
+    ) -> ManifestMultiTokenPredictor | Any:
+        from megainfer.manifest.dspark import (
+            DSparkBlockPredictor,
+            discover_dspark_source,
+        )
+
+        dspark_source = discover_dspark_source(package_root, mtp_model_path)
+        if dspark_source is not None:
+            if lm_head_weight is None:
+                raise ManifestError(
+                    "DSpark predictor requires target lm_head_weight for Markov head folding"
+                )
+            return DSparkBlockPredictor.from_checkpoint(
+                dspark_source,
+                meta,
+                embed_weight=embed_weight,
+                lm_head_weight=lm_head_weight,
+                embed_norm_weight=embed_norm_weight,
+                device=device,
+                dtype=dtype,
+            )
+
         source, p = _discover_mtp_source(package_root, meta, mtp_model_path)
         tensors = _load_raw_tensors(source)
 
