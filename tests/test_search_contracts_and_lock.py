@@ -192,3 +192,67 @@ def test_offline_kernel_verify_promote_manifest_and_cli_lock(tmp_path: Path) -> 
     assert summary["rejected_trials"] == 1
     assert summary["best"]["candidate_id"] == "cand-good"
     assert summary["rejection_counts"]["max_abs_diff"] == 1
+
+
+def test_engine_startup_enforces_evidence_lock_fail_closed(tmp_path: Path) -> None:
+    from megainfer.runtime.engine import Engine, EngineConfig, EngineError
+
+    pkg = tmp_path / "locked_pkg"
+    pkg.mkdir()
+    (pkg / "config.json").write_text(json.dumps(_tiny_hf_config()), encoding="utf-8")
+    manifest = compile_hf_config_to_manifest(_tiny_hf_config(), dtype="float32")
+    manifest.save(pkg / "manifest.json")
+
+    good_kernel = tmp_path / "post_scale_ok.py"
+    good_kernel.write_text("def run(x):\n    return [v * 1.0 for v in x]\n", encoding="utf-8")
+    space = SearchSpaceSpec(
+        name="post_norm_lock_space",
+        target_kind="inference_kernel",
+        dimensions=(SearchDimension("variant", "categorical", choices=("ok",), default="ok"),),
+        primary_metric="latency_ms",
+        direction="minimize",
+    )
+    winner_trial, _ = benchmark_kernel_candidate(
+        candidate_id="cand-ok",
+        kernel_name="post_scale",
+        source_file=good_kernel,
+        reference_fn=lambda xs: [v * 1.0 for v in xs],
+        inputs=([0.5, -1.25],),
+        space=space,
+        hardware=HardwareTarget(accelerator="cpu", device_name="ci", world_size=1),
+        model_digest=manifest.manifest_digest,
+        workload_signature="decode_b1",
+        gate=VerificationGate(max_abs_diff=1e-5, min_cosine=0.9999),
+        params={"variant": "ok"},
+    )
+    lock_path = pkg / "evidence.lock.json"
+    promote_kernel_to_manifest(
+        pkg,
+        kernel_name="post_scale",
+        source_file=good_kernel,
+        entrypoint="run",
+        target="cpu",
+        wire_post_norm=True,
+        evidence_lock_path=lock_path,
+        winner_trial=winner_trial,
+        check_weights=False,
+    )
+
+    # Explicit missing lock path must fail closed.
+    with pytest.raises(EngineError, match="evidence lock file not found"):
+        Engine(
+            EngineConfig(
+                model_path=pkg,
+                device="cpu",
+                use_triton=False,
+                enable_cuda_graph=False,
+                evidence_lock_path=tmp_path / "missing.lock.json",
+            )
+        )
+
+    # Tampered evidence.lock.json with auto-discovered pkg/evidence.lock.json must fail closed.
+    tampered = json.loads(lock_path.read_text(encoding="utf-8"))
+    tampered["lock_digest"] = "0" * 64
+    lock_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(EngineError, match="evidence lock verification failed"):
+        Engine(EngineConfig(model_path=pkg, device="cpu", use_triton=False, enable_cuda_graph=False))

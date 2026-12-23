@@ -412,6 +412,7 @@ class EngineConfig:
     attention_mla_kv_lora_rank: int = 0
     attention_mla_qk_rope_head_dim: int = 0
     attention_mla_qk_nope_head_dim: int = 0
+    evidence_lock_path: str | Path | None = None
     page_size: int = 16
     max_cache_tokens: int | None = None
     gpu_memory_utilization: float = 0.9
@@ -1099,6 +1100,23 @@ class Engine:
             grouped_moe_min_tokens=config.grouped_moe_min_tokens,
         )
         self.model_spec = load_model_spec(config.model_path)
+        model_dir = Path(config.model_path)
+        if model_dir.is_file():
+            model_dir = model_dir.parent
+        lock_candidate = (
+            Path(config.evidence_lock_path)
+            if config.evidence_lock_path is not None
+            else (model_dir / "evidence.lock.json")
+        )
+        if config.evidence_lock_path is not None or lock_candidate.is_file():
+            if not lock_candidate.is_file():
+                raise EngineError(f"evidence lock file not found: {lock_candidate}")
+            from megainfer.manifest.search_lock import verify_package_with_lock
+
+            try:
+                verify_package_with_lock(model_dir, lock_candidate, check_weights=False)
+            except Exception as exc:
+                raise EngineError(f"evidence lock verification failed: {exc}") from exc
         self._traits: ModelRuntimeTraits = resolve_model_traits(
             self.model_spec.model_type
         )
