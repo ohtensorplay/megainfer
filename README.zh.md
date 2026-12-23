@@ -1,9 +1,12 @@
 <div align="center">
   <img src="brand/assets/github-banner-1280x320.png" alt="MegaInfer — Inference in motion. 基于 TensorPlay 的推理引擎" width="1000">
 
-  <p><strong>基于 <a href="https://github.com/bluemoon-o2/TensorPlay">TensorPlay</a> 构建的高性能大模型推理引擎</strong></p>
+  <p><strong><a href="https://www.tensorplay.cn/zh-CN/">TensorPlay Mega</a> 生态的大模型推理与服务引擎。</strong><br><sub>轻装上阵，直抵前沿。</sub></p>
 
   <p>
+    <a href="https://www.tensorplay.cn/zh-CN/projects/megainfer">官网</a> ·
+    <a href="https://www.tensorplay.cn/docs/">文档</a> ·
+    <a href="https://mega.tensorplay.cn/">MegaHub</a> ·
     <a href="#关于-megainfer">关于</a> ·
     <a href="#-动态">动态</a> ·
     <a href="#-基于-tensorplay">技术基石</a> ·
@@ -89,11 +92,14 @@ MegaInfer 的计算内核与权重装载均基于 TensorPlay 构建——从张�
 - **自研算子**：fused RMSNorm、paged attention、grouped tensor-core MoE、持久化路由等关键路径基于 TensorPlay 手写优化。
 - **CUDA Graph**：Decode 阶段 bucket capture/replay，消除内核 launch 开销。
 - **多 LoRA**：在 dense generic causal LM 上支持 vLLM 风格的按请求 adapter，BGMV 批式 GEMV 内核、运行时注册与固定 slot 预算（见 [`docs/design/lora.md`](docs/design/lora.md)）。
+- **Kern 风格 Manifest 打包与离线证据锁**：提供纯标准库 SSOT 搜索契约 `megainfer.contracts.search`（`SearchSpaceSpec`、`VerificationGate`、`HardwareTarget`，复用 `tensorplay-observability` 的 `EvidenceLedger` / `OptimizationEvidenceLock`）、离线黑盒 kernel 验证与 SHA-256 钉锁 `megainfer.manifest.search_lock`，以及 `python -m megainfer.pack pin-kernel` / `verify-lock` CLI——生产冷启动与请求热路径保持 100% 确定性、零在线搜索。
 - **Stax 预填充下沉（可选）**：`--compile-backend stax` 按精确 token bucket 探测 SwiGLU dense-MLP 预填充区域，同形状层共享一份产物，原生 lowering、数值、shape、测速与 CUDA Graph 可捕获全部通过且在启动/显存预算内才启用；attention 投影与视觉塔 MLP 需用 `--compile-regions` 显式开启。当前 TensorPlay 版本上 Stax 与手写融合 kernel 基本持平，默认阈值会拒绝所有区域，decode 保持手写 kernel（见 [`docs/design/compile-backend.md`](docs/design/compile-backend.md)）。
 
 ### 广泛模型支持
 - 覆盖 **Qwen3 / Qwen3.5**（Dense / MoE）、**Gemma 4**（文本 / MoE / MTP / 多模态，原生实现）、**Qwen3-VL**、Llama、Mistral、Mixtral、Qwen2、Yi、DeepSeek、Phi3、InternLM、Granite、ERNIE、**MiniCPM4 / MiniCPM5**、**LFM3** 等主流模型（`docs/models/gemma4.md`）。
 - 原生支持 **Qwen2.5-Omni** 多模态 Thinker，以及 **Inkling-2** 循环架构模型。
+- **新一代具身智能 SSOT 与双系统运行时**：提供纯标准库契约 `megainfer.contracts.embodied`（`VLAGeometry`、`WorldModelGeometry`、`LocomotionPolicyGeometry`、`EmbodimentNormStats` SHA-256 摘要锁、`RUAToolProfile`、`TypedRobotJobSpec`）与纯 TensorPlay 可微模块（`ActionFlowExpert` + Real-Time Chunking 伪逆引导、`UniversalVLAModel`、`UniversalWorldModel`、`AsymmetricActorCritic`），以及带 `MGEM` 二进制帧和鲜度/安全纪元保护的 `DualSystemPolicyRuntime`。
+- **新一代 CUA 2.0（Computer-Use Agent）SSOT 与会话运行时**：提供纯标准库契约 `megainfer.contracts.cua`（`ScreenGeometry`、SHA-256 摘要锁定的 `CoordinateSpaceSpec` 统一 `normalized_1000` / `smart_resized_pixels` / `native_pixels`、GUI+代码/API 混合 `CUAAction`、支持 UI-TARS / Anthropic / OpenAI / `cua-bench` 的多方言 `parse_cua_actions`、默认拒绝的 `CUASafetyPolicy` 与 `CUADeploymentParityBundle`），以及 `megainfer.runtime.cua`（带滑动截图窗口与 SHA-256 同帧去重的 `VisualContextWindow`、`CUARuntimeSession` 与 `MGCU` 二进制帧编解码）。
 
 ### 完整服务协议
 - **OpenAI Chat Completions**：开箱即用的流式推理接口。
@@ -269,8 +275,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 - [架构](docs/design/architecture.md) · [调度器](docs/design/scheduler.md) · [KV Cache](docs/design/kv-cache.md) · [ExecutionPlan](docs/design/execution-plan.md)
 - [多 LoRA](docs/design/lora.md) · [结构化输出](docs/design/structured-output.md) · [可观测性](docs/design/observability.md)
 - [基准](docs/benchmarks/README.md)：[统一 serving 基准工具](docs/benchmarks/serving.md) · [对比 vLLM](docs/benchmarks/oxr-vllm.md) · [对比 llama.cpp](docs/benchmarks/llamacpp.md)
-- [TensorPlay 官方网站](https://tensorplay.cn) · [TensorPlay 源码](https://github.com/bluemoon-o2/TensorPlay) · [社区论坛](https://forum.tensorplay.org)
-- [MEGA Hub](https://mega.tensorplay.cn) · [ohtensorplay 组织](https://github.com/ohtensorplay)
+- [TensorPlay 官网](https://www.tensorplay.cn/zh-CN/) · [MegaInfer 项目页](https://www.tensorplay.cn/zh-CN/projects/megainfer) · [TensorPlay 源码](https://github.com/bluemoon-o2/TensorPlay) · [社区论坛](https://forum.tensorplay.cn)
+- [MegaHub](https://mega.tensorplay.cn/) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaRL](https://github.com/ohtensorplay/megarl) · [ohtensorplay 组织](https://github.com/ohtensorplay)
 
 ---
 
@@ -283,5 +289,5 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ---
 
 <div align="center">
-  <p>MegaInfer 是 TensorPlay 生态的一部分。如果对你有帮助，欢迎 Star 与反馈。</p>
+  <p>MegaInfer 是 <strong>TensorPlay Mega</strong> 生态的一部分——轻装上阵，直抵前沿。</p>
 </div>
