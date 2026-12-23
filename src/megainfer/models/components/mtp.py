@@ -47,6 +47,9 @@ class MTPTargetMixin:
         )
         if hidden_size is None:
             raise ValueError("MTP target must expose a hidden_size")
+        taps = int(getattr(getattr(self, "mtp", None), "num_feature_taps", 1))
+        if taps > 1:
+            return (max_tokens, taps, int(hidden_size))
         return (max_tokens, int(hidden_size))
 
     def configure_mtp_hidden_buffer(self, max_tokens: int) -> int:

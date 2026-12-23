@@ -39,7 +39,9 @@ from megainfer.manifest.verify import (
 )
 
 _LAZY_EXPORTS = {
+    "DSparkBlockPredictor": ".dspark",
     "ManifestModel": ".runtime",
+    "ManifestMultiTokenPredictor": ".mtp",
     "ManifestRuntime": ".runtime",
 }
 
@@ -53,12 +55,14 @@ def __getattr__(name: str):
 
 __all__ = [
     "BufferDecl",
+    "DSparkBlockPredictor",
     "KernelArtifactDecl",
     "MANIFEST_FILENAME",
     "MANIFEST_SCHEMA_VERSION",
     "ManifestError",
     "ManifestMetadata",
     "ManifestModel",
+    "ManifestMultiTokenPredictor",
     "ManifestRuntime",
     "ManifestVerificationReport",
     "ModelPackageManifest",

@@ -1903,7 +1903,11 @@ class Engine:
             if speculative_enabled
             else None
         )
-        mtp_feature_taps = self._traits.mtp_feature_taps
+        predictor_obj = getattr(self.model, "mtp", None)
+        mtp_feature_taps = max(
+            self._traits.mtp_feature_taps,
+            int(getattr(predictor_obj, "num_feature_taps", 1)),
+        )
         mtp_hidden_shape = (
             (speculative_rows, self.model_spec.hidden_size)
             if mtp_feature_taps == 1
@@ -1999,9 +2003,13 @@ class Engine:
                     else 1
                 ),
             )
-            if config.speculative_mode == "mtp" and self._traits.eager_mtp_draft:
-                # The DSpark draft takes host-side feature/slot arguments and
-                # mutates recurrent state, so it runs eagerly.
+            predictor_for_graph = getattr(self.model, "mtp", None)
+            is_eager_mtp = self._traits.eager_mtp_draft or bool(
+                getattr(predictor_for_graph, "eager_mtp_draft", False)
+            )
+            if config.speculative_mode == "mtp" and is_eager_mtp:
+                # DSpark block-diffusion draft takes host-side feature/slot arguments
+                # and mutates per-slot Markov recurrent state, so it runs eagerly.
                 self.mtp_graph_runner = None
             elif config.speculative_mode == "mtp":
                 predictor = getattr(self.model, "mtp", None)
@@ -4887,8 +4895,22 @@ class Engine:
         if predictor is None or self.mtp_cache is None:
             raise EngineError("native MTP predictor is unavailable")
         token_count = len(input_token_ids)
-        if self._traits.uses_block_mtp_draft:
-            draft_count = int(os.environ.get("MEGAINFER_DRAFT_TOKENS", "7"))
+        is_block_mtp = self._traits.uses_block_mtp_draft or bool(
+            getattr(predictor, "uses_block_mtp_draft", False)
+        )
+        if is_block_mtp:
+            env_draft = os.environ.get("MEGAINFER_DRAFT_TOKENS")
+            draft_count = (
+                int(env_draft)
+                if env_draft is not None
+                else max(
+                    1,
+                    min(
+                        self.config.num_speculative_tokens,
+                        self.config.max_num_batched_tokens - 1,
+                    ),
+                )
+            )
             anchor_position = start_position + token_count - 1
             drafts = predictor.draft_block(
                 input_token_ids[-1],

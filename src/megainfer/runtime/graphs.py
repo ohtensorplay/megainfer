@@ -791,13 +791,7 @@ class DecodeGraphRunner:
             )
             target_hidden_states = (
                 tensorplay.empty(
-                    (
-                        length,
-                        getattr(
-                            getattr(self.model.config, "text_config", self.model.config),
-                            "hidden_size",
-                        ),
-                    ),
+                    self.model.mtp_buffer_shape(length),
                     dtype=self.model.dtype,
                     device=device,
                 )

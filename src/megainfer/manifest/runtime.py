@@ -684,6 +684,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 pkg_root,
                 manifest.metadata,
                 embed_weight=model._weight_map["embed_tokens.weight"],
+                lm_head_weight=model._weight_map["lm_head.weight"],
                 rotary=model.rotary,
                 device=model.device,
                 dtype=model.dtype,
