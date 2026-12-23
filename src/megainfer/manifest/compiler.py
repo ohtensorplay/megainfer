@@ -30,6 +30,7 @@ from megainfer.contracts.families import get_generic_family
 from megainfer.contracts.geometry import (
     CausalLMGeometry,
     GeometryError,
+    normalize_quantized_shapes,
     read_safetensors_shapes,
     unwrap_text_config,
 )
@@ -70,7 +71,9 @@ def compile_hf_config_to_manifest(
 ) -> ModelPackageManifest:
     """Compile a HuggingFace ``config.json`` (+ optional header shapes) into a manifest."""
 
-    shapes: Mapping[str, tuple[int, ...]] = tensor_shapes or {}
+    shapes: Mapping[str, tuple[int, ...]] = (
+        normalize_quantized_shapes(tensor_shapes) if tensor_shapes else {}
+    )
     unwrapped = unwrap_text_config(config)
     if not unwrapped.get("model_type") and not config.get("model_type"):
         raise ManifestError("config.json must declare 'model_type'")

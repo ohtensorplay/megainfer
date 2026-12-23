@@ -513,7 +513,10 @@ pub fn verify_manifest_package(
                     continue;
                 }
                 for src in &w.sources {
-                    if !present.contains(src) {
+                    let has_quant_pair = src.ends_with(".weight")
+                        && present.contains(&format!("{src}_packed"))
+                        && present.contains(&format!("{src}_scale"));
+                    if !present.contains(src) && !has_quant_pair {
                         return Err(ManifestError::Contract(format!(
                             "checkpoint is missing source weight {:?} required by {:?}",
                             src, w.name
