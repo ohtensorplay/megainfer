@@ -39,7 +39,11 @@ from megainfer.manifest.verify import (
 )
 
 _LAZY_EXPORTS = {
+    "CandidatePathSelector": ".dflash2",
+    "DFlash2BlockPredictor": ".dflash2",
+    "DFlash2Config": ".dflash2",
     "DSparkBlockPredictor": ".dspark",
+    "GroupedDynamicCausalConv": ".dflash2",
     "ManifestModel": ".runtime",
     "ManifestMultiTokenPredictor": ".mtp",
     "ManifestRuntime": ".runtime",
@@ -55,7 +59,11 @@ def __getattr__(name: str):
 
 __all__ = [
     "BufferDecl",
+    "CandidatePathSelector",
+    "DFlash2BlockPredictor",
+    "DFlash2Config",
     "DSparkBlockPredictor",
+    "GroupedDynamicCausalConv",
     "KernelArtifactDecl",
     "MANIFEST_FILENAME",
     "MANIFEST_SCHEMA_VERSION",

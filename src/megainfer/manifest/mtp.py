@@ -255,10 +255,29 @@ class ManifestMultiTokenPredictor(nn.Module):
         lm_head_weight: tp.Tensor | None = None,
         embed_norm_weight: tp.Tensor | None = None,
     ) -> ManifestMultiTokenPredictor | Any:
+        from megainfer.manifest.dflash2 import (
+            DFlash2BlockPredictor,
+            discover_dflash2_source,
+        )
         from megainfer.manifest.dspark import (
             DSparkBlockPredictor,
             discover_dspark_source,
         )
+
+        dflash2_source = discover_dflash2_source(package_root, mtp_model_path)
+        if dflash2_source is not None:
+            if lm_head_weight is None:
+                raise ManifestError(
+                    "DFlash/DF2 predictor requires target lm_head_weight"
+                )
+            return DFlash2BlockPredictor.from_checkpoint(
+                dflash2_source,
+                meta,
+                embed_weight=embed_weight,
+                lm_head_weight=lm_head_weight,
+                device=device,
+                dtype=dtype,
+            )
 
         dspark_source = discover_dspark_source(package_root, mtp_model_path)
         if dspark_source is not None:
