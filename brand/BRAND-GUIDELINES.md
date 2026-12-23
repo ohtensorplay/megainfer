@@ -1,4 +1,4 @@
-# MegaLM | Proposed Brand Identity v0.1
+# MegaInfer | Proposed Brand Identity v0.1
 
 > Design proposal prepared 2026-11-23, **not an official TensorPlay asset**. The product classification “inference engine” is supplied by the requester; no public engine repository or performance figures were verified in the research pass.
 
@@ -7,14 +7,14 @@
 - **TensorPlay**: transparent deep-learning framework, C++/Python, CUDA/ROCm, with the line “See the system. Change it.” Sources: https://tensorplay.org and https://tensorplay.org/projects/.
 - **MEGA / MEGA Hub**: open model, dataset, and AI application hub in the same ecosystem; official M symbol uses a green–yellow–orange orb/ribbon. Sources: https://mega.tensorplay.cn and https://tensorplay.org/projects/.
 - **Organization**: https://github.com/ohtensorplay (GitHub displays “TensorPlay” and “MEGA”).
-- **Caution**: MEGA Hub’s public home currently displays a **TensorPlay/MegaLM-3B** model entry, not verification of a standalone **MegaLM inference engine**. The engine is treated as an intended product from the requester’s description. Do not conflate a model name with the runtime.
-- The organization’s logos are reference material only, **not re-created or modified** in this package. All MegaLM marks here are new concept artwork.
+- **Caution**: MEGA Hub’s public home currently displays a **TensorPlay/MegaInfer-3B** model entry, not verification of a standalone **MegaInfer inference engine**. The engine is treated as an intended product from the requester’s description. Do not conflate a model name with the runtime.
+- The organization’s logos are reference material only, **not re-created or modified** in this package. All MegaInfer marks here are new concept artwork.
 
 ## Brand architecture
 
-**TensorPlay** (parent / research & framework) → **MEGA Hub** (model/data/app platform) **and** **MegaLM** (inference engine, requested positioning). Treat MegaLM as an ecosystem product alongside MEGA Hub until an official technical integration or hierarchy is documented.
+**TensorPlay** (parent / research & framework) → **MEGA Hub** (model/data/app platform) **and** **MegaInfer** (inference engine, requested positioning). Treat MegaInfer as an ecosystem product alongside MEGA Hub until an official technical integration or hierarchy is documented.
 
-Use the name **MegaLM** (capital M + LM), and the endorsement **by TensorPlay**. Do not brand the inference engine as “MEGA Hub”, nor treat its proposed logo as the existing official M hub symbol.
+Use the name **MegaInfer** (capital M + LM), and the endorsement **by TensorPlay**. Do not brand the inference engine as “MEGA Hub”, nor treat its proposed logo as the existing official M hub symbol.
 
 ## Core idea — “Token Stream M”
 
@@ -68,7 +68,7 @@ The mark is built from **three parallel path segments**: cyan (scheduling / inco
 
 ## Future verification before release
 
-1. Confirm MegaLM’s public engine repo / docs and legal naming; check name uniqueness and potential confusion with the public “MegaLM-3B” model example.
+1. Confirm MegaInfer’s public engine repo / docs and legal naming; check name uniqueness and potential confusion with the public “MegaInfer-3B” model example.
 2. Obtain the team’s approval for the brand architecture and mark.
 3. Validate SVG rendering in current MEGA UI, README, GitHub social cards, favicon displays and dark-mode navigation.
 4. Publish an official, versioned repository for brand assets only after approval.

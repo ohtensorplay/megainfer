@@ -2,13 +2,13 @@
 
 ## 记录要求
 
-性能数字必须同时给出：仓库 commit、MegaLM 源码摘要、驱动 / CUDA / Torch 版本、模型 artifact、dtype / 量化、请求集、并发、输出长度、特性开关、硬件。缺项的数字只能用于定位，不能作为结论。
+性能数字必须同时给出：仓库 commit、MegaInfer 源码摘要、驱动 / CUDA / Torch 版本、模型 artifact、dtype / 量化、请求集、并发、输出长度、特性开关、硬件。缺项的数字只能用于定位，不能作为结论。
 
 对比基线时还要保证同模型、同精度、同请求集、同功能开关。关闭基线特性换来的领先不算结果。每项优化需要独立消融。
 
 ## 工具
 
-[统一 serving benchmark](serving.md)：Rust 实现的 OpenAI 兼容 HTTP 基准，支持 MegaLM / vLLM / SGLang / llama.cpp server 共用一份请求集，记录 TTFT/ITL/TPOT/E2EL 分位数、goodput、峰值吞吐与完整 provenance。`megalm-bench serve --dry-run` 可在不连服务器时校验参数并给出 workload digest。
+[统一 serving benchmark](serving.md)：Rust 实现的 OpenAI 兼容 HTTP 基准，支持 MegaInfer / vLLM / SGLang / llama.cpp server 共用一份请求集，记录 TTFT/ITL/TPOT/E2EL 分位数、goodput、峰值吞吐与完整 provenance。`megainfer-bench serve --dry-run` 可在不连服务器时校验参数并给出 workload digest。
 
 ## 结果
 

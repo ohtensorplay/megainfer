@@ -2,7 +2,7 @@ import hashlib
 
 import tensorplay
 
-from megalm.runtime.vision_cache import (
+from megainfer.runtime.vision_cache import (
     GPUVisionCache,
     VisionCacheKey,
 )

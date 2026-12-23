@@ -5,9 +5,9 @@ from pathlib import Path
 import pytest
 import tensorplay
 
-from megalm.contracts.request import FinishReason, SamplingParams
-from megalm.runtime.engine import Engine, EngineConfig, EngineError
-from megalm.startup import StartupPhase
+from megainfer.contracts.request import FinishReason, SamplingParams
+from megainfer.runtime.engine import Engine, EngineConfig, EngineError
+from megainfer.startup import StartupPhase
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]

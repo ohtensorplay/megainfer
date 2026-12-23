@@ -1,14 +1,14 @@
 """Generate a Nature-style, colour-blind-safe OXR service comparison chart.
 
-Native MegaLM vs official vLLM 0.25 across four service scenarios. Uses the
+Native MegaInfer vs official vLLM 0.25 across four service scenarios. Uses the
 Okabe–Ito colour-blind-safe palette and distinct markers / line styles so the
 figure remains readable in greyscale and for all colour-vision types.
 
 Usage::
 
     python docs/make_oxr_comparison_chart.py \
-        --native /tmp/megalm-oxr-native-service.json \
-        --vllm /tmp/megalm-oxr-vllm-service.json \
+        --native /tmp/megainfer-oxr-native-service.json \
+        --vllm /tmp/megainfer-oxr-vllm-service.json \
         --output docs/benchmarks/oxr_vllm_comparison.png
 """
 
@@ -106,7 +106,7 @@ def build(native, vllm, output):
     style(ax1)
     x = np.arange(len(tokens))
     w = 0.36
-    ax1.bar(x - w / 2, nat_d, w, label="MegaLM (native)", color=C_NAT, edgecolor="none")
+    ax1.bar(x - w / 2, nat_d, w, label="MegaInfer (native)", color=C_NAT, edgecolor="none")
     ax1.bar(x + w / 2, vll_d, w, label="vLLM 0.25", color=C_VLL, edgecolor="none")
     for bars in (ax1.patches[: len(tokens)], ax1.patches[len(tokens) :]):
         for bar in bars:
@@ -137,7 +137,7 @@ def build(native, vllm, output):
             fontsize=9, fontweight="bold", color=C_DARK,
         )
     ax2.set_xticks([0, 1])
-    ax2.set_xticklabels(["MegaLM (native)", "vLLM 0.25"])
+    ax2.set_xticklabels(["MegaInfer (native)", "vLLM 0.25"])
     ax2.set_ylabel("Time to first token (ms)")
     ax2.set_ylim(0, max(ttft_nat, ttft_vll) * 1.35)
     ax2.annotate(
@@ -157,7 +157,7 @@ def build(native, vllm, output):
     x = np.arange(len(concur))
     ax3.plot(
         x, nat_c, "-o", color=C_NAT, linewidth=1.8, markersize=6,
-        markeredgecolor="white", markeredgewidth=0.6, label="MegaLM (native)",
+        markeredgecolor="white", markeredgewidth=0.6, label="MegaInfer (native)",
     )
     ax3.plot(
         x, vll_c, "--s", color=C_VLL, linewidth=1.8, markersize=6,
@@ -186,7 +186,7 @@ def build(native, vllm, output):
     x = np.arange(len(tokens))
     ax4.plot(
         x, nat_e, "-o", color=C_NAT, linewidth=1.8, markersize=6,
-        markeredgecolor="white", markeredgewidth=0.6, label="MegaLM (native)",
+        markeredgecolor="white", markeredgewidth=0.6, label="MegaInfer (native)",
     )
     ax4.plot(
         x, vll_e, "--s", color=C_VLL, linewidth=1.8, markersize=6,
@@ -207,7 +207,7 @@ def build(native, vllm, output):
     panel_label(ax4, "d")
 
     fig.suptitle(
-        "OXR-1.0 Inference Serving: Native MegaLM vs Official vLLM 0.25",
+        "OXR-1.0 Inference Serving: Native MegaInfer vs Official vLLM 0.25",
         fontsize=13, fontweight="bold", x=0.5, y=0.965, color=C_DARK,
     )
     fig.savefig(output, dpi=300, bbox_inches="tight", facecolor="white")
@@ -217,8 +217,8 @@ def build(native, vllm, output):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--native", default="/tmp/megalm-oxr-native-service.json")
-    parser.add_argument("--vllm", default="/tmp/megalm-oxr-vllm-service.json")
+    parser.add_argument("--native", default="/tmp/megainfer-oxr-native-service.json")
+    parser.add_argument("--vllm", default="/tmp/megainfer-oxr-vllm-service.json")
     parser.add_argument(
         "--output",
         default=str(Path(__file__).with_name("oxr_vllm_comparison.png")),

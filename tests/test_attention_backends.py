@@ -3,16 +3,16 @@ import math
 import pytest
 import tensorplay
 
-from megalm.kernels.attention import (
+from megainfer.kernels.attention import (
     AttentionConfig,
     build_attention_backend,
 )
-from megalm.kernels.attention.sink import SinkAttention
-from megalm.kernels.attention.sparse import (
+from megainfer.kernels.attention.sink import SinkAttention
+from megainfer.kernels.attention.sparse import (
     SparseIndexCache,
     attach_index_cache,
 )
-from megalm.kernels.attention.types import AttentionConfigError
+from megainfer.kernels.attention.types import AttentionConfigError
 
 
 def _values(shape, offset=0.0):
@@ -69,7 +69,7 @@ def _cache():
 
 
 def test_config_validation_and_backend_ids():
-    assert AttentionConfig(mode="causal").backend_id == "megalm.attention.causal_paged"
+    assert AttentionConfig(mode="causal").backend_id == "megainfer.attention.causal_paged"
     assert AttentionConfig(mode="non_causal").capabilities == ("non_causal", "gqa")
     assert "sink" in AttentionConfig(mode="sink", sink_tokens=4).capabilities
     assert "sparse" in AttentionConfig(mode="sparse", sparse_top_k=8).capabilities
@@ -155,8 +155,8 @@ def test_default_causal_path_binds_identical_providers_and_callables():
 
     import tensorplay
 
-    from megalm.kernels.bindings import bind_kernel_plan
-    from megalm.kernels.ops import KernelPolicy
+    from megainfer.kernels.bindings import bind_kernel_plan
+    from megainfer.kernels.ops import KernelPolicy
 
     policy = KernelPolicy(use_triton=False)
     kwargs = dict(
@@ -185,8 +185,8 @@ def test_default_causal_path_binds_identical_providers_and_callables():
 def test_non_default_mode_swaps_only_attention_callables():
     import tensorplay
 
-    from megalm.kernels.bindings import bind_kernel_plan
-    from megalm.kernels.ops import KernelPolicy
+    from megainfer.kernels.bindings import bind_kernel_plan
+    from megainfer.kernels.ops import KernelPolicy
 
     policy = KernelPolicy(use_triton=False)
     kwargs = dict(
@@ -204,9 +204,9 @@ def test_non_default_mode_swaps_only_attention_callables():
 
 
 def test_cold_discovery_and_binding_select_the_backend():
-    from megalm.kernels.artifacts import discover_kernel_plan
-    from megalm.kernels.bindings import bind_kernel_plan
-    from megalm.kernels.ops import KernelPolicy
+    from megainfer.kernels.artifacts import discover_kernel_plan
+    from megainfer.kernels.bindings import bind_kernel_plan
+    from megainfer.kernels.ops import KernelPolicy
 
     policy = KernelPolicy(use_triton=False)
     config = AttentionConfig(mode="sink", sink_tokens=1)
@@ -217,7 +217,7 @@ def test_cold_discovery_and_binding_select_the_backend():
         attention_config=config,
     )
     assert spec.attention_mode == "sink"
-    assert spec.prefill_backend == "megalm.attention.sink_sdpa"
+    assert spec.prefill_backend == "megainfer.attention.sink_sdpa"
     bindings = bind_kernel_plan(
         policy,
         device=tensorplay.device("cpu"),
@@ -234,11 +234,11 @@ def test_cold_discovery_and_binding_select_the_backend():
 def test_planned_decode_backend_and_capabilities_follow_the_mode():
     from tests.test_model_and_plan import _tp_plan_kwargs
 
-    from megalm.planning import build_execution_plan
+    from megainfer.planning import build_execution_plan
 
     plan = build_execution_plan(
         **_tp_plan_kwargs(
-            prefill_backend="megalm.attention.non_causal_sdpa",
+            prefill_backend="megainfer.attention.non_causal_sdpa",
         )
     )
     attention = {
@@ -246,13 +246,13 @@ def test_planned_decode_backend_and_capabilities_follow_the_mode():
         for kernel in plan.kernels
         if kernel.operator in {"prefill_attention", "paged_decode_attention"}
     }
-    assert attention["prefill_attention"].backend == "megalm.attention.non_causal_sdpa"
-    assert attention["paged_decode_attention"].backend == "megalm.attention.non_causal_sdpa"
+    assert attention["prefill_attention"].backend == "megainfer.attention.non_causal_sdpa"
+    assert attention["paged_decode_attention"].backend == "megainfer.attention.non_causal_sdpa"
     assert "non_causal" in attention["prefill_attention"].capabilities
 
 
 def test_mla_decode_matches_expanded_latent_reference():
-    from megalm.kernels.attention import MLACache, MLAWeights, build_mla_attention
+    from megainfer.kernels.attention import MLACache, MLAWeights, build_mla_attention
 
     rank, rope, nope, heads = 4, 2, 3, 2
     w_uk = _values((rank, heads, nope), 1.0)
@@ -293,7 +293,7 @@ def test_mla_decode_matches_expanded_latent_reference():
 
 
 def test_sparse_topk_selector_is_fixed_shape_with_forced_pages():
-    from megalm.kernels.attention.sparse_select import SparseTopKSelector
+    from megainfer.kernels.attention.sparse_select import SparseTopKSelector
 
     scores = tensorplay.tensor(
         [[0.1, 0.9, 0.2, 0.8, 0.3, 0.7]], dtype=tensorplay.float32

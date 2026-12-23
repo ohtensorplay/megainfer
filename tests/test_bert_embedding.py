@@ -8,13 +8,13 @@ from pathlib import Path
 import pytest
 import tensorplay
 
-from megalm.models.bert_embedding import (
+from megainfer.models.bert_embedding import (
     BertEmbeddingConfig,
     BertEmbeddingModel,
     PoolingMode,
     resolve_pooling_config,
 )
-from megalm.runtime.embedding_engine import EmbeddingEngineConfig, EmbeddingEngineError
+from megainfer.runtime.embedding_engine import EmbeddingEngineConfig, EmbeddingEngineError
 
 
 def _config(pooling: PoolingMode = PoolingMode.CLS) -> BertEmbeddingConfig:

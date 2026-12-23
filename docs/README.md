@@ -1,6 +1,6 @@
-# MegaLM 文档
+# MegaInfer 文档
 
-MegaLM 是 TensorPlay 的推理与服务层。Linux、Python ≥ 3.12、NVIDIA Ampere 及以上。
+MegaInfer 是 TensorPlay 的推理与服务层。Linux、Python ≥ 3.12、NVIDIA Ampere 及以上。
 
 按目标选文档：
 

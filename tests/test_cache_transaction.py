@@ -1,6 +1,6 @@
 import pytest
 
-from megalm.contracts.cache import (
+from megainfer.contracts.cache import (
     CacheCapacityError,
     CacheContractError,
     CacheKind,

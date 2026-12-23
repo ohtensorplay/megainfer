@@ -5,10 +5,10 @@ from pathlib import Path
 import pytest
 import tensorplay
 
-from megalm.adapters.lfm3 import lfm3_model_spec_from_config
-from megalm.contracts.model import AttentionKind, StateKind
-from megalm.models.lfm3.config import Lfm3Config
-from megalm.models.lfm3.model import Lfm3RotaryCache
+from megainfer.adapters.lfm3 import lfm3_model_spec_from_config
+from megainfer.contracts.model import AttentionKind, StateKind
+from megainfer.models.lfm3.config import Lfm3Config
+from megainfer.models.lfm3.model import Lfm3RotaryCache
 
 
 def _config(**overrides: object) -> dict:

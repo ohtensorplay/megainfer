@@ -1160,7 +1160,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
-name = "megalm-bench"
+name = "megainfer-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1176,12 +1176,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "megalm-engine-client"
+name = "megainfer-engine-client"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
- "megalm-protocol",
+ "megainfer-protocol",
  "serde",
  "serde_json",
  "thiserror",
@@ -1190,7 +1190,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "megalm-protocol"
+name = "megainfer-manifest"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "megainfer-protocol"
 version = "0.1.0"
 dependencies = [
  "rmp-serde",
@@ -1200,7 +1210,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "megalm-renderer"
+name = "megainfer-renderer"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -1212,7 +1222,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "megalm-rs"
+name = "megainfer-rs"
 version = "0.1.0"
 dependencies = [
  "criterion",
@@ -1223,7 +1233,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "megalm-server"
+name = "megainfer-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1233,10 +1243,11 @@ dependencies = [
  "clap",
  "futures",
  "libc",
- "megalm-engine-client",
- "megalm-protocol",
- "megalm-rs",
- "megalm-tokenizer",
+ "megainfer-engine-client",
+ "megainfer-manifest",
+ "megainfer-protocol",
+ "megainfer-rs",
+ "megainfer-tokenizer",
  "reqwest",
  "serde",
  "serde_json",
@@ -1251,10 +1262,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "megalm-tokenizer"
+name = "megainfer-tokenizer"
 version = "0.1.0"
 dependencies = [
- "megalm-renderer",
+ "megainfer-renderer",
  "serde",
  "serde_json",
  "thiserror",

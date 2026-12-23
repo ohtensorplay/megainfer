@@ -1,4 +1,4 @@
-//! `megalm-serve` — native Rust frontend for the MegaLM engine.
+//! `megainfer-serve` — native Rust frontend for the MegaInfer engine.
 
 mod agents;
 mod app;
@@ -17,20 +17,21 @@ mod stream;
 mod tokenizer_batcher;
 mod types;
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use megalm_engine_client::{BatchingOptions, EngineConfig, WorkerSupervisor};
-use megalm_tokenizer::ModelTokenizer;
+use megainfer_engine_client::{BatchingOptions, EngineConfig, WorkerSupervisor};
+use megainfer_tokenizer::ModelTokenizer;
 
 #[derive(Debug, Parser)]
-#[command(name = "megalm-serve", version)]
+#[command(name = "megainfer-serve", version)]
 struct Args {
     /// Model directory containing tokenizer.json and a chat template.
     #[arg(long)]
     model: PathBuf,
     /// Model name exposed through the API.
-    #[arg(long, default_value = "megalm")]
+    #[arg(long, default_value = "megainfer")]
     served_model_name: String,
     /// Host to bind.
     #[arg(long, default_value = "127.0.0.1")]
@@ -53,6 +54,9 @@ struct Args {
     /// Weight dtype.
     #[arg(long, default_value = "bfloat16")]
     dtype: String,
+    /// Target TensorPlay device (cuda, cpu, rocm, mps, vulkan, musa, corex, gcu, npu).
+    #[arg(long, default_value = "cuda")]
+    device: String,
     /// Worker task: generative decoding (default) or dense embedding pooling.
     #[arg(long, value_parser = ["generate", "embed"], default_value = "generate")]
     task: String,
@@ -123,7 +127,7 @@ struct Args {
     #[arg(long, default_value = "dense_mlp")]
     compile_regions: String,
     /// JSONL request milestone file (profiling disabled when unset).
-    #[arg(long, env = "MEGALM_PROFILE_FILE")]
+    #[arg(long, env = "MEGAINFER_PROFILE_FILE")]
     profile_file: Option<String>,
     /// Microseconds to coalesce concurrent admissions onto one wire frame.
     #[arg(long, default_value_t = 200)]
@@ -156,20 +160,53 @@ struct Args {
     #[arg(long, default_value = "round_robin")]
     router_policy: String,
     /// Require one of these keys in the Authorization header for guarded routes.
-    /// Repeat the flag or separate keys with commas / spaces (also via MEGALM_API_KEY).
-    #[arg(long, env = "MEGALM_API_KEY")]
+    /// Repeat the flag or separate keys with commas / spaces (also via MEGAINFER_API_KEY).
+    #[arg(long, env = "MEGAINFER_API_KEY")]
     api_key: Vec<String>,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt().with_env_filter(
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "info".into()),
-    )
-    .init();
+    let terminal = std::io::stderr().is_terminal();
+    let color = match std::env::var("TP_OBS_LOG_COLOR").as_deref() {
+        Ok("always") => true,
+        Ok("never") => false,
+        _ => terminal,
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .with_ansi(color)
+        .with_file(true)
+        .with_line_number(true)
+        .with_target(false)
+        .init();
 
     let args = Args::parse();
+    // Verification-first cold gate: if the checkpoint ships a Kern-style
+    // manifest.json package, cryptographically verify its canonical digest,
+    // static dataflow, pinned kernel hashes, and safetensors headers in pure
+    // Rust before spawning any Python worker or allocating device memory.
+    if args.model.join(megainfer_manifest::MANIFEST_FILENAME).is_file() {
+        let (_manifest, report) = megainfer_manifest::verify_manifest_package(&args.model, true)
+            .map_err(|err| anyhow::anyhow!("manifest pre-flight verification failed: {err}"))?;
+        tracing::info!(
+            model_type = %report.model_type,
+            architecture = %report.architecture,
+            manifest_digest = %report.manifest_digest,
+            kernels_verified = report.num_kernels_verified,
+            safetensors_checked = report.safetensors_checked,
+            "verified manifest model package in Rust pre-flight"
+        );
+    }
+    let is_cuda = args
+        .device
+        .split(':')
+        .next()
+        .map(|prefix| prefix.trim().eq_ignore_ascii_case("cuda"))
+        .unwrap_or(false);
     let defaults = EngineConfig::default();
     let inkling2 = is_inkling2(&args.model);
     let prefill_budget = if inkling2 {
@@ -184,7 +221,9 @@ async fn main() -> anyhow::Result<()> {
     }
     let config = EngineConfig {
         model_path: args.model.to_string_lossy().to_string(),
+        device: args.device,
         dtype: args.dtype,
+        use_triton: is_cuda,
         task: args.task.clone(),
         embedding_max_batch_size: args.embedding_max_batch_size,
         embedding_max_sequence_length: (
@@ -214,7 +253,7 @@ async fn main() -> anyhow::Result<()> {
         kv_disk_cache_bytes: args.kv_disk_cache_bytes,
         speculative_mode: args.speculative_mode,
         num_speculative_tokens: args.num_speculative_tokens,
-        enable_cuda_graph: !args.no_cuda_graph,
+        enable_cuda_graph: !args.no_cuda_graph && is_cuda,
         cuda_graph_batch_sizes: graph_sizes,
         compile_backend: args.compile_backend,
         compile_regions: args
@@ -287,7 +326,7 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("worker did not publish a descriptor");
     }
     if let Some(path) = &args.profile_file {
-        std::env::set_var("MEGALM_PROFILE_FILE", path);
+        std::env::set_var("MEGAINFER_PROFILE_FILE", path);
     }
     let tokenizer = ModelTokenizer::new(&args.model)?;
     let api_keys = args
@@ -331,11 +370,24 @@ async fn main() -> anyhow::Result<()> {
     let router = app::build_router(state);
     let address = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&address).await?;
-    tracing::info!(%address, "MegaLM Rust frontend ready");
-    axum::serve(listener, router).await?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown_worker = supervisor.clone();
+    let shutdown_watchdog = shutdown_tx.clone();
+    tracing::info!(%address, "MegaInfer Rust frontend ready");
+    let result = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            let _ = shutdown_watchdog.send(true);
+            shutdown_worker.shutdown().await;
+        })
+        .await;
     let _ = shutdown_tx.send(true);
     let _ = watchdog.await;
     supervisor.shutdown().await;
+    result?;
     Ok(())
 }
 
@@ -349,12 +401,12 @@ fn is_inkling2(model: &Path) -> bool {
     )
 }
 
-/// Build the opt-in in-process stage graph from `MEGALM_STAGE_TOPOLOGY`
+/// Build the opt-in in-process stage graph from `MEGAINFER_STAGE_TOPOLOGY`
 /// (a JSON file matching `stage_graph::StageTopology`). No topology means no
 /// stage threads are created and no extra memory is allocated.
 fn build_stage_graph() -> anyhow::Result<Option<stage_graph::StageGraphRuntime>> {
     use std::collections::HashMap;
-    let Ok(path) = std::env::var("MEGALM_STAGE_TOPOLOGY") else {
+    let Ok(path) = std::env::var("MEGAINFER_STAGE_TOPOLOGY") else {
         return Ok(None);
     };
     let text = std::fs::read_to_string(&path)?;
@@ -372,10 +424,14 @@ fn build_stage_graph() -> anyhow::Result<Option<stage_graph::StageGraphRuntime>>
 }
 
 async fn wait_for_descriptor(supervisor: &WorkerSupervisor) -> serde_json::Value {
+    let client = supervisor.current();
     for _ in 0..600 {
-        let descriptor = supervisor.descriptor().await;
+        let descriptor = client.descriptor().await;
         if !descriptor.is_null() {
             return descriptor;
+        }
+        if client.is_closed() {
+            break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
     }

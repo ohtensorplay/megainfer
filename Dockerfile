@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1.7
 #
-# Production image for the MegaLM OpenAI-compatible server.
+# Production image for the MegaInfer OpenAI-compatible server.
 #
 # Build (TensorPlay wheels come from https://download.tensorplay.cn/simple):
-#   docker build -t megalm:local .
+#   docker build -t megainfer:local .
 #
 # Run (requires the NVIDIA Container Toolkit):
 #   docker run --gpus all -p 8000:8000 \
 #     -v /path/to/models:/models:ro \
-#     megalm:local --model /models/Qwen3-8B --served-model-name qwen3 --host 0.0.0.0
+#     megainfer:local --model /models/Qwen3-8B --served-model-name qwen3 --host 0.0.0.0
 #
 # See docs/deployment/docker.md for details.
 
@@ -86,9 +86,9 @@ RUN uv venv --python "python${PYTHON_VERSION}" /opt/venv \
         nvidia-nccl-cu13 \
     && uv pip install --pre --python /opt/venv/bin/python "${TENSORPLAY_SPEC}" \
     && uv pip install --pre --python /opt/venv/bin/python . \
-    && /opt/venv/bin/python -c "import megalm, tensorplay; print('megalm OK')" \
-    && cargo build --release --manifest-path rust/Cargo.toml -p megalm-server \
-    && cp rust/target/release/megalm-server /opt/venv/bin/megalm-server
+    && /opt/venv/bin/python -c "import megainfer, tensorplay; print('megainfer OK')" \
+    && cargo build --release --manifest-path rust/Cargo.toml -p megainfer-server \
+    && cp rust/target/release/megainfer-server /opt/venv/bin/megainfer-server
 
 # -----------------------------------------------------------------------------
 # Stage 2: slim runtime with the built venv, a non-root user and a safe default
@@ -105,8 +105,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    HF_HOME=/home/megalm/.cache/huggingface \
-    XDG_CACHE_HOME=/home/megalm/.cache
+    HF_HOME=/home/megainfer/.cache/huggingface \
+    XDG_CACHE_HOME=/home/megainfer/.cache
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -117,20 +117,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python${PYTHON_VERSION} \
         python${PYTHON_VERSION}-venv \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 1001 megalm \
-    && useradd --uid 1001 --gid megalm --create-home --shell /bin/bash megalm \
+    && groupadd --gid 1001 megainfer \
+    && useradd --uid 1001 --gid megainfer --create-home --shell /bin/bash megainfer \
     && mkdir -p "${HF_HOME}" "${XDG_CACHE_HOME}/triton" \
-    && chown -R megalm:megalm /home/megalm
+    && chown -R megainfer:megainfer /home/megainfer
 
-COPY --from=builder --chown=megalm:megalm /opt/venv /opt/venv
+COPY --from=builder --chown=megainfer:megainfer /opt/venv /opt/venv
 
-USER megalm
-WORKDIR /home/megalm
+USER megainfer
+WORKDIR /home/megainfer
 
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
 
-ENTRYPOINT ["megalm-server"]
+ENTRYPOINT ["megainfer-server"]
 CMD ["--help"]

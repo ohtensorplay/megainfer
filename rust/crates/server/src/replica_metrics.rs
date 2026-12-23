@@ -3,8 +3,8 @@
 //! This module is the Rust counterpart of the Python `ReplicaMetrics` /
 //! `ProcessReplicaMetrics` snapshots that used to live in the deleted host
 //! path. It reproduces the exact snapshot shape the Prometheus renderer in
-//! `megalm_rs::metrics` and the dashboards in `docs/design/observability.md`
-//! expect, so `megalm_proxy_*` and `megalm_replica_*` have a real producer
+//! `megainfer_rs::metrics` and the dashboards in `docs/design/observability.md`
+//! expect, so `megainfer_proxy_*` and `megainfer_replica_*` have a real producer
 //! again after the frontend moved into Rust.
 //!
 //! Hot-path updates are lock-free atomics. The only lock protects the
@@ -14,9 +14,8 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use megalm_rs::parser::{ParseError, ParserStats};
+use megainfer_rs::parser::{ParseError, ParserStats};
 use serde_json::{json, Map, Value};
 
 /// Latency bucket boundaries in milliseconds. Kept identical to Python's
@@ -27,7 +26,7 @@ pub const LATENCY_BUCKETS_MS: [f64; 13] = [
 ];
 
 /// Fixed-boundary histogram backed by atomics. Storing per-bucket counts (not
-/// cumulative ones) matches `megalm_rs::metrics`, which accumulates buckets in
+/// cumulative ones) matches `megainfer_rs::metrics`, which accumulates buckets in
 /// sorted `le` order when rendering a Prometheus histogram.
 struct LatencyHistogram<const N: usize> {
     bounds: [f64; N],
@@ -227,69 +226,13 @@ pub fn emit_parser_degraded(request_id: &str, streaming: bool, diagnostics: &[Pa
         fields.insert("context".into(), json!(diagnostic.context));
         fields.insert("expected".into(), json!(diagnostic.expected));
         fields.insert("streaming".into(), json!(streaming));
-        emit_event(
-            "megalm.replica.parser",
+        megainfer_rs::emit_event!(
+            "megainfer.replica.parser",
             "warning",
             "parser_degraded",
             fields,
         );
     }
-}
-
-/// Emit one single-line JSON log with the standard `JsonLogFormatter`
-/// envelope: timestamp / level / logger / event / pid, then event fields.
-pub fn emit_event(logger: &str, level: &str, event: &str, fields: Map<String, Value>) {
-    eprintln!("{}", event_payload(logger, level, event, fields));
-}
-
-/// Pure envelope builder so the log schema can be asserted without capturing
-/// stderr.
-fn event_payload(logger: &str, level: &str, event: &str, fields: Map<String, Value>) -> Value {
-    let mut payload = Map::new();
-    payload.insert("timestamp".into(), json!(utc_timestamp_ms(now_ns())));
-    payload.insert("level".into(), json!(level));
-    payload.insert("logger".into(), json!(logger));
-    payload.insert("event".into(), json!(event));
-    payload.insert("pid".into(), json!(std::process::id()));
-    payload.extend(fields);
-    Value::Object(payload)
-}
-
-fn now_ns() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-}
-
-fn utc_timestamp_ms(ns: u128) -> String {
-    let seconds = (ns / 1_000_000_000) as i64;
-    let millis = ((ns % 1_000_000_000) / 1_000_000) as u32;
-    let days = seconds.div_euclid(86_400);
-    let within_day = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
-        within_day / 3_600,
-        (within_day % 3_600) / 60,
-        within_day % 60,
-    )
-}
-
-/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 → (year, month,
-/// day). Avoids pulling a date/time crate onto the serving hot path.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    (year + if month <= 2 { 1 } else { 0 }, month, day)
 }
 
 #[cfg(test)]
@@ -353,38 +296,26 @@ mod tests {
     }
 
     #[test]
-    fn civil_from_days_matches_known_dates() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(1), (1970, 1, 2));
-        assert_eq!(civil_from_days(20_454), (2026, 1, 1));
-        assert_eq!(civil_from_days(-1), (1969, 12, 31));
-    }
-
-    #[test]
-    fn timestamp_is_iso_8601_utc_with_milliseconds() {
-        // 2026-01-01T00:00:00.123Z
+    fn structured_event_uses_the_shared_json_log_envelope() {
+        let fields = [
+            ("request_id", json!("req-1")),
+            ("error", json!("missing required property 'name'")),
+        ];
         let ns = (20_454i128 * 86_400) as u128 * 1_000_000_000 + 123_000_000;
-        assert_eq!(utc_timestamp_ms(ns), "2026-01-01T00:00:00.123Z");
-    }
-
-    #[test]
-    fn structured_event_has_the_shared_json_log_envelope() {
-        let mut fields = Map::new();
-        fields.insert("request_id".into(), json!("req-1"));
-        fields.insert("error".into(), json!("missing required property 'name'"));
-        let payload = event_payload(
-            "megalm.gateway.chat",
-            "warning",
+        let line = megainfer_rs::logging::render_json_log(
+            "megainfer.gateway.chat",
+            "WARNING",
             "response_format_invalid",
-            fields,
+            fields.iter().map(|(key, value)| (*key, value)),
+            ns,
+            std::process::id(),
         );
+        let payload: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(payload["level"], "warning");
-        assert_eq!(payload["logger"], "megalm.gateway.chat");
+        assert_eq!(payload["logger"], "megainfer.gateway.chat");
         assert_eq!(payload["event"], "response_format_invalid");
         assert_eq!(payload["pid"], std::process::id());
         assert_eq!(payload["request_id"], "req-1");
-        assert!(payload["timestamp"]
-            .as_str()
-            .is_some_and(|value| value.ends_with('Z') && value.len() == 24));
+        assert_eq!(payload["timestamp"], "2026-01-01T00:00:00.123+00:00");
     }
 }

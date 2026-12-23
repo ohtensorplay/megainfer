@@ -28,7 +28,7 @@ def _load_tensor(name: str):
 def test_checkpoint_expert_shapes_match_the_contract():
     if not (MODEL_ROOT / "model-00001-of-00001.safetensors").is_file():
         pytest.skip("Inkling-2 checkpoint not present")
-    from megalm.models.inkling2.loader import load_inkling2_config
+    from megainfer.models.inkling2.loader import load_inkling2_config
 
     config = load_inkling2_config(MODEL_ROOT)
     w13 = _load_tensor("model.llm.layers.0.mlp.experts.w13_weight")
@@ -52,8 +52,8 @@ def test_checkpoint_expert_shapes_match_the_contract():
 def test_nvfp4_decode_of_one_expert_matches_its_amax():
     if not (MODEL_ROOT / "model-00001-of-00001.safetensors").is_file():
         pytest.skip("Inkling-2 checkpoint not present")
-    from megalm.kernels.quant_fp import unpack_nvfp4
-    from megalm.models.inkling2.loader import load_inkling2_config
+    from megainfer.kernels.quant_fp import unpack_nvfp4
+    from megainfer.models.inkling2.loader import load_inkling2_config
 
     config = load_inkling2_config(MODEL_ROOT)
     weight = _load_tensor("model.llm.layers.0.mlp.experts.w13_weight")

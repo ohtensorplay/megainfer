@@ -6,7 +6,7 @@
 //! `split_by_chars`; here we cover the full cross product for representative
 //! Inkling and JSON tool-call inputs.
 
-use megalm_rs::parser::{InklingOutput, InklingParser, ToolCallParser};
+use megainfer_rs::parser::{InklingOutput, InklingParser, ToolCallParser};
 
 const INKLING: &str = concat!(
     "<|message_model|><|content_thinking|>reason<|end_message|>",
@@ -109,12 +109,12 @@ fn wrapped_tool_result_is_invariant_when_marker_is_split() {
     let boundaries: Vec<usize> = WRAPPED.char_indices().map(|(index, _)| index).collect();
     let mut reference: Option<String> = None;
     for split in boundaries {
-        let mut parser = megalm_rs::parser::create_tool_parser(
+        let mut parser = megainfer_rs::parser::create_tool_parser(
             "qwen3_xml",
-            &[megalm_rs::parser::Tool::from_names(&["get_weather".into()])[0].clone()],
+            &[megainfer_rs::parser::Tool::from_names(&["get_weather".into()])[0].clone()],
         )
         .unwrap();
-        let mut output = megalm_rs::parser::ToolParserOutput::default();
+        let mut output = megainfer_rs::parser::ToolParserOutput::default();
         parser.parse_into(&WRAPPED[..split], &mut output).unwrap();
         parser.parse_into(&WRAPPED[split..], &mut output).unwrap();
         let text = output.normal_text();

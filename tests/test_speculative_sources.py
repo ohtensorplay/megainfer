@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import pytest
 
-from megalm.contracts.request import InferenceRequest, SamplingParams
-from megalm.runtime.cache import KVCacheManager
-from megalm.runtime.engine import EngineConfig, EngineError, EngineMetrics
-from megalm.runtime.scheduler import ContinuousBatchScheduler
-from megalm.runtime.speculative import (
+from megainfer.contracts.request import InferenceRequest, SamplingParams
+from megainfer.runtime.cache import KVCacheManager
+from megainfer.runtime.engine import EngineConfig, EngineError, EngineMetrics
+from megainfer.runtime.scheduler import ContinuousBatchScheduler
+from megainfer.runtime.speculative import (
     PromptLookupDraftSource,
     SharedSuffixDraftSource,
     build_draft_source,

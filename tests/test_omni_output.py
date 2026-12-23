@@ -6,15 +6,15 @@ from types import SimpleNamespace
 
 import tensorplay
 
-from megalm.contracts.request import AudioOutputOptions, FinishReason
-from megalm.runtime.batch import BatchPhase, ExecutionBatch
-from megalm.runtime.engine import (
+from megainfer.contracts.request import AudioOutputOptions, FinishReason
+from megainfer.runtime.batch import BatchPhase, ExecutionBatch
+from megainfer.runtime.engine import (
     Engine,
     PendingEngineStep,
     _OmniFeatureCapture,
 )
-from megalm.runtime.omni_output import OmniSpeechStage, OmniSpeechTask
-from megalm.runtime.scheduler import ScheduledBatch
+from megainfer.runtime.omni_output import OmniSpeechStage, OmniSpeechTask
+from megainfer.runtime.scheduler import ScheduledBatch
 
 
 class _Backend:

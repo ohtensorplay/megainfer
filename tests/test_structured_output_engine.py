@@ -14,14 +14,14 @@ from pathlib import Path
 import pytest
 import tensorplay
 
-from megalm.contracts.request import (
+from megainfer.contracts.request import (
     OutputModality,
     SamplingParams,
     StructuredOutput,
 )
 # The engine raises this RuntimeError subclass on rejected admission; the
 # similarly named contracts.request.EngineError is an error *payload* dataclass.
-from megalm.runtime.engine import Engine, EngineConfig, EngineError
+from megainfer.runtime.engine import Engine, EngineConfig, EngineError
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 

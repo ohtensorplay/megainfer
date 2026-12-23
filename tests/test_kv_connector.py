@@ -5,8 +5,8 @@ from __future__ import annotations
 import tensorplay
 import pytest
 
-from megalm.runtime.cache import PagedKVCache
-from megalm.runtime.kv_connector import (
+from megainfer.runtime.cache import PagedKVCache
+from megainfer.runtime.kv_connector import (
     KVCacheGeometry,
     KVConnectorError,
     KVTransferHandle,

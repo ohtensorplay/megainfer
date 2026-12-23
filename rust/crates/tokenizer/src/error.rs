@@ -19,7 +19,7 @@ pub enum FrontendError {
     #[error(transparent)]
     Tokenizer(#[from] tokenizers::Error),
     #[error(transparent)]
-    Renderer(#[from] megalm_renderer::RenderError),
+    Renderer(#[from] megainfer_renderer::RenderError),
 }
 
 pub type Result<T> = std::result::Result<T, FrontendError>;

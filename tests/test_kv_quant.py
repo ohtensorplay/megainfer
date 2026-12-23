@@ -5,11 +5,11 @@ from pathlib import Path
 import pytest
 import tensorplay
 
-from megalm.kernels import fallback, ops
-from megalm.kernels.paged_prefill import paged_prefill_attention
-from megalm.runtime.cache import PagedKVCache
-from megalm.runtime.engine import EngineConfig
-from megalm.runtime.kv_quant import (
+from megainfer.kernels import fallback, ops
+from megainfer.kernels.paged_prefill import paged_prefill_attention
+from megainfer.runtime.cache import PagedKVCache
+from megainfer.runtime.engine import EngineConfig
+from megainfer.runtime.kv_quant import (
     KVQuantConfig,
     KVQuantError,
     KVQuantMode,
@@ -304,7 +304,7 @@ def test_all_modes_layout_and_inline_scale(tmp_path: Path) -> None:
 
 
 def test_engine_config_all_modes() -> None:
-    from megalm.runtime.engine import _resolve_kv_quant
+    from megainfer.runtime.engine import _resolve_kv_quant
 
     for name in (
         "fp8_e5m2", "fp8_per_head", "fp8_per_token_head",
@@ -322,7 +322,7 @@ def test_engine_config_all_modes() -> None:
 @pytestmark_cuda
 @pytest.mark.parametrize("mode,dtype", ALL_MODES)
 def test_all_modes_write_and_decode(mode, dtype) -> None:
-    from megalm.kernels.qwen35 import active_kv_write
+    from megainfer.kernels.qwen35 import active_kv_write
 
     tensorplay.manual_seed(5)
     pages, page_size, heads, kv_heads, dim = 4, 8, 4, 2, 64
@@ -348,6 +348,15 @@ def test_all_modes_write_and_decode(mode, dtype) -> None:
     attach_kv_scale(flat_k, kv_scale_of(ck))
     attach_kv_scale(flat_v, kv_scale_of(cv))
     active_kv_write(key, value, flat_k, flat_v, slots, active)
+    gather_slots = tensorplay.tensor([tokens - 1, 0, page_size, 0], device="cuda")
+    for packed, which in ((ck, "key"), (cv, "value")):
+        dense = fallback.dequantize_cache_to_dtype(
+            packed, quant, which, key.dtype
+        ).reshape(tokens, kv_heads, dim)
+        gathered = fallback.gather_cache_to_dtype(
+            packed, gather_slots, quant, which, key.dtype
+        )
+        assert tensorplay.equal(gathered, dense.index_select(0, gather_slots))
     ref = PagedKVCache(
         num_layers=1, num_pages=pages, page_size=page_size,
         num_kv_heads=kv_heads, head_dim=dim, dtype=tensorplay.float16,
@@ -412,7 +421,7 @@ def test_per_head_static_scale_decode() -> None:
 
 
 def test_q_quant_config_and_native_gate() -> None:
-    from megalm.runtime.engine import EngineError, _resolve_kv_quant
+    from megainfer.runtime.engine import EngineError, _resolve_kv_quant
 
     config = EngineConfig(
         model_path=Path("/tmp/model"), enable_cuda_graph=False,
@@ -438,7 +447,7 @@ def test_q_quant_config_and_native_gate() -> None:
 
 
 def test_rht_matrix_and_roundtrip() -> None:
-    from megalm.kernels.kv_quant_triton import (
+    from megainfer.kernels.kv_quant_triton import (
         get_rht_matrices,
         rht_enabled,
         rht_output,
@@ -478,7 +487,7 @@ def test_rht_matrix_and_roundtrip() -> None:
 
 
 def test_per_head_checkpoint_scales_override_cli() -> None:
-    from megalm.runtime.engine import _resolve_kv_quant
+    from megainfer.runtime.engine import _resolve_kv_quant
 
     config = EngineConfig(
         model_path=Path("/tmp/model"), enable_cuda_graph=False,
@@ -500,7 +509,7 @@ def test_per_head_checkpoint_scales_override_cli() -> None:
 
 
 def test_rht_engine_gate() -> None:
-    from megalm.runtime.engine import EngineError, _resolve_kv_quant
+    from megainfer.runtime.engine import EngineError, _resolve_kv_quant
 
     config = EngineConfig(
         model_path=Path("/tmp/model"), enable_cuda_graph=False,
@@ -520,8 +529,8 @@ def test_rht_engine_gate() -> None:
 
 @pytestmark_cuda
 def test_int4_rht_reduces_outlier_quantization_error() -> None:
-    from megalm.kernels.qwen35 import active_kv_write
-    from megalm.runtime.kv_quant import attach_kv_quant, attach_kv_scale
+    from megainfer.kernels.qwen35 import active_kv_write
+    from megainfer.runtime.kv_quant import attach_kv_quant, attach_kv_scale
 
     tensorplay.manual_seed(7)
     pages, page_size, heads, kv_heads, dim = 4, 8, 4, 2, 64

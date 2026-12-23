@@ -13,23 +13,23 @@ from pathlib import Path
 
 import tensorplay
 
-from megalm.adapters.generic_causal_lm import (
+from megainfer.adapters.generic_causal_lm import (
     generic_causal_lm_spec_from_config,
 )
-from megalm.adapters.registry import load_model_spec
-from megalm.contracts.lora import GENERIC_LORA_MODEL_TYPES
-from megalm.contracts.model import (
+from megainfer.adapters.registry import load_model_spec
+from megainfer.contracts.lora import GENERIC_LORA_MODEL_TYPES
+from megainfer.contracts.model import (
     AttentionKind,
     FeedForwardKind,
     ModelContractError,
     PositionKind,
     StateKind,
 )
-from megalm.kernels.ops import KernelPolicy
-from megalm.models.generic_causal_lm.config import GenericCausalLMConfig
-from megalm.models.generic_causal_lm.model import GenericCausalLM
-from megalm.runtime.batch import BatchPhase, ExecutionBatch
-from megalm.runtime.cache import PagedKVCache
+from megainfer.kernels.ops import KernelPolicy
+from megainfer.models.generic_causal_lm.config import GenericCausalLMConfig
+from megainfer.models.generic_causal_lm.model import GenericCausalLM
+from megainfer.runtime.batch import BatchPhase, ExecutionBatch
+from megainfer.runtime.cache import PagedKVCache
 from tensorplay.serialization import save
 
 def test_olmo2_is_declared_for_generic_lora() -> None:

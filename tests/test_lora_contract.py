@@ -6,7 +6,7 @@ import math
 
 import pytest
 
-from megalm.contracts.lora import (
+from megainfer.contracts.lora import (
     LoRAAdapterSpec,
     LoRAConfig,
     LoRAContractError,
@@ -14,7 +14,7 @@ from megalm.contracts.lora import (
     parse_lora_tensor_name,
     resolve_lora_targets,
 )
-from megalm.contracts.request import InferenceRequest, RequestContractError
+from megainfer.contracts.request import InferenceRequest, RequestContractError
 
 
 def test_lora_request_accepts_vllm_style_payload() -> None:
@@ -152,7 +152,7 @@ def test_inference_request_carries_lora_reference() -> None:
     lora = LoRARequest(lora_name="sql", lora_int_id=1)
     request = InferenceRequest(
         request_id="r1",
-        model="megalm",
+        model="megainfer",
         input_token_ids=(1, 2, 3),
         max_new_tokens=4,
         lora_request=lora,
@@ -161,7 +161,7 @@ def test_inference_request_carries_lora_reference() -> None:
     with pytest.raises(RequestContractError):
         InferenceRequest(
             request_id="r2",
-            model="megalm",
+            model="megainfer",
             input_token_ids=(1,),
             max_new_tokens=1,
             lora_request="sql",  # type: ignore[arg-type]

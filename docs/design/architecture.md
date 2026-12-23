@@ -1,6 +1,6 @@
 # 架构
 
-适用范围：当前实现，单机、TP=1。TensorPlay 提供张量运行时、算子分派、kernel 与序列化；MegaLM 在其上实现模型执行、调度、KV 缓存和服务协议。
+适用范围：当前实现，单机、TP=1。TensorPlay 提供张量运行时、算子分派、kernel 与序列化；MegaInfer 在其上实现模型执行、调度、KV 缓存和服务协议。
 
 ## 1. 分层
 
@@ -29,7 +29,7 @@ Gateway 不执行模型，Engine 不处理 HTTP。`--replica-mode process` 只�
 
 | 模块 | 路径 | 职责 |
 | --- | --- | --- |
-| 契约 | `src/megalm/contracts/` | `ModelSpec`、`ExecutionPlan`、`InferenceRequest`、`CacheHandle`、LoRA / StructuredOutput |
+| 契约 | `src/megainfer/contracts/` | `ModelSpec`、`ExecutionPlan`、`InferenceRequest`、`CacheHandle`、LoRA / StructuredOutput |
 | 规划 | `startup.py`、`planning.py` | `PlanDraft`、冷启动状态机、不可变 `ExecutionPlan` |
 | 引擎 | `runtime/engine.py`、`runtime/batch.py` | `add_request` / `step`、采样、CUDA Graph、事件 |
 | 调度 | `runtime/scheduler.py` | 队列、连续批处理、抢占、超时 |
@@ -68,7 +68,7 @@ CREATED → ROUTING → ADMITTED → READY → PREFILL → DECODE → FINISHING
 
 `rust/src/parser/` 按职责拆为 `inkling`、`tool/`（按模型族解析工具语法，参数词法扫描保留原文）、`output`、`reasoning`、`stop`、`json_format`。`bindings/` 只做 PyO3 facade。`cache/`、`sse.rs`、`frames.rs`、`metrics.rs` 各自独立。
 
-UTF-8 holdback 用 `char_indices()`，避免切到多字节字符中间。随机流与全切分点测试覆盖任意输入与切分点不 panic。Criterion benchmark 位于 `rust/benches/parsers.rs`。解析器计数前缀为 `megalm_replica_parser_*`。
+UTF-8 holdback 用 `char_indices()`，避免切到多字节字符中间。随机流与全切分点测试覆盖任意输入与切分点不 panic。Criterion benchmark 位于 `rust/benches/parsers.rs`。解析器计数前缀为 `megainfer_replica_parser_*`。
 
 ## 6. 验证
 

@@ -1,12 +1,12 @@
 [package]
-name = "megalm-rs"
+name = "megainfer-rs"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Rust accelerator layer for the MegaLM gateway host paths"
+description = "Rust accelerator layer for the MegaInfer gateway host paths"
 
 [lib]
-name = "megalm_rs"
+name = "megainfer_rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
@@ -28,6 +28,7 @@ codegen-units = 1
 
 [workspace]
 members = [
+    "crates/manifest",
     "crates/tokenizer",
     "crates/renderer",
     "crates/protocol",
@@ -54,7 +55,8 @@ thiserror = "2"
 sha2 = "0.10"
 libc = "0.2"
 subtle = "2.6"
-megalm-tokenizer = { path = "crates/tokenizer" }
-megalm-renderer = { path = "crates/renderer" }
-megalm-protocol = { path = "crates/protocol" }
-megalm-engine-client = { path = "crates/engine-client" }
+megainfer-manifest = { path = "crates/manifest" }
+megainfer-tokenizer = { path = "crates/tokenizer" }
+megainfer-renderer = { path = "crates/renderer" }
+megainfer-protocol = { path = "crates/protocol" }
+megainfer-engine-client = { path = "crates/engine-client" }

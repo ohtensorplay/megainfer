@@ -5,7 +5,7 @@ import pytest
 import tensorplay
 from tensorplay.serialization import save
 
-from megalm.loading.safetensors import (
+from megainfer.loading.safetensors import (
     KV_SCALE_SUFFIXES,
     SafetensorsSource,
     WeightFormatError,

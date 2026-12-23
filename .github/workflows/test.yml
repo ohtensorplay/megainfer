@@ -29,7 +29,7 @@ jobs:
       # The native extension is a local build artifact, not checked in. pip
       # builds it into site-packages, so the source-tree freshness guard is
       # not applicable here.
-      MEGALM_SKIP_SO_FRESHNESS: "1"
+      MEGAINFER_SKIP_SO_FRESHNESS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,7 +39,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - name: Install MegaLM with test extras
+      - name: Install MegaInfer with test extras
         run: |
           python -m pip install --upgrade pip
           python -m pip install --pre "$TENSORPLAY_SPEC"
@@ -67,10 +67,10 @@ jobs:
       # the benchmark crate explicitly, including the mock-SSE end-to-end
       # tests that need no GPU or external network.
       - name: serving benchmark tests
-        run: cargo test --manifest-path rust/Cargo.toml --locked -p megalm-bench
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p megainfer-bench
       # Validate the seeded workload builder and CLI without a server.
       - name: serving benchmark CLI smoke
-        run: cargo run --manifest-path rust/Cargo.toml --locked -p megalm-bench -- serve --model smoke --dry-run --num-prompts 2
+        run: cargo run --manifest-path rust/Cargo.toml --locked -p megainfer-bench -- serve --model smoke --dry-run --num-prompts 2
       # Criterion's --test mode executes every benchmark once without timing.
       # It is a cheap gate that keeps benchmark code compiling and runnable;
       # performance regressions are tracked separately with saved baselines.

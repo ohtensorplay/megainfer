@@ -2,7 +2,7 @@ import math
 
 import tensorplay
 
-from megalm.kernels.fallback import (
+from megainfer.kernels.fallback import (
     moe_topk_softmax,
     paged_decode_attention,
     routed_moe_decode,

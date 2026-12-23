@@ -7,23 +7,23 @@ import pytest
 import tensorplay
 from tensorplay.serialization import save
 
-from megalm.adapters.qwen3_vl import qwen3_vl_model_spec_from_config
-from megalm.contracts.model import (
+from megainfer.adapters.qwen3_vl import qwen3_vl_model_spec_from_config
+from megainfer.contracts.model import (
     AttentionKind,
     FeedForwardKind,
     ModelContractError,
     PositionKind,
     StateKind,
 )
-from megalm.kernels.ops import KernelPolicy
-from megalm.models.qwen3_vl.config import (
+from megainfer.kernels.ops import KernelPolicy
+from megainfer.models.qwen3_vl.config import (
     Qwen3VLConfig,
     Qwen3VLConfigError,
     Qwen3VLTextConfig,
     Qwen3VLVisionConfig,
 )
-from megalm.models.qwen3_vl.model import Qwen3VLForConditionalGeneration
-from megalm.runtime.batch import BatchContractError, BatchPhase, ExecutionBatch
+from megainfer.models.qwen3_vl.model import Qwen3VLForConditionalGeneration
+from megainfer.runtime.batch import BatchContractError, BatchPhase, ExecutionBatch
 
 
 def _config(model_type: str = "qwen3_vl") -> dict:
@@ -403,7 +403,7 @@ def test_qwen3_vl_config_reads_compressed_tensors(tmp_path: Path) -> None:
 
 
 def test_qwen3_vl_rejects_activation_quantization() -> None:
-    from megalm.models.qwen3_vl.config import Qwen3VLQuantConfig
+    from megainfer.models.qwen3_vl.config import Qwen3VLQuantConfig
 
     payload = _quantization_payload()
     payload["config_groups"]["group_0"]["input_activations"] = {"num_bits": 8}
@@ -413,8 +413,8 @@ def test_qwen3_vl_rejects_activation_quantization() -> None:
 
 
 def test_qwen3_vl_quantized_checkpoint_loads(tmp_path: Path) -> None:
-    from megalm.models.components.int4_linear import Int4GroupLinear
-    from megalm.models.qwen3_vl.config import Qwen3VLQuantConfig
+    from megainfer.models.components.int4_linear import Int4GroupLinear
+    from megainfer.models.qwen3_vl.config import Qwen3VLQuantConfig
 
     payload = _config()
     payload["quantization_config"] = _quantization_payload()

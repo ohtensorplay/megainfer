@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use megalm_tokenizer::ModelTokenizer;
+use megainfer_tokenizer::ModelTokenizer;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -97,16 +97,16 @@ mod tests {
 
     #[tokio::test]
     async fn coalesces_concurrent_encodes_matching_single_encode() {
-        let path = std::env::var("MEGALM_TEST_MODEL")
+        let path = std::env::var("MEGAINFER_TEST_MODEL")
             .or_else(|_| {
                 std::env::var("HOME")
-                    .map(|home| format!("{home}/projects/TensorPlay/megaLM/model"))
+                    .map(|home| format!("{home}/projects/TensorPlay/megaInfer/model"))
             })
             .map(std::path::PathBuf::from)
             .ok()
             .filter(|path| path.join("tokenizer.json").is_file());
         let Some(path) = path else {
-            eprintln!("skipping: no local model at MEGALM_TEST_MODEL");
+            eprintln!("skipping: no local model at MEGAINFER_TEST_MODEL");
             return;
         };
 

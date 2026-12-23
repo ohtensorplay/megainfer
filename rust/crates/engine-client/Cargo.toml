@@ -1,9 +1,9 @@
 [package]
-name = "megalm-engine-client"
+name = "megainfer-engine-client"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Native Rust client for the MegaLM GPU worker"
+description = "Native Rust client for the MegaInfer GPU worker"
 
 [dependencies]
 serde = { workspace = true }
@@ -13,4 +13,4 @@ tracing = { workspace = true }
 libc = "0.2"
 base64 = "0.22"
 thiserror = { workspace = true }
-megalm-protocol = { workspace = true }
+megainfer-protocol = { workspace = true }

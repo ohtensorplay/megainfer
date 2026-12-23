@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use megalm_renderer::{ChatRenderer, RenderContext};
+use megainfer_renderer::{ChatRenderer, RenderContext};
 use serde_json::{json, Value};
 
 fn context(messages: Vec<Value>, tools: Option<Vec<Value>>) -> RenderContext {
@@ -151,7 +151,7 @@ impl TempDir {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("megalm-renderer-{tag}-{}-{id}", std::process::id()));
+            std::env::temp_dir().join(format!("megainfer-renderer-{tag}-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }

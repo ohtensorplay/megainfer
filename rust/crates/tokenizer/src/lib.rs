@@ -1,4 +1,4 @@
-//! Rust tokenizer and chat-template frontend for MegaLM.
+//! Rust tokenizer and chat-template frontend for MegaInfer.
 
 pub mod decode;
 pub mod error;

@@ -6,13 +6,13 @@ use std::time::Instant;
 
 use async_stream::try_stream;
 use axum::body::Bytes;
-use megalm_engine_client::OutputEvent;
-use megalm_rs::parser::{
+use megainfer_engine_client::OutputEvent;
+use megainfer_rs::parser::{
     create_tool_parser, InklingOutput, InklingParser, JsonFormatValidator, MarkerKind, OutputParser,
     ParseError, ParserStats, StopMatcher, Tool, ToolCall,
 };
-use megalm_rs::sse;
-use megalm_tokenizer::ModelDecodeStream;
+use megainfer_rs::sse;
+use megainfer_tokenizer::ModelDecodeStream;
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
@@ -139,8 +139,8 @@ fn check_format(validator: Option<&JsonFormatValidator>, request_id: &str, text:
         let mut fields = Map::new();
         fields.insert("request_id".into(), json!(request_id));
         fields.insert("error".into(), json!(error));
-        crate::replica_metrics::emit_event(
-            "megalm.gateway.chat",
+        megainfer_rs::emit_event!(
+            "megainfer.gateway.chat",
             "warning",
             "response_format_invalid",
             fields,
@@ -159,12 +159,20 @@ pub struct StreamContext {
     /// Best-effort `response_format` validator (opt-in per request).
     pub format_validator: Option<JsonFormatValidator>,
     pub profiler: Arc<crate::profiling::Profiler>,
-    /// Process-level metrics producer for `megalm_replica_*`.
+    /// Process-level metrics producer for `megainfer_replica_*`.
     pub metrics: Arc<crate::replica_metrics::ReplicaMetrics>,
     /// Admission instant used for TTFT / TPOT / E2E latency observations.
     pub started: Instant,
     /// Optional placement-lease tracker (opt-in control plane).
     pub lease_tracker: Option<crate::control_plane::LeaseTracker>,
+}
+
+fn generation_error_frame(error: Option<&Value>) -> Bytes {
+    let message = error
+        .and_then(|error| error.get("message").unwrap_or(error).as_str())
+        .unwrap_or("Generation ended before the engine sent a terminal event");
+    let payload = json!({"error": {"message": message, "type": "server_error"}});
+    Bytes::from(sse::raw_json_frame(&payload.to_string()))
 }
 
 /// Build the SSE byte stream for one chat completion choice.
@@ -188,11 +196,16 @@ pub fn chat_stream(
 
         let mut completion_tokens = 0usize;
         let mut format_text = String::new();
-        let mut terminal = false;
+        let mut stopped = false;
         let mut first_token_recorded = false;
         let mut ttft_ms: Option<f64> = None;
-        let mut finish_reason = "stop".to_owned();
+        let mut finish_reason = "error".to_owned();
+        let mut stream_error = None;
         while let Some(event) = events.recv().await {
+            if event.error.is_some() {
+                stream_error = event.error;
+                break;
+            }
             completion_tokens += event.token_ids.len();
             let delta = decoder.push(&event.token_ids);
             if !first_token_recorded && !delta.is_empty() {
@@ -205,7 +218,7 @@ pub fn chat_stream(
                     tracker.first_token(&id);
                 }
             }
-            let (text, reasoning, calls, stopped) = context.parser.push(&delta);
+            let (text, reasoning, calls, matched_stop) = context.parser.push(&delta);
             if !reasoning.is_empty() {
                 yield Bytes::from(sse::reasoning_chunk(&id, &model, created, index, &reasoning));
             }
@@ -225,18 +238,19 @@ pub fn chat_stream(
                 format_text.push_str(&text);
                 yield Bytes::from(sse::content_chunk(&id, &model, created, index, &text));
             }
-            if stopped || event.finish_reason.is_some() || event.error.is_some() {
-                if let Some(reason) = event.finish_reason.as_deref() {
-                    finish_reason = map_finish_reason(reason);
-                }
-                if event.error.is_some() {
-                    finish_reason = "error".into();
-                }
-                terminal = true;
+            if matched_stop {
+                stopped = true;
+                finish_reason = "stop".into();
+                break;
+            }
+            if let Some(reason) = event.finish_reason.as_deref() {
+                finish_reason = map_finish_reason(reason);
                 break;
             }
         }
-        if !terminal {
+        if finish_reason == "error" {
+            yield generation_error_frame(stream_error.as_ref());
+        } else if !stopped {
             let (text, reasoning, calls) = context.parser.finish();
             if !reasoning.is_empty() {
                 yield Bytes::from(sse::reasoning_chunk(&id, &model, created, index, &reasoning));
@@ -261,15 +275,16 @@ pub fn chat_stream(
         let usage = context
             .include_usage
             .then_some((context.prompt_tokens as i64, completion_tokens as i64));
-        yield Bytes::from(sse::finish_chunk(
-            &id,
-            &model,
-            created,
-            index,
-            "stop",
-            usage,
-        ));
-        yield Bytes::from_static(b"data: [DONE]\n\n");
+        if finish_reason != "error" {
+            yield Bytes::from(sse::finish_chunk(
+                &id,
+                &model,
+                created,
+                index,
+                &finish_reason,
+                usage,
+            ));
+        }
         let elapsed = context.started.elapsed().as_secs_f64() * 1_000.0;
         if let (Some(ttft), true) = (ttft_ms, completion_tokens > 1) {
             context
@@ -279,10 +294,15 @@ pub fn chat_stream(
         context.metrics.record_e2e_ms(elapsed);
         context.metrics.record_finish_reason(&finish_reason);
         record_parser_telemetry(&context.metrics, &mut context.parser, &id, true);
-        check_format(context.format_validator.as_ref(), &id, &format_text);
+        if let Some(tracker) = &context.lease_tracker {
+            tracker.finish(&id, finish_reason == "error");
+        }
+        if finish_reason != "error" {
+            check_format(context.format_validator.as_ref(), &id, &format_text);
+        }
         context
             .profiler
-            .record_terminal(&id, index, completion_tokens, "stop");
+            .record_terminal(&id, index, completion_tokens, &finish_reason);
     }
 }
 
@@ -301,7 +321,8 @@ pub fn completion_stream(
     try_stream! {
         let mut first_token_recorded = false;
         let mut completion_tokens = 0;
-        let mut finish_reason = "stop".to_owned();
+        let mut finish_reason = "error".to_owned();
+        let mut stream_error = None;
         let mut ttft_ms: Option<f64> = None;
         while let Some(event) = events.recv().await {
             completion_tokens += event.token_ids.len();
@@ -326,45 +347,51 @@ pub fn completion_stream(
                 yield Bytes::from(sse::raw_json_frame(&serde_json::to_string(&frame).unwrap_or_default()));
             }
             if let Some(error) = event.error {
-                let frame = json!({"error": error});
-                yield Bytes::from(sse::raw_json_frame(&frame.to_string()));
-                return;
+                stream_error = Some(error);
+                break;
             }
             if let Some(reason) = event.finish_reason {
                 finish_reason = map_finish_reason(&reason);
                 break;
             }
         }
-        let frame = json!({
-            "id": format!("cmpl-{id}"),
-            "object": "text_completion",
-            "created": created,
-            "model": model,
-            "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
-        });
-        yield Bytes::from(sse::raw_json_frame(&serde_json::to_string(&frame).unwrap_or_default()));
-        if let Some(prompt_tokens) = usage_prompt_tokens {
+        if finish_reason == "error" {
+            yield generation_error_frame(stream_error.as_ref());
+        } else {
             let frame = json!({
                 "id": format!("cmpl-{id}"),
                 "object": "text_completion",
                 "created": created,
                 "model": model,
-                "choices": [],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens,
-                },
+                "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
             });
             yield Bytes::from(sse::raw_json_frame(&frame.to_string()));
+            if let Some(prompt_tokens) = usage_prompt_tokens {
+                let frame = json!({
+                    "id": format!("cmpl-{id}"),
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model,
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens,
+                    },
+                });
+                yield Bytes::from(sse::raw_json_frame(&frame.to_string()));
+            }
         }
-        yield Bytes::from_static(b"data: [DONE]\n\n");
         let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
         if let (Some(ttft), true) = (ttft_ms, completion_tokens > 1) {
             metrics.record_tpot_ms((elapsed - ttft) / (completion_tokens - 1) as f64);
         }
         metrics.record_e2e_ms(elapsed);
         metrics.record_finish_reason(&finish_reason);
+        if let Some(tracker) = &lease_tracker {
+            tracker.finish(&id, finish_reason == "error");
+        }
+        yield Bytes::from_static(b"data: [DONE]\n\n");
     }
 }
 
@@ -378,7 +405,7 @@ pub async fn collect_chat(
     let mut reasoning = String::new();
     let mut calls = Vec::new();
     let mut completion_tokens = 0usize;
-    let mut finish_reason = "stop".to_string();
+    let mut finish_reason = "error".to_string();
     let mut first_token_recorded = false;
     let mut ttft_ms: Option<f64> = None;
     context
@@ -403,12 +430,11 @@ pub async fn collect_chat(
         text.push_str(&part_text);
         reasoning.push_str(&part_reasoning);
         calls.extend(part_calls);
-        if let Some(reason) = event.finish_reason {
-            finish_reason = map_finish_reason(&reason);
+        if event.error.is_some() {
             break;
         }
-        if event.error.is_some() {
-            finish_reason = "error".into();
+        if let Some(reason) = event.finish_reason {
+            finish_reason = map_finish_reason(&reason);
             break;
         }
     }
@@ -595,7 +621,7 @@ pub fn make_parser(
 
 /// Owned decode stream: the tokenizer is leaked once for the process lifetime.
 pub fn owned_decoder(
-    tokenizer: &'static megalm_tokenizer::ModelTokenizer,
+    tokenizer: &'static megainfer_tokenizer::ModelTokenizer,
     skip_special_tokens: bool,
 ) -> ModelDecodeStream<'static> {
     tokenizer.decode_stream(skip_special_tokens)

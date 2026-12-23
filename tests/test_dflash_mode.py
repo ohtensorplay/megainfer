@@ -7,12 +7,12 @@ import sys
 
 import pytest
 
-from megalm.runtime.dflash import (
+from megainfer.runtime.dflash import (
     DFlashDraftSource,
     verify_chain,
     verify_chain_batch,
 )
-from megalm.runtime.speculative import build_draft_source
+from megainfer.runtime.speculative import build_draft_source
 
 
 def test_verify_chain_accepts_full_prefix_and_emits_bonus_target() -> None:
@@ -112,11 +112,11 @@ def test_build_draft_source_returns_dflash_without_importing_on_default() -> Non
     assert source.name == "dflash"
     # Default modes never touch the DFlash module.
     code = (
-        "from megalm.runtime.speculative import build_draft_source;"
+        "from megainfer.runtime.speculative import build_draft_source;"
         "build_draft_source('off', max_ngram_size=4);"
         "build_draft_source('ngram', max_ngram_size=4);"
         "import sys;"
-        "assert 'megalm.runtime.dflash' not in sys.modules;"
+        "assert 'megainfer.runtime.dflash' not in sys.modules;"
         "print('clean')"
     )
     result = subprocess.run(
@@ -130,7 +130,7 @@ def test_build_draft_source_returns_dflash_without_importing_on_default() -> Non
 
 
 def test_engine_config_accepts_dflash_mode() -> None:
-    from megalm.runtime.engine import EngineConfig
+    from megainfer.runtime.engine import EngineConfig
 
     config = EngineConfig(model_path="model", speculative_mode="dflash")
     assert config.speculative_mode == "dflash"

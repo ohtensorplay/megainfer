@@ -9,7 +9,7 @@ import tensorplay.nn.functional as F
 
 pytest.importorskip("triton")
 
-from megalm.kernels.decode_gemv import decode_gemv, gate_up_silu_gemv  # noqa: E402
+from megainfer.kernels.decode_gemv import decode_gemv, gate_up_silu_gemv  # noqa: E402
 
 
 def _close(a, b, atol: float) -> bool:

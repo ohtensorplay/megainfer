@@ -57,7 +57,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/megalm-runtime
+      url: https://pypi.org/p/megainfer-runtime
     permissions:
       # Trusted publishing (OIDC) to PyPI; write access for GitHub Releases.
       id-token: write

@@ -3,8 +3,8 @@ from __future__ import annotations
 import socket
 from types import SimpleNamespace
 
-from megalm.gateway.protocol import FrameType, receive_frame
-from megalm.gateway.worker import ReplicaWorker, WorkerMetrics
+from megainfer.gateway.protocol import FrameType, receive_frame
+from megainfer.gateway.worker import ReplicaWorker, WorkerMetrics
 
 
 def _worker() -> tuple[ReplicaWorker, socket.socket]:

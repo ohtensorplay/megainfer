@@ -6,9 +6,9 @@ import json
 
 import tensorplay as tp
 
-from megalm.contracts.lora import GENERIC_LORA_MODEL_TYPES, LoRAAdapterSpec
-from megalm.loading.lora import load_lora_adapter
-from megalm.runtime.lora import LoRABank, LoRAState
+from megainfer.contracts.lora import GENERIC_LORA_MODEL_TYPES, LoRAAdapterSpec
+from megainfer.loading.lora import load_lora_adapter
+from megainfer.runtime.lora import LoRABank, LoRAState
 
 RANK = 4
 TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]

@@ -1,4 +1,4 @@
-"""Comprehensive MegaLM OXR service-scenario benchmark matrix.
+"""Comprehensive MegaInfer OXR service-scenario benchmark matrix.
 
 Measures single-stream decode at several token counts and aggregate throughput
 under 1/2/4/8 concurrent requests. The counterpart for vLLM is
@@ -7,8 +7,8 @@ under 1/2/4/8 concurrent requests. The counterpart for vLLM is
 Usage::
 
     PYTHONPATH=src:../tensorplay-main python tests/bench_oxr_service_matrix.py \
-        --model "$MEGALM_OXR_MODEL" \
-        --output /tmp/megalm-oxr-native-service.json
+        --model "$MEGAINFER_OXR_MODEL" \
+        --output /tmp/megainfer-oxr-native-service.json
 """
 
 from __future__ import annotations
@@ -48,16 +48,16 @@ def _make_case():
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default=os.environ.get("MEGALM_OXR_MODEL", ""))
+    parser.add_argument("--model", default=os.environ.get("MEGAINFER_OXR_MODEL", ""))
     parser.add_argument("--gpu-util", type=float, default=0.85)
     parser.add_argument(
-        "--output", type=Path, default=Path("/tmp/megalm-oxr-native-service.json")
+        "--output", type=Path, default=Path("/tmp/megainfer-oxr-native-service.json")
     )
     args = parser.parse_args()
 
     import tensorplay as tp
-    from megalm.contracts.request import ImageInput, SamplingParams
-    from megalm.runtime.engine import Engine, EngineConfig
+    from megainfer.contracts.request import ImageInput, SamplingParams
+    from megainfer.runtime.engine import Engine, EngineConfig
 
     image, raw = _make_case()
     image_input = ImageInput(

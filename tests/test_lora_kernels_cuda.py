@@ -8,7 +8,7 @@ import pytest
 
 tensorplay = pytest.importorskip("tensorplay")
 
-from megalm.kernels.lora import lora_add
+from megainfer.kernels.lora import lora_add
 
 pytestmark = pytest.mark.skipif(
     not tensorplay.cuda.is_available(),

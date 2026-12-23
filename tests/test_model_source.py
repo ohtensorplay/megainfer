@@ -8,8 +8,8 @@ from types import ModuleType
 
 import pytest
 
-from megalm import download, model_source
-from megalm.model_source import (
+from megainfer import download, model_source
+from megainfer.model_source import (
     ModelSourceError,
     parse_model_ref,
     resolve_model_ref,

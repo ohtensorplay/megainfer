@@ -1,6 +1,6 @@
 import tensorplay
 
-from megalm.models.qwen2_5_omni.mrope import (
+from megainfer.models.qwen2_5_omni.mrope import (
     build_omni_mrope_positions,
 )
 

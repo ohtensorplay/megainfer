@@ -1,4 +1,4 @@
-"""Measure native MegaLM OXR with the same workload as ``bench_oxr_vllm.py``.
+"""Measure native MegaInfer OXR with the same workload as ``bench_oxr_vllm.py``.
 
 Run with::
 
@@ -46,17 +46,17 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tokens", type=int, default=32)
     parser.add_argument(
-        "--model", default=os.environ.get("MEGALM_OXR_MODEL", "")
+        "--model", default=os.environ.get("MEGAINFER_OXR_MODEL", "")
     )
     parser.add_argument(
-        "--output", type=Path, default=Path("/tmp/megalm-oxr-native-bench.json")
+        "--output", type=Path, default=Path("/tmp/megainfer-oxr-native-bench.json")
     )
     parser.add_argument("--gpu-util", type=float, default=0.85)
     args = parser.parse_args()
 
     import tensorplay as tp
-    from megalm.contracts.request import ImageInput, SamplingParams
-    from megalm.runtime.engine import Engine, EngineConfig
+    from megainfer.contracts.request import ImageInput, SamplingParams
+    from megainfer.runtime.engine import Engine, EngineConfig
 
     image, raw = _make_case()
     image_input = ImageInput(

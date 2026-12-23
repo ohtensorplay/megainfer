@@ -1,9 +1,9 @@
 import pytest
 import tensorplay
 
-from megalm.contracts.request import SamplingParams
-from megalm.kernels.topk_radix import topk_cutoffs
-from megalm.runtime.sampler import Sampler
+from megainfer.contracts.request import SamplingParams
+from megainfer.kernels.topk_radix import topk_cutoffs
+from megainfer.runtime.sampler import Sampler
 
 
 pytestmark = pytest.mark.skipif(

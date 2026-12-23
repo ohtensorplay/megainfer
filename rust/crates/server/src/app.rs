@@ -14,12 +14,13 @@ use axum::routing::{delete, get, post};
 use axum::{body::Bytes, Json, Router};
 use base64::Engine as _;
 use futures::StreamExt;
-use megalm_engine_client::media::{duplicate_fd, seal_memfd};
-use megalm_protocol::{
+use megainfer_engine_client::media::{duplicate_fd, seal_memfd};
+use megainfer_engine_client::EngineClient;
+use megainfer_protocol::{
     EmbeddingSubmission, Inspect, MediaDescriptor, MultimodalSubmission, Submission, SubmitBatch,
     SubmitEmbeddings, SubmitMultimodalBatch,
 };
-use megalm_rs::parser::{JsonFormatValidator, MarkerKind};
+use megainfer_rs::parser::{JsonFormatValidator, MarkerKind};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -134,7 +135,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/router/ready", get(crate::replica_router::router_ready))
         .route("/router/status", get(crate::replica_router::router_status))
-        // In-process stage graph (opt-in via MEGALM_STAGE_TOPOLOGY).
+        // In-process stage graph (opt-in via MEGAINFER_STAGE_TOPOLOGY).
         .route(
             "/stage/submit",
             post(crate::stage_graph::stage_graph_submit),
@@ -166,9 +167,14 @@ fn now() -> i64 {
 }
 
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
+    let kind = if status.is_server_error() {
+        "server_error"
+    } else {
+        "invalid_request_error"
+    };
     (
         status,
-        Json(json!({"error": {"message": message.into(), "type": "invalid_request_error"}})),
+        Json(json!({"error": {"message": message.into(), "type": kind}})),
     )
         .into_response()
 }
@@ -224,7 +230,7 @@ async fn ready(State(state): State<SharedState>) -> Response {
 async fn api_health() -> Response {
     Json(json!({
         "status": "ok",
-        "backend": "megalm",
+        "backend": "megainfer",
         "device_type": "linux",
         "chat_only": true,
     }))
@@ -243,7 +249,7 @@ async fn metrics(State(state): State<SharedState>) -> Response {
         &state.metrics,
     ))
     .unwrap_or_else(|_| "{}".into());
-    let text = megalm_rs::metrics::render_prometheus_metrics(&payload).unwrap_or_default();
+    let text = megainfer_rs::metrics::render_prometheus_metrics(&payload).unwrap_or_default();
     (
         StatusCode::OK,
         [(
@@ -282,8 +288,8 @@ fn with_profiling_metrics(mut snapshot: Value, profiler: &crate::profiling::Prof
 }
 
 /// Fold the always-on proxy / replica telemetry into the same snapshot so the
-/// Prometheus renderer exposes the documented `megalm_proxy_*` and
-/// `megalm_replica_*` series alongside the worker's runtime metrics.
+/// Prometheus renderer exposes the documented `megainfer_proxy_*` and
+/// `megainfer_replica_*` series alongside the worker's runtime metrics.
 fn with_replica_metrics(
     mut snapshot: Value,
     metrics: &crate::replica_metrics::ReplicaMetrics,
@@ -316,7 +322,7 @@ async fn models(State(state): State<SharedState>) -> Response {
             "id": state.served_model_name,
             "object": "model",
             "created": 0,
-            "owned_by": "megalm",
+            "owned_by": "megainfer",
         }],
     }))
     .into_response()
@@ -365,7 +371,7 @@ struct Prepared {
     multimodal: Option<MultimodalPlan>,
 }
 
-fn marker_kinds(tokenizer: &megalm_tokenizer::ModelTokenizer) -> Vec<(u32, MarkerKind)> {
+fn marker_kinds(tokenizer: &megainfer_tokenizer::ModelTokenizer) -> Vec<(u32, MarkerKind)> {
     tokenizer
         .special_token_kinds()
         .into_iter()
@@ -388,7 +394,7 @@ fn in_thinking_from(state: &SharedState, token_ids: &[u32], rendered: &str) -> b
             .keys()
             .copied()
             .collect::<Vec<_>>();
-        megalm_rs::parser::last_reasoning_boundary(token_ids, start_id, end_id, &ids)
+        megainfer_rs::parser::last_reasoning_boundary(token_ids, start_id, end_id, &ids)
             .unwrap_or(false)
     } else {
         rendered.trim_end().ends_with("<think>")
@@ -724,7 +730,7 @@ fn choice_request_id(base: &str, index: usize) -> String {
 }
 
 fn check_results(
-    result: megalm_protocol::SubmitResult,
+    result: megainfer_protocol::SubmitResult,
     fallback: usize,
 ) -> Result<HashMap<String, usize>, Response> {
     let mut prompt_tokens = HashMap::new();
@@ -747,7 +753,7 @@ fn check_results(
 }
 
 async fn submit_choices(
-    state: &SharedState,
+    client: &EngineClient,
     prepared: &Prepared,
     max_new_tokens: u64,
     choices: &[(String, u64)],
@@ -770,8 +776,7 @@ async fn submit_choices(
         target_active_requests: choices.len(),
         submissions,
     };
-    let result = state
-        .client
+    let result = client
         .submit_batch(&batch)
         .await
         .map_err(|err| error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
@@ -782,7 +787,7 @@ async fn submit_choices(
 /// every choice. The worker requires contiguous, non-overlapping ranges and
 /// closes the descriptors after reading them.
 async fn submit_multimodal_choices(
-    state: &SharedState,
+    client: &EngineClient,
     prepared: &Prepared,
     request: &ChatCompletionRequest,
     choices: &[(String, u64)],
@@ -845,8 +850,7 @@ async fn submit_multimodal_choices(
         submissions,
         media: descriptors,
     };
-    let result = state
-        .client
+    let result = client
         .submit_multimodal_batch(&batch, fds)
         .await
         .map_err(|err| error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
@@ -917,21 +921,22 @@ pub(crate) async fn dispatch_chat(
         })
         .collect::<Vec<_>>();
 
-    // Subscribe before submitting so no output frame is lost.
+    // Subscribe and submit on the same worker generation during a rebuild.
+    let client = state.client.current();
     let mut receivers = Vec::with_capacity(choices.len());
     for (_, stream_id) in &choices {
-        receivers.push(state.client.subscribe(*stream_id).await);
+        receivers.push(client.subscribe(*stream_id).await);
     }
     let prompt_tokens = if prepared.multimodal.is_some() {
-        submit_multimodal_choices(&state, &prepared, &request, &choices).await
+        submit_multimodal_choices(&client, &prepared, &request, &choices).await
     } else {
-        submit_choices(&state, &prepared, request.max_new_tokens(), &choices).await
+        submit_choices(&client, &prepared, request.max_new_tokens(), &choices).await
     };
     let prompt_tokens = match prompt_tokens {
         Ok(prompt_tokens) => prompt_tokens,
         Err(response) => {
             for (_, stream_id) in &choices {
-                state.client.unsubscribe(*stream_id).await;
+                client.unsubscribe(*stream_id).await;
             }
             return Err(response);
         }
@@ -965,7 +970,7 @@ pub(crate) async fn dispatch_chat(
                 state.lease_tracker.finish(request_id, true);
             }
             for (_, stream_id) in &choices {
-                state.client.unsubscribe(*stream_id).await;
+                client.unsubscribe(*stream_id).await;
             }
             return Err(response);
         }
@@ -973,22 +978,31 @@ pub(crate) async fn dispatch_chat(
 
     if request.stream {
         let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        for (context, events) in contexts.into_iter().zip(receivers) {
+        for ((context, events), (_, stream_id)) in
+            contexts.into_iter().zip(receivers).zip(choices)
+        {
             let tx = frame_tx.clone();
+            let client = client.clone();
             let decoder = owned_decoder(state.tokenizer, !state.preserve_special_tokens);
-            let tracker = state.lease_tracker.clone();
             let request_id = context.request_id.clone();
+            let tracker = state.lease_tracker.clone();
             tokio::spawn(async move {
                 let stream = chat_stream(context, decoder, events);
                 tokio::pin!(stream);
-                while let Some(bytes) = stream.next().await {
-                    let bytes = bytes.unwrap_or_default();
-                    // Only the outermost stream emits the DONE terminator.
-                    if bytes.as_ref() != b"data: [DONE]\n\n" {
-                        let _ = tx.send(bytes.to_vec());
+                loop {
+                    tokio::select! {
+                        frame = stream.next() => match frame {
+                            Some(Ok(bytes)) if tx.send(bytes.to_vec()).is_ok() => continue,
+                            None => break,
+                            _ => {}
+                        },
+                        _ = tx.closed() => {}
                     }
+                    tracker.finish(&request_id, false);
+                    let _ = client.cancel(&request_id).await;
+                    break;
                 }
-                tracker.finish(&request_id, false);
+                client.unsubscribe(stream_id).await;
             });
         }
         drop(frame_tx);
@@ -1025,10 +1039,19 @@ pub(crate) async fn dispatch_chat(
             }
         }
         for (_, stream_id) in &choices {
-            state.client.unsubscribe(*stream_id).await;
+            client.unsubscribe(*stream_id).await;
+        }
+        if responses
+            .iter()
+            .any(|response| response["choices"][0]["finish_reason"] == "error")
+        {
+            return Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The engine failed to complete generation",
+            ));
         }
         let mut response = merge_collected(responses);
-        response["megalm"] = json!({"dropped_messages": prepared.dropped_messages});
+        response["megainfer"] = json!({"dropped_messages": prepared.dropped_messages});
         Ok(ChatOutcome::Json(response))
     }
 }
@@ -1068,7 +1091,11 @@ async fn chat_completions(
     };
     match dispatch_chat(state, request).await {
         Ok(ChatOutcome::Json(value)) => Json(value).into_response(),
-        Ok(ChatOutcome::Stream(stream)) => Body::from_stream(stream).into_response(),
+        Ok(ChatOutcome::Stream(stream)) => (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(stream),
+        )
+            .into_response(),
         Err(response) => response,
     }
 }
@@ -1132,15 +1159,15 @@ async fn completions(State(state): State<SharedState>, Json(payload): Json<Value
             audio_output: None,
         }],
     };
-    let events = state.client.subscribe(stream_id).await;
-    if let Err(response) = state
-        .client
+    let client = state.client.current();
+    let events = client.subscribe(stream_id).await;
+    if let Err(response) = client
         .submit_batch(&batch)
         .await
         .map_err(|err| error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()))
         .and_then(|result| check_results(result, token_ids.len()))
     {
-        state.client.unsubscribe(stream_id).await;
+        client.unsubscribe(stream_id).await;
         return response;
     }
     let fingerprint = crate::control_plane::fingerprint_token_ids(&token_ids, 16);
@@ -1155,9 +1182,7 @@ async fn completions(State(state): State<SharedState>, Json(payload): Json<Value
             .unwrap_or(false)
             .then_some(token_ids.len());
         let decoder = owned_decoder(state.tokenizer, true);
-        let tracker = state.lease_tracker.clone();
-        let stream_id_done = request_id.clone();
-        let mut inner = Box::pin(completion_stream(
+        let stream = completion_stream(
             request_id,
             state.served_model_name.clone(),
             now(),
@@ -1167,13 +1192,7 @@ async fn completions(State(state): State<SharedState>, Json(payload): Json<Value
             usage_prompt_tokens,
             state.metrics.clone(),
             started,
-        ));
-        let stream = async_stream::stream! {
-            while let Some(bytes) = inner.next().await {
-                yield bytes;
-            }
-            tracker.finish(&stream_id_done, false);
-        };
+        );
         return (
             [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
             Body::from_stream(stream),
@@ -1185,7 +1204,7 @@ async fn completions(State(state): State<SharedState>, Json(payload): Json<Value
     let mut completion_tokens = 0usize;
     let mut first_token_recorded = false;
     let mut ttft_ms: Option<f64> = None;
-    let mut finish_reason = "stop".to_owned();
+    let mut finish_reason = "error".to_owned();
     let mut events = events;
     while let Some(event) = events.recv().await {
         let delta = decoder.push(&event.token_ids);
@@ -1198,12 +1217,11 @@ async fn completions(State(state): State<SharedState>, Json(payload): Json<Value
         }
         text.push_str(&delta);
         completion_tokens += event.token_ids.len();
-        if let Some(reason) = event.finish_reason {
-            finish_reason = crate::stream::map_finish_reason(&reason);
+        if event.error.is_some() {
             break;
         }
-        if event.error.is_some() {
-            finish_reason = "error".into();
+        if let Some(reason) = event.finish_reason {
+            finish_reason = crate::stream::map_finish_reason(&reason);
             break;
         }
     }
@@ -1215,14 +1233,21 @@ async fn completions(State(state): State<SharedState>, Json(payload): Json<Value
     }
     state.metrics.record_e2e_ms(elapsed);
     state.metrics.record_finish_reason(&finish_reason);
-    state.lease_tracker.finish(&request_id, false);
-    state.client.unsubscribe(stream_id).await;
+    let failed = finish_reason == "error";
+    state.lease_tracker.finish(&request_id, failed);
+    client.unsubscribe(stream_id).await;
+    if failed {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The engine failed to complete generation",
+        );
+    }
     let response = json!({
         "id": format!("cmpl-{request_id}"),
         "object": "text_completion",
         "created": now(),
         "model": state.served_model_name,
-        "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "text": text, "finish_reason": finish_reason}],
         "usage": {
             "prompt_tokens": token_ids.len(),
             "completion_tokens": completion_tokens,
@@ -1507,12 +1532,12 @@ mod tests {
             &crate::profiling::Profiler::disabled(),
         );
         let text =
-            megalm_rs::metrics::render_prometheus_metrics(&json!(snapshot).to_string()).unwrap();
-        assert!(text.contains("megalm_profiling_events_recorded 0\n"));
-        assert!(text.contains("megalm_profiling_dropped_writes 0\n"));
-        assert!(text.contains("megalm_profiling_dropped_metadata 0\n"));
+            megainfer_rs::metrics::render_prometheus_metrics(&json!(snapshot).to_string()).unwrap();
+        assert!(text.contains("megainfer_profiling_events_recorded 0\n"));
+        assert!(text.contains("megainfer_profiling_dropped_writes 0\n"));
+        assert!(text.contains("megainfer_profiling_dropped_metadata 0\n"));
         // The original client metrics must survive unchanged.
-        assert!(text.contains("megalm_proxy_admitted_requests 3\n"));
+        assert!(text.contains("megainfer_proxy_admitted_requests 3\n"));
     }
 
     #[test]
@@ -1522,7 +1547,7 @@ mod tests {
         metrics.record_ttft_ms(12.0);
         metrics.record_e2e_ms(30.0);
         metrics.record_finish_reason("stop");
-        let mut stats = megalm_rs::parser::ParserStats::default();
+        let mut stats = megainfer_rs::parser::ParserStats::default();
         stats.pushes = 4;
         stats.bytes = 64;
         metrics.record_parser(&stats);
@@ -1535,23 +1560,23 @@ mod tests {
             &metrics,
         );
         let text =
-            megalm_rs::metrics::render_prometheus_metrics(&json!(snapshot).to_string()).unwrap();
+            megainfer_rs::metrics::render_prometheus_metrics(&json!(snapshot).to_string()).unwrap();
         // Worker metrics survive the fold.
-        assert!(text.contains("megalm_worker_admitted_requests 1\n"));
+        assert!(text.contains("megainfer_worker_admitted_requests 1\n"));
         // Live producers replaced the test-only injected value.
         assert_eq!(
-            text.matches("megalm_proxy_admitted_requests 1\n").count(),
+            text.matches("megainfer_proxy_admitted_requests 1\n").count(),
             1
         );
         assert!(
-            text.contains("megalm_replica_ttft_ms_mean 12.0\n"),
+            text.contains("megainfer_replica_ttft_ms_mean 12.0\n"),
             "{text}"
         );
-        assert!(text.contains("megalm_replica_e2e_ms_mean 30.0\n"), "{text}");
-        assert!(text.contains("megalm_replica_ttft_ms_histogram_count 1\n"));
-        assert!(text.contains("megalm_replica_finish_reasons_stop 1\n"));
-        assert!(text.contains("megalm_replica_parser_pushes 4\n"));
-        assert!(text.contains("megalm_replica_parser_bytes 64\n"));
-        assert!(text.contains("# TYPE megalm_replica_parser_bytes counter\n"));
+        assert!(text.contains("megainfer_replica_e2e_ms_mean 30.0\n"), "{text}");
+        assert!(text.contains("megainfer_replica_ttft_ms_histogram_count 1\n"));
+        assert!(text.contains("megainfer_replica_finish_reasons_stop 1\n"));
+        assert!(text.contains("megainfer_replica_parser_pushes 4\n"));
+        assert!(text.contains("megainfer_replica_parser_bytes 64\n"));
+        assert!(text.contains("# TYPE megainfer_replica_parser_bytes counter\n"));
     }
 }

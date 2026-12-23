@@ -1,7 +1,7 @@
 import tensorplay
 
-from megalm.runtime.cache import KVCacheManager
-from megalm.runtime.hybrid_cache import GDNStateCache
+from megainfer.runtime.cache import KVCacheManager
+from megainfer.runtime.hybrid_cache import GDNStateCache
 
 
 def test_gdn_shadow_state_swaps_without_reassigning_request() -> None:

@@ -13,7 +13,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use megalm_protocol::Inspect;
+use megainfer_protocol::Inspect;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 

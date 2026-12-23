@@ -1,9 +1,15 @@
+import math
 from types import SimpleNamespace
 
 import pytest
 import tensorplay
 
-from megalm.kernels.inkling2 import (
+from megainfer.kernels.fallback import (
+    dequantize_cache_to_dtype,
+    gather_cache_to_dtype,
+    quantize_cache_rows,
+)
+from megainfer.kernels.inkling2 import (
     block_attention_mix,
     l2_clip,
     log_scale_tau,
@@ -11,11 +17,12 @@ from megalm.kernels.inkling2 import (
     residual_sum,
     rms_norm,
 )
-from megalm.kernels.inkling2_depth_residual import depth_residual_mix
-from megalm.kernels.inkling2_head_prep import prepare_inkling2_heads
-from megalm.kernels.inkling2_paged_decode import inkling2_paged_decode
-from megalm.kernels.inkling2_sconv import short_convolution_decode
-from megalm.kernels.quant_fp import (
+from megainfer.kernels.inkling2_depth_residual import depth_residual_mix
+from megainfer.kernels.inkling2_head_prep import prepare_inkling2_heads
+from megainfer.kernels.inkling2_paged_decode import inkling2_paged_decode
+from megainfer.kernels.inkling2_sconv import short_convolution_decode
+from megainfer.kernels.paged_prefill import paged_prefill_attention
+from megainfer.kernels.quant_fp import (
     e2m1_lut,
     encode_nvfp4,
     nvfp4_outer_scale,
@@ -24,10 +31,12 @@ from megalm.kernels.quant_fp import (
     unpack_mxfp8,
     unpack_nvfp4,
 )
-from megalm.models.inkling2.model import Inkling2ForCausalLM
-from megalm.models.inkling2.model import l2_clip as model_l2_clip
-from megalm.models.inkling2.model import rms_norm as model_rms_norm
-from megalm.runtime.batch import BatchPhase, ExecutionBatch
+from megainfer.models.inkling2.model import Inkling2ForCausalLM
+from megainfer.models.inkling2.model import l2_clip as model_l2_clip
+from megainfer.models.inkling2.model import rms_norm as model_rms_norm
+from megainfer.runtime.batch import BatchPhase, ExecutionBatch
+from megainfer.runtime.cache import PagedKVCache
+from megainfer.runtime.kv_quant import KVQuantConfig, KVQuantMode
 
 
 def test_residual_sum_rounds_once_to_first_dtype():
@@ -206,15 +215,17 @@ def test_short_convolution_decode_graph_preserves_request_histories(dtype, use_d
 
 @pytest.mark.skipif(not tensorplay.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    "window,scale,num_pages,kv_heads,lengths_to_test",
+    "window,scale,num_pages,kv_heads,lengths_to_test,cache_mode",
     [
-        (0, 128**-0.5, 4, 2, (27, 52)),
-        (19, 1 / 128, 4, 2, (27, 52)),
-        (0, 128**-0.5, 2048, 8, (8193, 16379, 32761)),
+        (0, 128**-0.5, 4, 2, (27, 52), "bf16"),
+        (19, 1 / 128, 4, 2, (27, 52), "bf16"),
+        (0, 128**-0.5, 2048, 8, (16385, 1, 16384, 32761), "bf16"),
+        (0, 128**-0.5, 6088, 8, (97408, 17), "int4"),
+        (0, 128**-0.5, 1025, 2, (16385,), "int4_rht"),
     ],
 )
 def test_paged_relative_decode_graph_matches_dense_attention(
-    window, scale, num_pages, kv_heads, lengths_to_test
+    window, scale, num_pages, kv_heads, lengths_to_test, cache_mode
 ):
     tensorplay.manual_seed(9)
     options = {"device": "cuda", "dtype": tensorplay.bfloat16}
@@ -225,8 +236,48 @@ def test_paged_relative_decode_graph_matches_dense_attention(
     values = tensorplay.randn_like(keys)
     relative = tensorplay.randn((2, heads, rel_extent), **options)
     sink = tensorplay.randn((2, heads), **options)
-    page_order = tensorplay.arange(num_pages, device=query.device, dtype=tensorplay.int32)
-    tables = tensorplay.stack((page_order.flip((0,)), page_order))
+    sink[:, ::2].fill_(11)
+    quant = None
+    if cache_mode != "bf16":
+        quant = KVQuantConfig(
+            dtype=tensorplay.uint8,
+            mode=KVQuantMode.INT4_PER_TOKEN_HEAD,
+            int4_use_rht=cache_mode == "int4_rht",
+        )
+        cache = PagedKVCache(
+            num_layers=1,
+            num_pages=num_pages,
+            page_size=16,
+            num_kv_heads=kv_heads,
+            head_dim=128,
+            quant=quant,
+            **options,
+        )
+        packed_keys, packed_values = cache.layer(0)
+        slots = tensorplay.arange(num_pages * 16, device=query.device)
+        quantize_cache_rows(
+            keys.reshape(-1, kv_heads, 128),
+            packed_keys,
+            quant,
+            "key",
+            slots,
+            page_size=16,
+        )
+        quantize_cache_rows(
+            values.reshape(-1, kv_heads, 128),
+            packed_values,
+            quant,
+            "value",
+            slots,
+            page_size=16,
+        )
+        keys, values = packed_keys, packed_values
+    page_order = tensorplay.arange(
+        num_pages, device=query.device, dtype=tensorplay.int32
+    )
+    tables = tensorplay.stack(
+        (page_order.flip((0,)), tensorplay.full_like(page_order, -1))
+    )
     length = lengths_to_test[0]
     lengths = tensorplay.tensor([length, 1], device=query.device, dtype=tensorplay.int32)
     positions = tensorplay.tensor([length - 1, 0], device=query.device)
@@ -242,12 +293,13 @@ def test_paged_relative_decode_graph_matches_dense_attention(
     slots = (pages[:, None] * 16 + page_offsets[None, :]).reshape(-1)
     logical = tensorplay.arange(num_pages * 16, device=query.device)
 
-    def dense_cache(cache):
-        dense = cache.reshape(-1, kv_heads, 128).index_select(0, slots)
+    def dense_cache(cache, which):
+        decoded = dequantize_cache_to_dtype(cache, quant, which, query.dtype)
+        dense = decoded.reshape(-1, kv_heads, 128).index_select(0, slots)
         return dense.transpose(0, 1).repeat_interleave(3, dim=0)
 
-    dense_keys = dense_cache(keys)
-    dense_values = dense_cache(values)
+    dense_keys = dense_cache(keys, "key")
+    dense_values = dense_cache(values, "value")
     for length in lengths_to_test:
         lengths[0].fill_(length)
         positions[0].fill_(length - 1)
@@ -267,6 +319,47 @@ def test_paged_relative_decode_graph_matches_dense_attention(
 
         tensorplay.testing.assert_close(result[:1], expected, atol=1e-3, rtol=1e-2)
         assert tensorplay.count_nonzero(result[1]).item() == 0
+
+    last_output = result[0].clone()
+    for tensor in (query, relative, sink, tables, lengths, positions):
+        tensor[1].copy_(tensor[0])
+    active[0].fill_(False)
+    active[1].fill_(True)
+    graph.replay()
+    assert tensorplay.equal(result[1], last_output)
+    assert tensorplay.count_nonzero(result[0]).item() == 0
+
+
+@pytest.mark.skipif(not tensorplay.cuda.is_available(), reason="requires CUDA")
+def test_paged_relative_decode_at_checkpoint_context_limit():
+    length = 1 << 20
+    options = {"device": "cuda", "dtype": tensorplay.bfloat16}
+    # Repeat a physical page to exercise the full logical extent cheaply.
+    keys = tensorplay.zeros((1, 16, 1, 16), **options)
+    values = tensorplay.ones_like(keys)
+    tables = tensorplay.zeros((1, length // 16), device="cuda", dtype=tensorplay.int32)
+    query = tensorplay.zeros((1, 1, 16), **options)
+    relative = tensorplay.zeros((1, 1, 1024), **options)
+    sink = tensorplay.full((1, 1), 14.0, **options)
+    lengths = tensorplay.tensor([length], device="cuda", dtype=tensorplay.int32)
+    positions = tensorplay.tensor([length - 1], device="cuda")
+    active = tensorplay.tensor([True], device="cuda")
+    output = inkling2_paged_decode(
+        query,
+        keys,
+        values,
+        relative,
+        sink,
+        tables,
+        lengths,
+        positions,
+        active,
+        window=0,
+        scale=16**-0.5,
+    )
+    probability = tensorplay.full_like(query, 1 / (length + math.exp(14)))
+    expected = (probability.float() * length).to(query.dtype)
+    assert tensorplay.equal(output, expected)
 
 
 @pytest.mark.skipif(not tensorplay.cuda.is_available(), reason="requires CUDA")
@@ -366,7 +459,8 @@ def test_fused_attention_heads_match_the_rounded_reference(use_tau, dtype):
 
 @pytest.mark.skipif(not tensorplay.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("local", [False, True])
-def test_inkling_prefill_prefix_does_not_read_future_keys(local):
+@pytest.mark.parametrize("int4", [False, True])
+def test_inkling_prefill_prefix_does_not_read_future_keys(local, int4):
     width = 16
     dtype = tensorplay.bfloat16
     device = "cuda"
@@ -421,38 +515,105 @@ def test_inkling_prefill_prefix_does_not_read_future_keys(local):
         sample_indices=positions[2:],
         page_size=2,
     )
-    keys = tensorplay.zeros((2, 2, 1, width), device=device, dtype=dtype)
-    values = tensorplay.zeros_like(keys)
-    cache = SimpleNamespace(layer=lambda _visit: (keys, values))
+    quant = (
+        KVQuantConfig(dtype=tensorplay.uint8, mode=KVQuantMode.INT4_PER_TOKEN_HEAD)
+        if int4
+        else None
+    )
+    cache = PagedKVCache(
+        num_layers=1, num_pages=2, page_size=2, num_kv_heads=1, head_dim=width,
+        device=device, dtype=dtype, quant=quant,
+    )
     hidden = identity[:3].contiguous()
     different_suffix = hidden.clone()
     different_suffix[2].fill_(2)
     reference = Inkling2ForCausalLM._attention(
         model, layer, (hidden,), visit=0, batch=batch, cache=cache, tau=None
     )
-    dense_rows = {}
-    planned = Inkling2ForCausalLM._attention(
-        model,
-        layer,
-        (hidden,),
-        visit=0,
-        batch=batch,
-        cache=cache,
-        tau=None,
-        dense_rows=dense_rows,
-    )
-    assert tensorplay.equal(reference, planned)
-    rows = next(iter(dense_rows.values()))
     changed = Inkling2ForCausalLM._attention(
-        model,
-        layer,
-        (different_suffix,),
-        visit=0,
-        batch=batch,
-        cache=cache,
-        tau=None,
-        dense_rows=dense_rows,
+        model, layer, (different_suffix,), visit=0, batch=batch, cache=cache, tau=None
     )
-    assert next(iter(dense_rows.values())) is rows
     assert tensorplay.equal(reference[:2], changed[:2])
     assert not tensorplay.equal(reference[2], changed[2])
+
+
+@pytest.mark.skipif(not tensorplay.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("window", [0, 33])
+@pytest.mark.parametrize("int4", [False, True])
+def test_inkling_paged_prefill_matches_dense_cached_prefix(window, int4):
+    tensorplay.manual_seed(110)
+    dtype = tensorplay.bfloat16
+    device = "cuda"
+    page_size, kv_heads, heads, dim = 16, 2, 6, 32
+    tables = ((7, 2, 4, 5, 0, 1, 6), (3, -1, -1, -1, -1, -1, -1))
+    lengths, contexts = (21, 3), (85, 0)
+    starts = (0, lengths[0], sum(lengths))
+    positions = tensorplay.tensor(
+        [*range(85, 106), *range(3)], device=device, dtype=tensorplay.int64
+    )
+    q = tensorplay.randn((starts[-1], heads, dim), dtype=dtype, device=device)
+    relative = tensorplay.randn((starts[-1], heads, 11), dtype=dtype, device=device)
+    sink = tensorplay.randn((starts[-1], heads), dtype=dtype, device=device)
+    active = tensorplay.ones(starts[-1], dtype=tensorplay.bool, device=device)
+    active[-1] = False
+    quant = (
+        KVQuantConfig(dtype=tensorplay.uint8, mode=KVQuantMode.INT4_PER_TOKEN_HEAD)
+        if int4
+        else None
+    )
+    cache = PagedKVCache(
+        num_layers=1, num_pages=8, page_size=page_size, num_kv_heads=kv_heads,
+        head_dim=dim, device=device, dtype=dtype, quant=quant,
+    )
+    keys, values = cache.layer(0)
+    slots = tensorplay.arange(8 * page_size, device=device)
+    for data, kind in ((keys, "key"), (values, "value")):
+        rows = tensorplay.randn((slots.numel(), kv_heads, dim), device=device, dtype=dtype)
+        if quant is None:
+            data.reshape(rows.shape).copy_(rows)
+        else:
+            quantize_cache_rows(rows, data, quant, kind, slots, page_size=page_size)
+    scale = dim ** -0.5
+    actual = paged_prefill_attention(
+        q,
+        keys,
+        values,
+        tensorplay.tensor(tables, device=device, dtype=tensorplay.int32),
+        tensorplay.tensor(starts, device=device, dtype=tensorplay.int32),
+        positions,
+        query_lengths=lengths,
+        context_lengths=contexts,
+        page_size=page_size,
+        scale=scale,
+        sliding_window=window,
+        relative_logits=relative,
+        sink=sink,
+        token_active=active,
+    )
+    expected = tensorplay.empty_like(actual)
+    for seq, (length, context) in enumerate(zip(lengths, contexts, strict=True)):
+        start, end = starts[seq:seq + 2]
+        key_pos = tensorplay.arange(length + context, device=device)
+        page_table = tensorplay.tensor(tables[seq], device=device, dtype=tensorplay.int64)
+        physical_slots = page_table[key_pos // page_size] * page_size + key_pos % page_size
+        k = gather_cache_to_dtype(keys, physical_slots, quant, "key", dtype)
+        v = gather_cache_to_dtype(values, physical_slots, quant, "value", dtype)
+        k = k.repeat_interleave(heads // kv_heads, dim=1).transpose(0, 1)
+        v = v.repeat_interleave(heads // kv_heads, dim=1).transpose(0, 1)
+        distance = positions[start:end, None] - key_pos[None, :]
+        index = distance.clamp(0, relative.shape[-1] - 1)
+        bias = tensorplay.gather(relative[start:end], 2, index[:, None, :].expand(-1, heads, -1))
+        bias = tensorplay.where(
+            ((distance >= 0) & (distance < relative.shape[-1]))[:, None, :], bias, 0.0
+        )
+        logits = tensorplay.matmul(q[start:end].transpose(0, 1), k.transpose(1, 2))
+        logits = logits * scale + bias.transpose(0, 1)
+        visible = distance >= 0
+        if window:
+            visible = visible & (distance < window)
+        logits = tensorplay.where(visible[None, :, :], logits, -float("inf"))
+        sink_column = sink[start:end].transpose(0, 1).unsqueeze(-1)
+        probability = tensorplay.softmax(tensorplay.cat((logits.float(), sink_column.float()), -1), -1)
+        expected[start:end] = tensorplay.matmul(probability[..., :-1].to(dtype), v).transpose(0, 1)
+    expected[-1].zero_()
+    tensorplay.testing.assert_close(actual, expected, atol=8e-3, rtol=1e-2)

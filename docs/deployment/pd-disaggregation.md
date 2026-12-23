@@ -1,6 +1,6 @@
 # Prefill/Decode 分离路由
 
-MegaLM 网关支持 vLLM/SGLang 风格的 disaggregated serving 代理路由。网关只负责**请求投放**：先向 prefill 上游发送带 `kv_transfer_params.do_remote_prefill` 的请求，拿到 KV transfer handle，再把它随 `do_remote_decode` 转发给 decode 上游；KV 字节在两个引擎实例之间直传，不经过网关。
+MegaInfer 网关支持 vLLM/SGLang 风格的 disaggregated serving 代理路由。网关只负责**请求投放**：先向 prefill 上游发送带 `kv_transfer_params.do_remote_prefill` 的请求，拿到 KV transfer handle，再把它随 `do_remote_decode` 转发给 decode 上游；KV 字节在两个引擎实例之间直传，不经过网关。
 
 ## 前置条件
 
@@ -9,7 +9,7 @@ MegaLM 网关支持 vLLM/SGLang 风格的 disaggregated serving 代理路由。�
 ## 配置
 
 ```bash
-megalm-server --model /models/Qwen3-8B \
+megainfer-server --model /models/Qwen3-8B \
   --host 0.0.0.0 --port 8000 \
   --pd-prefill-url http://prefill-host:8000 \
   --pd-decode-url  http://decode-host:8000 \

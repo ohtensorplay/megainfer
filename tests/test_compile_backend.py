@@ -7,12 +7,12 @@ import tensorplay as tp
 import tensorplay.nn.functional as F
 from tensorplay import nn
 
-from megalm.runtime.compile_backend import (
+from megainfer.runtime.compile_backend import (
     CompileBackendError,
     CompilePolicy,
     compile_model,
 )
-from megalm.runtime.engine import EngineConfig, EngineError
+from megainfer.runtime.engine import EngineConfig, EngineError
 
 
 class _CudaShaped:

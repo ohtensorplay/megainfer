@@ -26,19 +26,19 @@ from transformers.models.diffusion_gemma.modeling_diffusion_gemma import (  # no
     DiffusionGemmaForBlockDiffusion as HFDiffusionGemma,
 )
 
-from megalm.kernels.ops import KernelPolicy  # noqa: E402
-from megalm.models.diffusiongemma import (  # noqa: E402
+from megainfer.kernels.ops import KernelPolicy  # noqa: E402
+from megainfer.models.diffusiongemma import (  # noqa: E402
     DiffusionGemmaForBlockDiffusion,
 )
-from megalm.models.diffusiongemma.generate import DiffusionGemmaGenerator  # noqa: E402
-from megalm.models.diffusiongemma.sampler import (  # noqa: E402
+from megainfer.models.diffusiongemma.generate import DiffusionGemmaGenerator  # noqa: E402
+from megainfer.models.diffusiongemma.sampler import (  # noqa: E402
     DiffusionSamplingConfig,
     EntropyBoundSampler as NativeEntropyBoundSampler,
 )
 
 
 def _tiny_checkpoint() -> str:
-    env = os.environ.get("MEGALM_TINY_DIFFUSIONGEMMA")
+    env = os.environ.get("MEGAINFER_TINY_DIFFUSIONGEMMA")
     if env:
         return env
     cache = Path.home() / ".cache/huggingface/hub"

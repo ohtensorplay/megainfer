@@ -1,4 +1,4 @@
-"""Fair HTTP-level benchmark: MegaLM vs SGLang on Nanbeige4.2-3B.
+"""Fair HTTP-level benchmark: MegaInfer vs SGLang on Nanbeige4.2-3B.
 
 Streams OpenAI-compatible chat completions from both servers with identical
 prompts, greedy sampling and output budget, and reports TTFT / E2E / decode
@@ -8,7 +8,7 @@ can run from either conda environment.
 Example::
 
     python tests/bench_nanbeige_compare.py \
-        --megalm http://127.0.0.1:8000 --sglang http://127.0.0.1:30000 \
+        --megainfer http://127.0.0.1:8000 --sglang http://127.0.0.1:30000 \
         --concurrency 1,2,4 --max-tokens 64 --trials 3 --out /tmp/opencode/nb_bench.json
 """
 
@@ -131,19 +131,19 @@ def _run_scenario(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--megalm", default="http://127.0.0.1:8000")
+    parser.add_argument("--megainfer", default="http://127.0.0.1:8000")
     parser.add_argument("--sglang", default="http://127.0.0.1:30000")
     parser.add_argument("--concurrency", default="1,2,4")
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--prompt", default=DEFAULT_PROMPT)
     parser.add_argument("--out", default="")
-    parser.add_argument("--only", choices=("megalm", "sglang"), default=None,
+    parser.add_argument("--only", choices=("megainfer", "sglang"), default=None,
                         help="benchmark a single engine (run them one at a time on one GPU)")
     args = parser.parse_args()
 
     levels = [int(value) for value in args.concurrency.split(",") if value.strip()]
-    engines = {"megalm": args.megalm, "sglang": args.sglang}
+    engines = {"megainfer": args.megainfer, "sglang": args.sglang}
     if args.only:
         engines = {args.only: engines[args.only]}
     report: dict[str, object] = {

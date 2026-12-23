@@ -20,7 +20,7 @@ const REQUIRED_SEALS: libc::c_int =
 
 /// Copy `payload` into a sealed anonymous file and return its owned descriptor.
 pub fn seal_memfd(payload: &[u8]) -> Result<OwnedFd> {
-    let name = CString::new("megalm-media").unwrap();
+    let name = CString::new("megainfer-media").unwrap();
     // SAFETY: `name` is NUL-terminated and the syscall takes no owned pointers.
     let raw = unsafe { libc::memfd_create(name.as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
     if raw < 0 {

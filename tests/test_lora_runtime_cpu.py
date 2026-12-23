@@ -12,14 +12,14 @@ import pytest
 tensorplay = pytest.importorskip("tensorplay")
 from tensorplay.serialization import save
 
-from megalm.contracts.lora import (
+from megainfer.contracts.lora import (
     LoRAConfig,
     LoRARequest,
     lora_http_status,
     lora_retryable,
 )
-from megalm.loading.lora import load_lora_adapter
-from megalm.runtime.lora import (
+from megainfer.loading.lora import load_lora_adapter
+from megainfer.runtime.lora import (
     LoRAAdapterNotFound,
     LoRAError,
     LoRAManager,

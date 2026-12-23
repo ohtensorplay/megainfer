@@ -2,45 +2,45 @@ import pytest
 import tensorplay
 import tensorplay.nn.functional as F
 
-from megalm.kernels import fallback
-from megalm.kernels.batch_invariant_linear import batch_invariant_linear
-from megalm.kernels.binding_types import (
+from megainfer.kernels import fallback
+from megainfer.kernels.batch_invariant_linear import batch_invariant_linear
+from megainfer.kernels.binding_types import (
     TENSORPLAY_SDPA_PAGED_PREFILL_BACKEND,
     TRITON_BATCH_INVARIANT_LINEAR_BACKEND,
     TRITON_PAGED_PREFILL_BACKEND,
 )
-from megalm.kernels.bindings import bind_kernel_plan, discover_kernel_plan
-from megalm.kernels.dflash_query import dflash_query_setup_into
-from megalm.kernels.greedy_argmax import greedy_argmax
-from megalm.kernels.gdn import causal_conv_update
-from megalm.kernels.moe_decode import routed_moe_decode
-from megalm.kernels.moe_grouped import routed_moe_grouped_tensorcore
-from megalm.kernels.moe_top1 import moe_top1, moe_top1_from_hidden
-from megalm.kernels.moe_topk import moe_topk_softmax
-from megalm.kernels.paged_decode import paged_decode_attention
-from megalm.kernels.paged_prefill import paged_prefill_attention
-from megalm.kernels.paged_prefill_sdpa import (
+from megainfer.kernels.bindings import bind_kernel_plan, discover_kernel_plan
+from megainfer.kernels.dflash_query import dflash_query_setup_into
+from megainfer.kernels.greedy_argmax import greedy_argmax
+from megainfer.kernels.gdn import causal_conv_update
+from megainfer.kernels.moe_decode import routed_moe_decode
+from megainfer.kernels.moe_grouped import routed_moe_grouped_tensorcore
+from megainfer.kernels.moe_top1 import moe_top1, moe_top1_from_hidden
+from megainfer.kernels.moe_topk import moe_topk_softmax
+from megainfer.kernels.paged_decode import paged_decode_attention
+from megainfer.kernels.paged_prefill import paged_prefill_attention
+from megainfer.kernels.paged_prefill_sdpa import (
     paged_prefill_attention as sdpa_paged_prefill_attention,
 )
-from megalm.kernels.rms_norm import (
+from megainfer.kernels.rms_norm import (
     fused_add_offset_rms_norm,
     fused_add_rms_norm,
     offset_rms_norm,
     rms_norm,
 )
-from megalm.kernels.rotary_cache import (
+from megainfer.kernels.rotary_cache import (
     fused_qkv_norm_rope_cache_write,
     rope_and_cache_write,
 )
-from megalm.kernels.silu_mul import silu_and_mul
-from megalm.kernels.speculative_reference import (
+from megainfer.kernels.silu_mul import silu_and_mul
+from megainfer.kernels.speculative_reference import (
     dflash_query_setup_into as dflash_query_setup_reference,
 )
-from megalm.kernels.speculative_reference import (
+from megainfer.kernels.speculative_reference import (
     greedy_chain_verify_into as greedy_chain_verify_reference,
 )
-from megalm.kernels.speculative_verify import greedy_chain_verify_into
-from megalm.kernels.ops import (
+from megainfer.kernels.speculative_verify import greedy_chain_verify_into
+from megainfer.kernels.ops import (
     GroupedMoEWorkspace,
     KernelPolicy,
     routed_moe_tensorcore,
@@ -1278,11 +1278,11 @@ def test_grouped_int4_moe_matches_per_expert_reference() -> None:
     mismatch shows up as a large per-route error.
     """
 
-    from megalm.kernels.moe_grouped_int4 import (
+    from megainfer.kernels.moe_grouped_int4 import (
         pack_int4_expert_rowmajor,
         routed_moe_grouped_int4,
     )
-    from megalm.kernels.quant_fp import int4_weight_mm, pack_int4_weight
+    from megainfer.kernels.quant_fp import int4_weight_mm, pack_int4_weight
 
     device = "cuda"
     num_experts, tokens, top = 4, 5, 2
@@ -1382,7 +1382,7 @@ def test_int4_gemm_split_k_covers_multiple_row_tiles() -> None:
     (slice, tile) pairs - the old path returned garbage or faulted here.
     """
 
-    from megalm.kernels import int4_gemm
+    from megainfer.kernels import int4_gemm
 
     tensorplay.manual_seed(0)
     group = 32
@@ -1437,7 +1437,7 @@ def test_int4_gemm_bf16_dequant_matches_fp32_dequant() -> None:
     form: (code - 8) is exact in bf16 and code * scale needs at most 12 mantissa
     bits, so both round to bf16 exactly once."""
 
-    from megalm.kernels import int4_gemm
+    from megainfer.kernels import int4_gemm
 
     tensorplay.manual_seed(1)
     group = 32

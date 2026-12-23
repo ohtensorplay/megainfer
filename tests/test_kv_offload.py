@@ -4,10 +4,10 @@ from pathlib import Path
 import pytest
 import tensorplay
 
-from megalm.contracts.request import InferenceRequest, SamplingParams
-from megalm.runtime.cache import KVCacheManager, PagedKVCache
-from megalm.runtime.engine import EngineConfig
-from megalm.runtime.kv_offload import (
+from megainfer.contracts.request import InferenceRequest, SamplingParams
+from megainfer.runtime.cache import KVCacheManager, PagedKVCache
+from megainfer.runtime.engine import EngineConfig
+from megainfer.runtime.kv_offload import (
     CopyTask,
     DiskKVTier,
     HostKVTier,
@@ -15,12 +15,12 @@ from megalm.runtime.kv_offload import (
     TensorCopier,
     TieredKVOffload,
 )
-from megalm.runtime.radix_cache import RadixKey
-from megalm.runtime.scheduler import ContinuousBatchScheduler
+from megainfer.runtime.radix_cache import RadixKey
+from megainfer.runtime.scheduler import ContinuousBatchScheduler
 
 PAGE = 4
 TOKENS = tuple(range(8))
-IDENTITY = "megalm-kv-test"
+IDENTITY = "megainfer-kv-test"
 
 
 def _identity_digest() -> bytes:

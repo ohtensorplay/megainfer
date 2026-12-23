@@ -1,4 +1,4 @@
-# OXR-1.0：MegaLM vs vLLM
+# OXR-1.0：MegaInfer vs vLLM
 
 配置：
 

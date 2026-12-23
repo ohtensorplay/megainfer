@@ -6,11 +6,11 @@ Start the official service first (from the OXR checkout)::
 
 Or just the model server::
 
-    MODEL_PATH="$MEGALM_OXR_MODEL" \
+    MODEL_PATH="$MEGAINFER_OXR_MODEL" \
       python services/oxr/run_vllm_local.py serve \
-      "$MEGALM_OXR_MODEL" \
+      "$MEGAINFER_OXR_MODEL" \
       --trust-remote-code --served-model-name oxr \
-      --chat-template "$MEGALM_OXR_MODEL/chat_template.jinja" \
+      --chat-template "$MEGAINFER_OXR_MODEL/chat_template.jinja" \
       --dtype bfloat16 --max-model-len 16384 \
       --attention-config '{"backend":"TRITON_ATTN"}' \
       --gpu-memory-utilization 0.70 --max-num-seqs 16 \
@@ -56,7 +56,7 @@ def main() -> None:
     parser.add_argument("--url", default="http://127.0.0.1:8080/v1/chat/completions")
     parser.add_argument("--model", default="oxr")
     parser.add_argument(
-        "--output", type=Path, default=Path("/tmp/megalm-oxr-vllm-bench.json")
+        "--output", type=Path, default=Path("/tmp/megainfer-oxr-vllm-bench.json")
     )
     args = parser.parse_args()
 

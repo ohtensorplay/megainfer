@@ -6,13 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from megalm.adapters.oxr import (
+from megainfer.adapters.oxr import (
     load_oxr_model_spec,
     oxr_model_spec_from_config,
 )
-from megalm.contracts.model import ModelContractError, PositionKind, StateKind
-from megalm.models.oxr.config import OXRConfig
-from megalm.runtime.tokenizer import ModelTokenizer
+from megainfer.contracts.model import ModelContractError, PositionKind, StateKind
+from megainfer.models.oxr.config import OXRConfig
+from megainfer.runtime.tokenizer import ModelTokenizer
 from synthetic_fixtures import OXR_CONFIG, write_json
 
 

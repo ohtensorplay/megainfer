@@ -12,7 +12,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Router;
 use clap::Parser;
-use megalm_bench::{run_serve, Cli, Command};
+use megainfer_bench::{run_serve, Cli, Command};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
@@ -63,7 +63,7 @@ fn temp_dir() -> std::path::PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("megalm-bench-it-{nanos}"));
+    let dir = std::env::temp_dir().join(format!("megainfer-bench-it-{nanos}"));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -75,7 +75,7 @@ fn args(
     no_usage: bool,
 ) -> Command {
     let mut raw = vec![
-        "megalm-bench".to_owned(),
+        "megainfer-bench".to_owned(),
         "serve".to_owned(),
         "--base-url".to_owned(),
         base_url.to_owned(),
@@ -166,7 +166,7 @@ async fn greedy_output_verification_compares_engines() -> Result<()> {
     let dir = temp_dir();
     let output = dir.join("verify.json");
     let Command::Serve(serve) = Cli::parse_from([
-        "megalm-bench",
+        "megainfer-bench",
         "serve",
         "--engine",
         &format!("a={url}"),

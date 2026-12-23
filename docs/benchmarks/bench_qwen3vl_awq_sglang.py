@@ -1,4 +1,4 @@
-"""SGLang baseline for Qwen3-VL-8B AWQ int4, same protocol as the MegaLM run.
+"""SGLang baseline for Qwen3-VL-8B AWQ int4, same protocol as the MegaInfer run.
 
 Needs an environment where ``sglang`` imports (here: the ``llm`` conda env).
 The prompt, batch sizes, greedy settings and timing rule match
@@ -18,7 +18,7 @@ import time
 import sglang as sgl
 from transformers import AutoTokenizer
 
-DEFAULT_MODEL = os.environ.get("MEGALM_QWEN3VL_MODEL", "")
+DEFAULT_MODEL = os.environ.get("MEGAINFER_QWEN3VL_MODEL", "")
 PARA = (
     "The history of computing is a history of abstraction. Each generation of "
     "engineers hides the previous generation's complexity behind a new interface, "

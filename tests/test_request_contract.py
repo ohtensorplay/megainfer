@@ -2,7 +2,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from megalm.contracts.request import (
+from megainfer.contracts.request import (
     AudioOutputOptions,
     EngineError,
     EventKind,
@@ -184,7 +184,7 @@ def test_sampling_rejects_non_finite_or_ambiguous_values(
 def test_frequency_and_presence_penalties_apply_on_cpu_path() -> None:
     import tensorplay
 
-    from megalm.runtime.sampler import Sampler
+    from megainfer.runtime.sampler import Sampler
 
     sampler = Sampler(use_triton=False)
     logits = tensorplay.tensor([[0.0, 0.0, 0.0, 0.0]])

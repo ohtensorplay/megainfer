@@ -185,7 +185,7 @@ fn tool_version() -> String {
         }
         _ => "unknown".to_owned(),
     };
-    format!("megalm-bench {} / {rustc}", env!("CARGO_PKG_VERSION"))
+    format!("megainfer-bench {} / {rustc}", env!("CARGO_PKG_VERSION"))
 }
 
 pub fn collect(

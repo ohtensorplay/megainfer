@@ -5,7 +5,7 @@
 ## 1. 使用
 
 ```bash
-megalm-server --model ./model --served-model-name megalm \
+megainfer-server --model ./model --served-model-name megainfer \
   --enable-lora --lora-path /adapters/sql --lora-path /adapters/style \
   --max-lora-rank 16 --max-loras 4
 ```
@@ -13,7 +13,7 @@ megalm-server --model ./model --served-model-name megalm \
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"megalm","messages":[{"role":"user","content":"..."}],
+  -d '{"model":"megainfer","messages":[{"role":"user","content":"..."}],
        "lora_request":{"lora_name":"sql","lora_int_id":1}}'
 ```
 

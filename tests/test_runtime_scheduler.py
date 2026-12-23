@@ -3,19 +3,19 @@ import time
 import pytest
 import tensorplay
 
-from megalm.contracts.request import (
+from megainfer.contracts.request import (
     EventKind,
     FinishReason,
     InferenceRequest,
     SamplingParams,
 )
-from megalm.runtime.batch import BatchContractError, BatchPhase, ExecutionBatch
-from megalm.runtime.cache import KVCacheManager, PagedKVCache
-from megalm.runtime.scheduler import (
+from megainfer.runtime.batch import BatchContractError, BatchPhase, ExecutionBatch
+from megainfer.runtime.cache import KVCacheManager, PagedKVCache
+from megainfer.runtime.scheduler import (
     ContinuousBatchScheduler,
     SchedulerOverloaded,
 )
-from megalm.runtime.speculative import prompt_lookup_draft
+from megainfer.runtime.speculative import prompt_lookup_draft
 
 
 def _request(

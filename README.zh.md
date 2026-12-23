@@ -1,10 +1,10 @@
 <div align="center">
-  <img src="brand/assets/github-banner-1280x320.png" alt="MegaLM — Inference in motion. 基于 TensorPlay 的推理引擎" width="1000">
+  <img src="brand/assets/github-banner-1280x320.png" alt="MegaInfer — Inference in motion. 基于 TensorPlay 的推理引擎" width="1000">
 
-  <p><strong>基于 <a href="https://github.com/lexing-2026/TensorPlay">TensorPlay</a> 构建的高性能大模型推理引擎</strong></p>
+  <p><strong>基于 <a href="https://github.com/bluemoon-o2/TensorPlay">TensorPlay</a> 构建的高性能大模型推理引擎</strong></p>
 
   <p>
-    <a href="#关于-megalm">关于</a> ·
+    <a href="#关于-megainfer">关于</a> ·
     <a href="#-动态">动态</a> ·
     <a href="#-基于-tensorplay">技术基石</a> ·
     <a href="#-核心能力">核心能力</a> ·
@@ -22,9 +22,9 @@
     <img src="https://img.shields.io/badge/python-%E2%89%A53.12-23347A?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+">
     <img src="https://img.shields.io/badge/platform-Linux-23347A?style=flat-square" alt="Linux">
     <img src="https://img.shields.io/badge/CUDA-Ampere%2B-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="NVIDIA Ampere+">
-    <a href="https://github.com/ohtensorplay/megalm/stargazers"><img src="https://img.shields.io/github/stars/ohtensorplay/megalm?style=flat-square&label=stars" alt="stars"></a>
-    <a href="https://github.com/ohtensorplay/megalm/actions/workflows/lint.yml"><img src="https://github.com/ohtensorplay/megalm/actions/workflows/lint.yml/badge.svg" alt="Lint"></a>
-    <a href="https://github.com/ohtensorplay/megalm/actions/workflows/test.yml"><img src="https://github.com/ohtensorplay/megalm/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
+    <a href="https://github.com/ohtensorplay/megainfer/stargazers"><img src="https://img.shields.io/github/stars/ohtensorplay/megainfer?style=flat-square&label=stars" alt="stars"></a>
+    <a href="https://github.com/ohtensorplay/megainfer/actions/workflows/lint.yml"><img src="https://github.com/ohtensorplay/megainfer/actions/workflows/lint.yml/badge.svg" alt="Lint"></a>
+    <a href="https://github.com/ohtensorplay/megainfer/actions/workflows/test.yml"><img src="https://github.com/ohtensorplay/megainfer/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-23347A?style=flat-square" alt="License: Apache-2.0"></a>
   </p>
 </div>
@@ -33,21 +33,21 @@
 
 ## 📰 动态
 
-- **[2026/11] 原生适配 Nanbeige4.2-3B** — 该模型是 22 层 dense RoPE/GQA 解码器整栈复用 2 次的循环架构（3B 非嵌入参数）。MegaLM 复用 Llama 系列张量热路径与权重加载器，新增循环调度与逐 loop 独立 KV 缓存；权重下载走官方 Hub SDK。\[[模型](https://huggingface.co/Nanbeige/Nanbeige4.2-3B)\] \[[用法](docs/models/nanbeige.md)\]
-- **[2026/11] 原生支持 Inkling-2** — MegaLM 现已端到端运行 `thinkingmachines/Inkling-2-Mini`：26.4B 总参数 / 3.4B 激活的循环架构模型，具备 24 层混合 local/global 注意力、48 次 loop 执行，以及 NVFP4/MXFP8 专家权重常驻解码；热路径不依赖 Transformers。\[[模型](https://huggingface.co/thinkingmachines/Inkling-2-Mini)\] \[[官方博客](https://thinkingmachines.ai/news/inkling-2-mini/)\]
+- **[2026/11] 原生适配 Nanbeige4.2-3B** — 该模型是 22 层 dense RoPE/GQA 解码器整栈复用 2 次的循环架构（3B 非嵌入参数）。MegaInfer 复用 Llama 系列张量热路径与权重加载器，新增循环调度与逐 loop 独立 KV 缓存；权重下载走官方 Hub SDK。\[[模型](https://huggingface.co/Nanbeige/Nanbeige4.2-3B)\] \[[用法](docs/models/nanbeige.md)\]
+- **[2026/11] 原生支持 Inkling-2** — MegaInfer 现已端到端运行 `thinkingmachines/Inkling-2-Mini`：26.4B 总参数 / 3.4B 激活的循环架构模型，具备 24 层混合 local/global 注意力、48 次 loop 执行，以及 NVFP4/MXFP8 专家权重常驻解码；热路径不依赖 Transformers。\[[模型](https://huggingface.co/thinkingmachines/Inkling-2-Mini)\] \[[官方博客](https://thinkingmachines.ai/news/inkling-2-mini/)\]
 - **[2026/11] 原生适配 OXR-1.0 视觉语言模型** — LLM 与视觉塔均在 TensorPlay 热路径执行，支持图像占位符展开与完整的视觉缓存语义。\[[模型](https://huggingface.co/SoMarkAI/OXR-1.0)\] \[[GitHub](https://github.com/SoMarkAI/OXR)\]
-- **[2026/11] 正面对比结果** — 单卡 RTX 3090 上，原生 MegaLM 在四个服务场景中领先官方 vLLM 0.25，并在全部 18 个吞吐/延迟点上领先 llama.cpp，贪心输出完全一致。\[[对比 vLLM](docs/benchmarks/oxr_vllm_comparison.png)\] \[[对比 llama.cpp](docs/benchmarks/llamacpp_comparison.png)\]
+- **[2026/11] 正面对比结果** — 单卡 RTX 3090 上，原生 MegaInfer 在四个服务场景中领先官方 vLLM 0.25，并在全部 18 个吞吐/延迟点上领先 llama.cpp，贪心输出完全一致。\[[对比 vLLM](docs/benchmarks/oxr_vllm_comparison.png)\] \[[对比 llama.cpp](docs/benchmarks/llamacpp_comparison.png)\]
 - **[2026/11] 适配面壁智能 MiniCPM5** — MiniCPM5-1B/2B 通过原生 Llama 系列热路径运行，支持显式声明的解耦 `head_dim`；新增 `minicpm5` 解析器处理该系列的 `<function name=...><param name=...>` XML 工具调用。\[[模型](https://www.modelscope.cn/models/OpenBMB/MiniCPM5-1B)\]
 - **[2026/11] 适配面壁智能 MiniCPM4-0.5B** — MiniCPM4 走 `minicpm` 模型家族路径，原生支持 LongRoPE 短/长因子插值、`scale_emb` / `scale_depth` / `dim_model_base` 缩放，并用共享的 embedding/lm_head 权重加载。贪心输出已与官方实现逐 token 对齐。\[[模型](https://www.modelscope.cn/models/OpenBMB/MiniCPM4-0.5B)\]
 - **[2026/11] 原生适配 LiquidAI LFM3-1.7B** — 支持 24 层三混合架构（13 个门控短卷积、5 个滑窗注意力、6 个全局注意力）；实现了 QK-RMSNorm、逐头 sigmoid 门控、sandwich norm 与卷积状态管理，并复用 paged KV 缓存。\[[模型](https://huggingface.co/LiquidAI/LFM3-1.7B)\]
 
 ---
 
-## 关于 MegaLM
+## 关于 MegaInfer
 
-MegaLM 是 **TensorPlay 生态**中的大模型推理与服务引擎，面向 Qwen3 / Qwen3.5 等主流模型，专为低延迟、高吞吐的线上服务场景设计。
+MegaInfer 是 **TensorPlay 生态**中的大模型推理与服务引擎，面向 Qwen3 / Qwen3.5 等主流模型，专为低延迟、高吞吐的线上服务场景设计。
 
-如果说 [TensorPlay](https://github.com/lexing-2026/TensorPlay) 提供了张量、算子与内核的底层基石，那么 MegaLM 就是建立在这块基石之上的**推理与服务层**：将 TensorPlay 的张量运行时与内核体系用于大模型推理，提供完整的模型能力、调度策略与服务协议。
+如果说 [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) 提供了张量、算子与内核的底层基石，那么 MegaInfer 就是建立在这块基石之上的**推理与服务层**：将 TensorPlay 的张量运行时与内核体系用于大模型推理，提供完整的模型能力、调度策略与服务协议。
 
 - ⚡ **快**：自研融合算子与连续批处理，单请求与高并发场景均具备竞争力。
 - 🪶 **轻**：热路径不依赖 Transformers，权重流式装载，启动更轻。
@@ -60,21 +60,21 @@ MegaLM 是 **TensorPlay 生态**中的大模型推理与服务引擎，面向 Qw
 
 ## 🧱 基于 TensorPlay
 
-MegaLM 与 TensorPlay 是一套自上而下的技术栈：
+MegaInfer 与 TensorPlay 是一套自上而下的技术栈：
 
 | 层次 | 项目 | 职责 |
 | --- | --- | --- |
-| **推理与服务层** | **MegaLM** | 模型执行、连续批处理、KV 缓存、采样、服务网关与协议 |
-| **张量与内核基石** | [TensorPlay](https://github.com/lexing-2026/TensorPlay) | 张量运行时、算子分发、内核体系、序列化与设备抽象 |
-| **编译后端**（可选） | [tensorplay-tensorrt](https://github.com/lexing-2026/tensorplay-tensorrt) 等 | 为 TensorPlay 提供编译与后端加速能力 |
+| **推理与服务层** | **MegaInfer** | 模型执行、连续批处理、KV 缓存、采样、服务网关与协议 |
+| **张量与内核基石** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | 张量运行时、算子分发、内核体系、序列化与设备抽象 |
+| **编译后端**（可选） | [tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt) 等 | 为 TensorPlay 提供编译与后端加速能力 |
 
-![MegaLM 系统架构](docs/assets/architecture.png)
+![MegaInfer 系统架构](docs/assets/architecture.png)
 
-MegaLM 的计算内核与权重装载均基于 TensorPlay 构建——从张量运算、算子分发到 checkpoint 的序列化读取，整个执行栈共享同一套底层语义。这意味着：
+MegaInfer 的计算内核与权重装载均基于 TensorPlay 构建——从张量运算、算子分发到 checkpoint 的序列化读取，整个执行栈共享同一套底层语义。这意味着：
 
 - **一套基石，多种用途**：同一份 TensorPlay 能力既服务于框架学习，也服务于生产推理。
 - **端到端可控**：从底层内核到上层服务协议由同一生态贯通，减少异构依赖。
-- **可扩展**：TensorPlay 的后端与硬件生态可持续为 MegaLM 带来新的加速可能。
+- **可扩展**：TensorPlay 的后端与硬件生态可持续为 MegaInfer 带来新的加速可能。
 
 ---
 
@@ -133,21 +133,21 @@ python -m pip install -e '.[hub]'
 ```
 
 > **Docker 方式：** 构建时通过
-> `docker build --build-arg PIP_EXTRA_INDEX_URL=https://download.tensorplay.cn/simple -t megalm:local .`
+> `docker build --build-arg PIP_EXTRA_INDEX_URL=https://download.tensorplay.cn/simple -t megainfer:local .`
 > 指定 TensorPlay 软件源，运行时用
-> `docker run --gpus all -p 8000:8000 -v /path/to/models:/models:ro megalm:local /models/<model> --host 0.0.0.0`。
+> `docker run --gpus all -p 8000:8000 -v /path/to/models:/models:ro megainfer:local /models/<model> --host 0.0.0.0`。
 > 详见 [Docker 部署](docs/deployment/docker.md)。
 
 ### 3. 离线推理
 
 ```bash
-python -m megalm \
+python -m megainfer \
   --model <your-model> \
   --prompt "你好，请用一句话介绍你自己。" \
   --max-new-tokens 16
 
 # 也可以直接给 Hub 仓库 ID（官方 SDK 下载，结果落到本地 checkpoint 目录）
-python -m megalm --model Qwen/Qwen3-8B --source hf --prompt "你好"
+python -m megainfer --model Qwen/Qwen3-8B --source hf --prompt "你好"
 # mega://models/<ns>/<repo>、hf:<ns>/<repo>、ms:<ns>/<repo> 同样可用
 ```
 
@@ -156,7 +156,7 @@ python -m megalm --model Qwen/Qwen3-8B --source hf --prompt "你好"
 ### 4. 启动 API 服务
 
 ```bash
-megalm-server --model <your-model> \
+megainfer-server --model <your-model> \
   --served-model-name <model-name> \
   --host 127.0.0.1 \
   --port 8000
@@ -209,7 +209,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ## 📊 性能表现
 
-### 原生 MegaLM vs 官方 vLLM 0.25
+### 原生 MegaInfer vs 官方 vLLM 0.25
 
 测试配置：
 
@@ -219,15 +219,15 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 - 基线：官方 vLLM 0.25
 - 负载：输出长度 16 / 32 / 64 / 128 下的 Decode 吞吐与端到端延迟；首 token 延迟；并发 1 / 2 / 4 / 8 下的聚合吞吐
 
-![OXR-1.0 服务：原生 MegaLM 对比官方 vLLM 0.25](docs/benchmarks/oxr_vllm_comparison.png)
+![OXR-1.0 服务：原生 MegaInfer 对比官方 vLLM 0.25](docs/benchmarks/oxr_vllm_comparison.png)
 
 完整配置见 [`docs/benchmarks/oxr_vllm_comparison.pdf`](docs/benchmarks/oxr_vllm_comparison.pdf)。
 
-### MegaLM vs llama.cpp — 同卡、同 GGUF、同启动参数
+### MegaInfer vs llama.cpp — 同卡、同 GGUF、同启动参数
 
-单卡 RTX 3090 上的一次交错测量：llama.cpp 在 MegaLM 前后各测一次，用来夹住 GPU 降频漂移；每个测量点是预热时钟后 5 次试验的中位数。同样的 484 token prompt、96 个贪心输出 token，`--parallel 4` / `--max-num-seqs 4`。
+单卡 RTX 3090 上的一次交错测量：llama.cpp 在 MegaInfer 前后各测一次，用来夹住 GPU 降频漂移；每个测量点是预热时钟后 5 次试验的中位数。同样的 484 token prompt、96 个贪心输出 token，`--parallel 4` / `--max-num-seqs 4`。
 
-![单卡 RTX 3090 上 MegaLM 对比 llama.cpp](docs/benchmarks/llamacpp_comparison.png)
+![单卡 RTX 3090 上 MegaInfer 对比 llama.cpp](docs/benchmarks/llamacpp_comparison.png)
 
 **吞吐 — tok/s（越高越好）**
 
@@ -245,7 +245,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | E2E p95 | 冷启动 | 2.13 → **1.81**（−15%） | 2.86 → **2.76**（−4%） | 4.56 → **4.05**（−11%） |
 | E2E p95 | 共享前缀 | 1.82 → **1.62**（−11%） | 2.41 → **2.34**（−3%） | 3.31 → **2.88**（−13%） |
 
-18 个测量点全部为 MegaLM 占优。最窄的是冷启动并发 2：两个 prompt 各 484 token，512 token 的步预算一次只放得下一个 prompt，两个 prefill 无法同批——llama.cpp 处境相同，剩下的差距在每步固定开销而非缓存。
+18 个测量点全部为 MegaInfer 占优。最窄的是冷启动并发 2：两个 prompt 各 484 token，512 token 的步预算一次只放得下一个 prompt，两个 prefill 无法同批——llama.cpp 处境相同，剩下的差距在每步固定开销而非缓存。
 
 ![纯命中路径](docs/benchmarks/llamacpp_prefix_hit.png)
 
@@ -254,8 +254,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 <details>
 <summary><b>测试条件与说明</b></summary>
 
-- 模型：Inkling-2-Mini（int4 MoE，128 专家、top-8、24 层 × 2 pass），1 × RTX 3090。llama.cpp：`-c 4096 --parallel 4 --flash-attn on`，贪心（`temperature 0`、`ignore_eos`）。MegaLM：`--dtype bfloat16 --max-model-len 4096 --max-cache-tokens 4096 --max-num-seqs 4 --max-num-batched-tokens 512 --prefill-chunk-size 512 --mixed-prefill-chunk-size 512 --cuda-graph-batches 1,2,4 --replica-mode process`。冷启动数据来自真正以 `--no-prefix-cache` 启动的服务，而不是"缓存能力开着但恰好未命中"的服务。
-- 前缀复用是**实测**而非假设：llama.cpp 报告 96.9% 的 prompt token 命中缓存（`timings.cache_n`）；MegaLM 由引擎计数器报告 95.9%（464/484）——1 个百分点差异来自页粒度：MegaLM 只发布完整的 16-token 页，llama.cpp 可复用末尾不满一页的部分。
+- 模型：Inkling-2-Mini（int4 MoE，128 专家、top-8、24 层 × 2 pass），1 × RTX 3090。llama.cpp：`-c 4096 --parallel 4 --flash-attn on`，贪心（`temperature 0`、`ignore_eos`）。MegaInfer：`--dtype bfloat16 --max-model-len 4096 --max-cache-tokens 4096 --max-num-seqs 4 --max-num-batched-tokens 512 --prefill-chunk-size 512 --mixed-prefill-chunk-size 512 --cuda-graph-batches 1,2,4 --replica-mode process`。冷启动数据来自真正以 `--no-prefix-cache` 启动的服务，而不是"缓存能力开着但恰好未命中"的服务。
+- 前缀复用是**实测**而非假设：llama.cpp 报告 96.9% 的 prompt token 命中缓存（`timings.cache_n`）；MegaInfer 由引擎计数器报告 95.9%（464/484）——1 个百分点差异来自页粒度：MegaInfer 只发布完整的 16-token 页，llama.cpp 可复用末尾不满一页的部分。
 - 贪心输出在"完整 prefill"与"缓存命中"之间逐 token 一致：恢复的短卷积状态产出完全相同的 token（`parity miss==hit`），而不只是相近的分布。
 - 以上为单卡单次测量，只描述这组参数和这个负载，不应视为通用结论。图表直接由该次运行的 JSON 产物渲染，测量脚本与该产物一并保留。
 
@@ -269,7 +269,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 - [架构](docs/design/architecture.md) · [调度器](docs/design/scheduler.md) · [KV Cache](docs/design/kv-cache.md) · [ExecutionPlan](docs/design/execution-plan.md)
 - [多 LoRA](docs/design/lora.md) · [结构化输出](docs/design/structured-output.md) · [可观测性](docs/design/observability.md)
 - [基准](docs/benchmarks/README.md)：[统一 serving 基准工具](docs/benchmarks/serving.md) · [对比 vLLM](docs/benchmarks/oxr-vllm.md) · [对比 llama.cpp](docs/benchmarks/llamacpp.md)
-- [TensorPlay 官方网站](https://tensorplay.cn) · [TensorPlay 源码](https://github.com/lexing-2026/TensorPlay) · [社区论坛](https://forum.tensorplay.org)
+- [TensorPlay 官方网站](https://tensorplay.cn) · [TensorPlay 源码](https://github.com/bluemoon-o2/TensorPlay) · [社区论坛](https://forum.tensorplay.org)
 - [MEGA Hub](https://mega.tensorplay.cn) · [ohtensorplay 组织](https://github.com/ohtensorplay)
 
 ---
@@ -278,10 +278,10 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 - [贡献指南](CONTRIBUTING.md)：开发环境、检查项与 PR 流程。
 - [行为准则](CODE_OF_CONDUCT.md) · [安全策略](SECURITY.md) · [变更记录](CHANGELOG.md)
-- MegaLM 采用 [Apache License 2.0](LICENSE) 发布。
+- MegaInfer 采用 [Apache License 2.0](LICENSE) 发布。
 
 ---
 
 <div align="center">
-  <p>MegaLM 是 TensorPlay 生态的一部分。如果对你有帮助，欢迎 Star 与反馈。</p>
+  <p>MegaInfer 是 TensorPlay 生态的一部分。如果对你有帮助，欢迎 Star 与反馈。</p>
 </div>

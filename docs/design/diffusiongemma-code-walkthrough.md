@@ -33,7 +33,7 @@ CUDA 且启用 Triton 时，整个采样走融合路径：
 ```python
 sample_cuda = device.type == "cuda" and self.model.kernel_policy.use_triton
 if sample_cuda:
-    from megalm.kernels.diffusion_sample import sample_diffusion_logits
+    from megainfer.kernels.diffusion_sample import sample_diffusion_logits
     softcap = self.model.config.text.final_logit_softcapping or 0.0
 ```
 
@@ -161,7 +161,7 @@ tl.store(conditioning + offset, tl.exp(x - maximum) * inverse, indices < VOCAB)
 
 ### 3.1 加载期：GPU 上直接 repack
 
-`pack_experts(packed, scale_zero)` → `megalm_marlin_moe_pack`：
+`pack_experts(packed, scale_zero)` → `megainfer_marlin_moe_pack`：
 
 ```cpp
 pack_codes<<<...>>>(codes, packed, words, n, k);
@@ -193,7 +193,7 @@ constexpr Config kConfigs[] = {
   config<32,64>(), config<48,64>(), config<64,64>(),
 };
 
-// megalm_marlin_moe_prepare
+// megainfer_marlin_moe_prepare
 cudaDeviceGetAttribute(&sms, ...MultiProcessorCount, device);
 cudaDeviceGetAttribute(&shared, ...MaxSharedMemoryPerBlockOptin, device);
 cudaFuncSetAttribute(...);
@@ -214,7 +214,7 @@ route 数不足以填满“专家 × 行块”时用更小的行块，减少 pad
 
 ### 3.4 一次 MoE 前向的 kernel 序列
 
-`megalm_marlin_moe`：
+`megainfer_marlin_moe`：
 
 ```cpp
 cudaMemsetAsync(locks, 0, ...);
@@ -225,7 +225,7 @@ project(down_config, activation, q2,   s2,  ..., stage, ...);  // down GEMM
 reduce_routes<<<...>>>(stage, weights, output, tokens, top_k, hidden);
 ```
 
-`project()` 调用的是从 vLLM 移植的 `marlin_moe_wna16::Marlin` 模板（`src/megalm/kernels/csrc/marlin/moe_template.h`），
+`project()` 调用的是从 vLLM 移植的 `marlin_moe_wna16::Marlin` 模板（`src/megainfer/kernels/csrc/marlin/moe_template.h`），
 并传入 `sorted / expert_ids / padded / top_k`，由内核自己按专家分块取权重。
 **没有 128 次 Python 专家循环，也没有每层 256 次 GEMM launch。**
 

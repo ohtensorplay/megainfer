@@ -43,15 +43,15 @@ Replica / Vision stream
 
 | 环境变量 | 默认 | 含义 |
 | --- | --- | --- |
-| `MEGALM_MEDIA_REMOTE_URLS` | `1` | `0` 关闭全部远程 URL 抓取（400） |
-| `MEGALM_MEDIA_ALLOW_HTTP` | `0` | `1` 允许 http URL |
-| `MEGALM_MEDIA_MAX_REDIRECTS` | `3` | 单请求最大重定向次数（0–8） |
-| `MEGALM_MEDIA_MAX_ATTEMPTS` | `2` | 单 URL 最大尝试次数（1–3） |
-| `MEGALM_MEDIA_MAX_CONCURRENT` | `4` | 单请求并发抓取数（1–16） |
-| `MEGALM_MEDIA_CONNECT_TIMEOUT_S` | `5` | 建连超时 |
-| `MEGALM_MEDIA_READ_TIMEOUT_S` | `15` | 单次读取超时 |
-| `MEGALM_MEDIA_TOTAL_TIMEOUT_S` | `60` | 含重试的整次抓取超时 |
-| `MEGALM_MEDIA_ALLOWED_DOMAINS` | 空 | 逗号分隔的域名白名单，支持 `.suffix` |
+| `MEGAINFER_MEDIA_REMOTE_URLS` | `1` | `0` 关闭全部远程 URL 抓取（400） |
+| `MEGAINFER_MEDIA_ALLOW_HTTP` | `0` | `1` 允许 http URL |
+| `MEGAINFER_MEDIA_MAX_REDIRECTS` | `3` | 单请求最大重定向次数（0–8） |
+| `MEGAINFER_MEDIA_MAX_ATTEMPTS` | `2` | 单 URL 最大尝试次数（1–3） |
+| `MEGAINFER_MEDIA_MAX_CONCURRENT` | `4` | 单请求并发抓取数（1–16） |
+| `MEGAINFER_MEDIA_CONNECT_TIMEOUT_S` | `5` | 建连超时 |
+| `MEGAINFER_MEDIA_READ_TIMEOUT_S` | `15` | 单次读取超时 |
+| `MEGAINFER_MEDIA_TOTAL_TIMEOUT_S` | `60` | 含重试的整次抓取超时 |
+| `MEGAINFER_MEDIA_ALLOWED_DOMAINS` | 空 | 逗号分隔的域名白名单，支持 `.suffix` |
 
 非法值回退默认。配置与运行时计数在 `GET /api/inference/status` 的 `frontend.media_fetch`。
 

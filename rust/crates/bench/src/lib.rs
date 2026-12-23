@@ -4,7 +4,7 @@
 //! seeded request set, so head-to-head numbers are comparable.  Usage:
 //!
 //! ```text
-//! megalm-bench serve --engine megalm=http://127.0.0.1:8000 \
+//! megainfer-bench serve --engine megainfer=http://127.0.0.1:8000 \
 //!   --engine vllm=http://127.0.0.1:8001 --model qwen3-8b \
 //!   --concurrency 1,8,16 --trials 3 --output /tmp/opencode/serve.json
 //! ```
@@ -27,7 +27,7 @@ pub use workload::{RequestSpec, Workload};
 pub(crate) fn test_args() -> ServeArgs {
     use clap::Parser;
     Cli::parse_from([
-        "megalm-bench",
+        "megainfer-bench",
         "serve",
         "--model",
         "test-model",

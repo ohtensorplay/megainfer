@@ -9,7 +9,7 @@ use tokenizers::Tokenizer;
 use crate::decode::ModelDecodeStream;
 use crate::error::{message, FrontendError, Result};
 use crate::multimodal::{expand_media_placeholders, MultimodalEncoding};
-use megalm_renderer::{ChatRenderer, RenderContext};
+use megainfer_renderer::{ChatRenderer, RenderContext};
 
 const INKLING_MESSAGE_MODEL: &str = "<|message_model|>";
 const INKLING_CONTENT_TEXT: &str = "<|content_text|>";
@@ -644,9 +644,9 @@ mod whitelist_parity_tests {
     use super::KNOWN_TOOL_PARSERS;
 
     // Compile-time copy of the Python whitelist. The two frontends must accept
-    // the same `MEGALM_TOOL_PARSER` names or an env override would behave
+    // the same `MEGAINFER_TOOL_PARSER` names or an env override would behave
     // differently depending on which process reads it.
-    const PY_TOKENIZER: &str = include_str!("../../../../src/megalm/runtime/tokenizer.py");
+    const PY_TOKENIZER: &str = include_str!("../../../../src/megainfer/runtime/tokenizer.py");
 
     #[test]
     fn python_and_rust_tool_parser_whitelists_match() {
@@ -675,7 +675,7 @@ fn detect_tool_parser(
     model_name: &str,
     model_type: &str,
 ) -> Result<(String, bool)> {
-    if let Ok(env_override) = std::env::var("MEGALM_TOOL_PARSER") {
+    if let Ok(env_override) = std::env::var("MEGAINFER_TOOL_PARSER") {
         let name = env_override.trim().to_lowercase();
         if matches!(
             name.as_str(),
@@ -684,7 +684,7 @@ fn detect_tool_parser(
             return Ok(("generic_json".into(), false));
         }
         if !KNOWN_TOOL_PARSERS.contains(&name.as_str()) {
-            return message(format!("unknown MEGALM_TOOL_PARSER `{name}`"));
+            return message(format!("unknown MEGAINFER_TOOL_PARSER `{name}`"));
         }
         let preserve = matches!(
             name.as_str(),

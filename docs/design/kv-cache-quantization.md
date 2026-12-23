@@ -1,6 +1,6 @@
 # KV Cache 量化
 
-适用范围：`megalm.runtime.kv_quant` 与 attention kernel 的量化路径。默认 `auto` 不量化。
+适用范围：`megainfer.runtime.kv_quant` 与 attention kernel 的量化路径。默认 `auto` 不量化。
 
 ## 1. scheme
 

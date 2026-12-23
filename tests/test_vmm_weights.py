@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 import tensorplay
 
-from megalm.runtime.weight_arena import (
+from megainfer.runtime.weight_arena import (
     VMMWeightAllocator,
     WeightArenaError,
     adopt_parameters_into_arena,
@@ -91,7 +91,7 @@ def test_vmm_weight_allocator_allocates_parameters_in_named_region() -> None:
 
 
 def test_shared_vmm_arena_hosts_weights_and_kv_regions_independently() -> None:
-    from megalm.runtime.cache import PagedKVCache
+    from megainfer.runtime.cache import PagedKVCache
 
     probe = tensorplay.cuda.VMMArena(0, 4)
     chunk = int(probe.chunk_size)

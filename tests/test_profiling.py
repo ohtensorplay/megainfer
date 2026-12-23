@@ -9,7 +9,7 @@ import threading
 
 import pytest
 
-from megalm.profiling import (
+from megainfer.profiling import (
     Profiler,
     active_stage,
     configure_profiler,
@@ -34,8 +34,8 @@ def test_disabled_profiler_is_a_noop(tmp_path, caplog) -> None:
 
 def test_from_env_enables_recording(monkeypatch, tmp_path) -> None:
     path = tmp_path / "profile.jsonl"
-    monkeypatch.setenv("MEGALM_PROFILE_FILE", str(path))
-    monkeypatch.setenv("MEGALM_PROFILE_RUN_ID", "env-run")
+    monkeypatch.setenv("MEGAINFER_PROFILE_FILE", str(path))
+    monkeypatch.setenv("MEGAINFER_PROFILE_RUN_ID", "env-run")
     with Profiler.from_env() as profiler:
         assert profiler.enabled
         assert profiler.run_id == "env-run"
@@ -244,7 +244,7 @@ def test_hop_breakdown_pairs_cross_process_hops() -> None:
             "extra": {"src": "gateway", "dst": "prefill", "chunk_id": "0"},
         }
 
-    from megalm.profiling import ProfileEvent
+    from megainfer.profiling import ProfileEvent
 
     batch = (
         ProfileEvent.from_dict(make(1_000_000, 10, "run-a", "hop_sent")),

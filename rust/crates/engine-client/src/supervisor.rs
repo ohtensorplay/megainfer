@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use megalm_protocol::{
+use megainfer_protocol::{
     EmbeddingResult, Inspect, SubmitBatch, SubmitEmbeddings, SubmitMultimodalBatch, SubmitResult,
 };
 use serde_json::Value;

@@ -1,5 +1,5 @@
-from megalm.runtime.cache import CacheStats
-from megalm.runtime.radix_cache import RadixCacheStats
+from megainfer.runtime.cache import CacheStats
+from megainfer.runtime.radix_cache import RadixCacheStats
 
 
 def test_cache_snapshot_includes_computed_utilization_and_hit_rates() -> None:

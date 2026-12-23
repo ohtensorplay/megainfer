@@ -8,7 +8,7 @@
 model load → LoRA bind → Stax region probe → plan seal / CUDA Graph capture → serving
 ```
 
-`Engine.__init__` 在权重与 LoRA 加载后、`DecodeGraphRunner` 捕获 bucket 前调用 `megalm.runtime.compile_backend.compile_model`。被拒的 region 保持 eager；日志事件 `engine.compile`。
+`Engine.__init__` 在权重与 LoRA 加载后、`DecodeGraphRunner` 捕获 bucket 前调用 `megainfer.runtime.compile_backend.compile_model`。被拒的 region 保持 eager；日志事件 `engine.compile`。
 
 ## 2. shape 策略
 
@@ -74,10 +74,10 @@ model load → LoRA bind → Stax region probe → plan seal / CUDA Graph captur
 启用后的常见结果是 `accepted: 0` 加逐 region 原因（如 `1024: speedup 0.998 below 1.050`），表示手写路径至少一样快。诊断时把门禁降到 0 看实际比例；serving 保持 1.05，因为 break-even artifact 要付 0.4–0.9 GB 显存。
 
 ```bash
-megalm-server --model model --compile-backend stax --prefill-chunk-size 1024 \
+megainfer-server --model model --compile-backend stax --prefill-chunk-size 1024 \
   --compile-regions dense_mlp
 
-megalm-server --model model --compile-backend stax \
+megainfer-server --model model --compile-backend stax \
   --compile-regions dense_mlp,attn_proj,vision_mlp
 ```
 

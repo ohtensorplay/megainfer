@@ -1,10 +1,10 @@
 # 可观测性
 
-> 实现位置：`tensorplay-observability` 共享包（与本仓库的 `megalm.observability` /
-> `observability_otel` / `megalm_rs::metrics` 薄壳）。megaRL 复用同一份协议与渲染器，
-> 只在指标前缀（`megalm_` / `megarl_`）和 RL 语义上区分。
+> 实现位置：`tensorplay-observability` 共享包（与本仓库的 `megainfer.observability` /
+> `observability_otel` / `megainfer_rs::metrics` 薄壳）。megaRL 复用同一份协议与渲染器，
+> 只在指标前缀（`megainfer_` / `megarl_`）和 RL 语义上区分。
 
-MegaLM 暴露四类信号：`GET /metrics`（Prometheus 0.0.4）、OTLP/HTTP（可选 extra）、`GET /health`、stderr 单行 JSON 日志。
+MegaInfer 暴露四类信号：`GET /metrics`（Prometheus 0.0.4）、OTLP/HTTP（可选 extra）、`GET /health`、stderr 单行 JSON 日志。
 
 | 信号 | 入口 | 格式 |
 | --- | --- | --- |
@@ -21,24 +21,24 @@ MegaLM 暴露四类信号：`GET /metrics`（Prometheus 0.0.4）、OTLP/HTTP（�
 - 计数 / 累计量标 `counter`；均值、比率、容量、空闲 / 在途量标 `gauge`。
 - `_histogram` 结尾的字段渲染为真 histogram：`_bucket{le="..."}` 累积、`_sum`、`_count`，可直接用 `histogram_quantile()`。`_sum` 默认由桶上界近似；延迟直方图另带 `__sum__` / `__count__` 提供精确值。
 - 指标名不加 `_total` 后缀；`rate()` / `increase()` 对 counter 有效。
-- 原生 label 描述符 `{"__value__":3,"__type__":"counter","__labels__":{"status":"503","route":"/v1/chat"}}` 渲染为 `megalm_http_responses{route="...",status="503"} 3`；HELP / TYPE 只输出一次。
-- `megalm_replica_*` 在嵌入式与子进程两种拓扑下都存在，面板无需按部署模式改写查询。Rust 前端始终在线生产 `megalm_proxy_admitted_requests`、`megalm_replica_ttft_ms_mean` / `_tpot_ms_mean` / `_e2e_ms_mean`、三组延迟 `_histogram`、`finish_reasons_*` 与 `parser_{pushes,finishes,calls,diagnostics,bytes}`；无需 opt-in。
+- 原生 label 描述符 `{"__value__":3,"__type__":"counter","__labels__":{"status":"503","route":"/v1/chat"}}` 渲染为 `megainfer_http_responses{route="...",status="503"} 3`；HELP / TYPE 只输出一次。
+- `megainfer_replica_*` 在嵌入式与子进程两种拓扑下都存在，面板无需按部署模式改写查询。Rust 前端始终在线生产 `megainfer_proxy_admitted_requests`、`megainfer_replica_ttft_ms_mean` / `_tpot_ms_mean` / `_e2e_ms_mean`、三组延迟 `_histogram`、`finish_reasons_*` 与 `parser_{pushes,finishes,calls,diagnostics,bytes}`；无需 opt-in。
 
 常用指标：
 
 | 名称 | 含义 |
 | --- | --- |
-| `megalm_proxy_admitted_requests` | 网关接收请求数 |
-| `megalm_replica_ttft_ms_mean` · `megalm_replica_tpot_ms_mean` | TTFT / TPOT 均值 |
-| `megalm_replica_parser_pushes` · `_diagnostics` · `_bytes` | Rust 解析器计数 |
-| `megalm_engine_steps` · `megalm_engine_emitted_tokens` | 引擎步数 / 输出 token |
-| `megalm_engine_sequence_batch_histogram` | 序列批大小分布 |
-| `megalm_engine_structured_requests` · `_degraded` · `_mask_steps` · `_rejected` · `_grammar_errors` | 约束解码计数 |
-| `megalm_engine_structured_compile_failures` · `_matcher_errors` · `_active_matchers` · `_bitmask_buffers` | 约束解码健康度 |
-| `megalm_replica_ttft_ms_histogram` · `_tpot_ms_histogram` · `_e2e_ms_histogram` | 延迟分布 |
-| `megalm_scheduler_preemptions` · `_deadline_expirations` · `_overload_rejections` · `_cache_capacity_waits` | 抢占 / 超时 / 过载 / 容量等待 |
-| `megalm_frontend_tokenizer_batcher_*` · `_admission_batcher_*` · `_omni_admission_batcher_*` | 前端批处理器 |
-| `megalm_worker_admitted_requests` · `_sent_bytes` | replica 工作进程吞吐 |
+| `megainfer_proxy_admitted_requests` | 网关接收请求数 |
+| `megainfer_replica_ttft_ms_mean` · `megainfer_replica_tpot_ms_mean` | TTFT / TPOT 均值 |
+| `megainfer_replica_parser_pushes` · `_diagnostics` · `_bytes` | Rust 解析器计数 |
+| `megainfer_engine_steps` · `megainfer_engine_emitted_tokens` | 引擎步数 / 输出 token |
+| `megainfer_engine_sequence_batch_histogram` | 序列批大小分布 |
+| `megainfer_engine_structured_requests` · `_degraded` · `_mask_steps` · `_rejected` · `_grammar_errors` | 约束解码计数 |
+| `megainfer_engine_structured_compile_failures` · `_matcher_errors` · `_active_matchers` · `_bitmask_buffers` | 约束解码健康度 |
+| `megainfer_replica_ttft_ms_histogram` · `_tpot_ms_histogram` · `_e2e_ms_histogram` | 延迟分布 |
+| `megainfer_scheduler_preemptions` · `_deadline_expirations` · `_overload_rejections` · `_cache_capacity_waits` | 抢占 / 超时 / 过载 / 容量等待 |
+| `megainfer_frontend_tokenizer_batcher_*` · `_admission_batcher_*` · `_omni_admission_batcher_*` | 前端批处理器 |
+| `megainfer_worker_admitted_requests` · `_sent_bytes` | replica 工作进程吞吐 |
 
 多副本各自暴露 `/metrics`；维度由抓取器附加（`instance`、`job`）。
 
@@ -46,34 +46,34 @@ MegaLM 暴露四类信号：`GET /metrics`（Prometheus 0.0.4）、OTLP/HTTP（�
 
 ```yaml
 scrape_configs:
-  - job_name: megalm
+  - job_name: megainfer
     scrape_interval: 5s
     metrics_path: /metrics
     static_configs:
-      - targets: ["megalm-host:8000"]
+      - targets: ["megainfer-host:8000"]
         labels: { model: qwen3 }
 ```
 
 ```promql
-rate(megalm_proxy_admitted_requests[5m])
+rate(megainfer_proxy_admitted_requests[5m])
 
-histogram_quantile(0.95, sum by (le) (rate(megalm_replica_ttft_ms_histogram_bucket[5m])))
-histogram_quantile(0.99, sum by (le) (rate(megalm_replica_e2e_ms_histogram_bucket[5m])))
+histogram_quantile(0.95, sum by (le) (rate(megainfer_replica_ttft_ms_histogram_bucket[5m])))
+histogram_quantile(0.99, sum by (le) (rate(megainfer_replica_e2e_ms_histogram_bucket[5m])))
 
-megalm_replica_tpot_ms_mean
+megainfer_replica_tpot_ms_mean
 
-rate(megalm_engine_finish_reasons_stop[5m])
-rate(megalm_engine_finish_reasons_length[5m])
-rate(megalm_engine_finish_reasons_cancelled[5m])
+rate(megainfer_engine_finish_reasons_stop[5m])
+rate(megainfer_engine_finish_reasons_length[5m])
+rate(megainfer_engine_finish_reasons_cancelled[5m])
 
-rate(megalm_scheduler_overload_rejections[5m])
-rate(megalm_scheduler_preemptions[5m])
-rate(megalm_scheduler_deadline_expirations[5m])
+rate(megainfer_scheduler_overload_rejections[5m])
+rate(megainfer_scheduler_preemptions[5m])
+rate(megainfer_scheduler_deadline_expirations[5m])
 
-rate(megalm_engine_structured_degraded[5m])
-  / clamp_min(rate(megalm_engine_structured_requests[5m]), 1)
+rate(megainfer_engine_structured_degraded[5m])
+  / clamp_min(rate(megainfer_engine_structured_requests[5m]), 1)
 
-increase(megalm_replica_parser_diagnostics[15m])
+increase(megainfer_replica_parser_diagnostics[15m])
 ```
 
 其他直接抓取 `/metrics` 的面板：VictoriaMetrics（同 `scrape_configs`）、Thanos / Mimir / Cortex、Grafana Cloud、阿里云 / 腾讯云 / 华为云 Prometheus、Datadog（Prometheus integration）、New Relic（nri-prometheus）。仅支持 OTLP 的 SaaS 可部署 OpenTelemetry Collector 做 `prometheus` receiver → `otlphttp` exporter 转换。
@@ -88,35 +88,35 @@ increase(megalm_replica_parser_diagnostics[15m])
 
 ```yaml
 groups:
-  - name: megalm
+  - name: megainfer
     rules:
-      - alert: MegaLMHighTTFT
-        expr: megalm_replica_ttft_ms_mean > 2000
+      - alert: MegaInferHighTTFT
+        expr: megainfer_replica_ttft_ms_mean > 2000
         for: 5m
-      - alert: MegaLMConstraintRejections
-        expr: rate(megalm_engine_structured_rejected[5m]) > 0.1
+      - alert: MegaInferConstraintRejections
+        expr: rate(megainfer_engine_structured_rejected[5m]) > 0.1
         for: 5m
-      - alert: MegaLMGrammarErrors
-        expr: increase(megalm_engine_structured_grammar_errors[15m]) > 0
-      - alert: MegaLMReplicaDown
-        expr: up{job="megalm"} == 0
+      - alert: MegaInferGrammarErrors
+        expr: increase(megainfer_engine_structured_grammar_errors[15m]) > 0
+      - alert: MegaInferReplicaDown
+        expr: up{job="megainfer"} == 0
         for: 1m
 ```
 
 ## 5. OTLP
 
-OTLP 是**库级可选能力**，不是 Rust 前端 CLI 的参数。Rust 前端（`megalm-server`）只暴露 `/metrics` / `/health` / JSONL 日志；OpenTelemetry 通过两条路径接入：
+OTLP 是**库级可选能力**，不是 Rust 前端 CLI 的参数。Rust 前端（`megainfer-server`）只暴露 `/metrics` / `/health` / JSONL 日志；OpenTelemetry 通过两条路径接入：
 
 1. **Collector 转换（推荐，语言无关）**：用 OpenTelemetry Collector 的 `prometheus` receiver 抓取 `/metrics`，再由 `otlphttp` exporter 推送到任意 OTLP 后端。PromQL 与告警规则保持不变。
-2. **Python 库 hook**：`pip install megalm-runtime[otel]` 后，`megalm.observability_otel` 提供 `configure_telemetry()`、`mirror_snapshot(snapshot)` 与 `log_event()`。`mirror_snapshot()` 把 `/metrics` 快照的嵌套数值展开成 `megalm.<name>` observable gauge，供 Python 侧嵌入者复用；未配置或缺少依赖时全部 no-op。
+2. **Python 库 hook**：`pip install megainfer-runtime[otel]` 后，`megainfer.observability_otel` 提供 `configure_telemetry()`、`mirror_snapshot(snapshot)` 与 `log_event()`。`mirror_snapshot()` 把 `/metrics` 快照的嵌套数值展开成 `megainfer.<name>` observable gauge，供 Python 侧嵌入者复用；未配置或缺少依赖时全部 no-op。
 
-- 指标：`megalm.ttft` / `.tpot` / `.e2e`（带 `model`）、`megalm.http.responses` / `.http.request.duration`（带 `http.response.status_code` / `http.route`）、`megalm.requests`。
+- 指标：`megainfer.ttft` / `.tpot` / `.e2e`（带 `model`）、`megainfer.http.responses` / `.http.request.duration`（带 `http.response.status_code` / `http.route`）、`megainfer.requests`。
 - 追踪：`start_server_span()` / `end_server_span()` 创建 SERVER span 并提取入站 W3C `traceparent`；子 span 有 `tokenizer.encode`、`gateway.admit`（带 input_tokens、choice 数、request_id）。5xx 与异常标记 ERROR。
 - 日志关联：`log_event()` 注入 `trace_id` / `span_id`。
 
 ## 6. 请求级 JSONL Profiling（opt-in）
 
-`megalm-server --profile-file <path>`（或 `MEGALM_PROFILE_FILE`）开启请求级里程碑记录。
+`megainfer-server --profile-file <path>`（或 `MEGAINFER_PROFILE_FILE`）开启请求级里程碑记录。
 Python Gateway / Worker 与 Rust 前端写**同一 schema**的逐行 JSONL：
 
 ```
@@ -125,12 +125,12 @@ Python Gateway / Worker 与 Rust 前端写**同一 schema**的逐行 JSONL：
 
 - milestone：`admission`、`prefill_start`、`first_token`、`hop_sent`、`hop_received`、`terminal_response`。
   Rust 的 `admitted` 在加载时归一为 `admission`，因此两前端文件可按 request 合并。
-- `run_id` 由 `MEGALM_PROFILE_RUN_ID` 或 `--profile-run-id` 指定，默认 uuid4；同一 run 的
+- `run_id` 由 `MEGAINFER_PROFILE_RUN_ID` 或 `--profile-run-id` 指定，默认 uuid4；同一 run 的
   Gateway / Worker / TP follower 通过环境变量继承相同文件与 run id。
 - active stage 用 `ContextVar`（asyncio）+ `threading.local`（replica 线程）双绑定。
 - 只读 `GET /profiling[?request_id=…]` 返回 `timeline`、`stage_breakdown`、`hop_breakdown`
   及 `hops`；hop 按 `(request_id, src, dst, chunk_id)` 跨进程配对。也可离线用
-  `megalm.profiling.view(glob)` 合并多进程文件。
+  `megainfer.profiling.view(glob)` 合并多进程文件。
 - 元数据只接受小 JSON 标量；写失败吞掉并计数，`/metrics` 的 `profiling` 快照暴露
   `events_recorded` / `dropped_writes` / `dropped_metadata`。
 - **默认关闭时零成本**：未配置文件时 `record()` 仅一次 `None` 检查；profiler 是可删除插件，

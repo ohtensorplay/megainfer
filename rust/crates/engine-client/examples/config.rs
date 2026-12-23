@@ -1,4 +1,4 @@
-use megalm_engine_client::EngineConfig;
+use megainfer_engine_client::EngineConfig;
 
 fn main() {
     let config = EngineConfig {

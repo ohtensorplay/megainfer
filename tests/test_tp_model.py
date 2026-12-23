@@ -1,12 +1,12 @@
 import tensorplay
 
-from megalm.kernels.ops import KernelPolicy
-from megalm.models.generic_causal_lm.config import GenericCausalLMConfig
-from megalm.models.generic_causal_lm.model import (
+from megainfer.kernels.ops import KernelPolicy
+from megainfer.models.generic_causal_lm.config import GenericCausalLMConfig
+from megainfer.models.generic_causal_lm.model import (
     GenericCausalLM,
     GenericDenseMLP,
 )
-from megalm.runtime.collectives import RecordingCollectiveGroup
+from megainfer.runtime.collectives import RecordingCollectiveGroup
 
 
 def _config(**overrides: object) -> GenericCausalLMConfig:

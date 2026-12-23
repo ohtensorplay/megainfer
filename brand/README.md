@@ -1,4 +1,4 @@
-# MegaLM concept brand kit
+# MegaInfer concept brand kit
 
 **Unofficial proposal only** — not an official TensorPlay asset. Prepared 2026-11-23.
 The rationale, naming cautions and usage rules are in [`BRAND-GUIDELINES.md`](BRAND-GUIDELINES.md);

@@ -1,6 +1,6 @@
 //! Streamed output events delivered by the worker.
 
-use megalm_protocol::OutputSlot;
+use megainfer_protocol::OutputSlot;
 use serde_json::Value;
 
 #[derive(Debug, Clone)]

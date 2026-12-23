@@ -8,15 +8,15 @@ from typing import Any
 import pytest
 import tensorplay
 
-from megalm.adapters.gemma4 import gemma4_model_spec_from_config
-from megalm.contracts.request import SamplingParams
-from megalm.kernels.ops import KernelPolicy
-from megalm.models.gemma4.config import Gemma4AssistantConfig, Gemma4Config
-from megalm.models.gemma4.model import Gemma4ForCausalLM
-from megalm.models.components.mtp import MaskedLogitsEmbedder
-from megalm.models.gemma4.mtp import Gemma4MultiTokenPredictor
-from megalm.runtime.batch import BatchPhase, ExecutionBatch
-from megalm.runtime.cache import PagedKVCache
+from megainfer.adapters.gemma4 import gemma4_model_spec_from_config
+from megainfer.contracts.request import SamplingParams
+from megainfer.kernels.ops import KernelPolicy
+from megainfer.models.gemma4.config import Gemma4AssistantConfig, Gemma4Config
+from megainfer.models.gemma4.model import Gemma4ForCausalLM
+from megainfer.models.components.mtp import MaskedLogitsEmbedder
+from megainfer.models.gemma4.mtp import Gemma4MultiTokenPredictor
+from megainfer.runtime.batch import BatchPhase, ExecutionBatch
+from megainfer.runtime.cache import PagedKVCache
 
 H, D, S = 32, 8, 6
 LAYER_TYPES = [
@@ -182,7 +182,7 @@ def _assistant_config() -> Gemma4AssistantConfig:
 
 
 def _mtp_model() -> Gemma4MultiTokenPredictor:
-    from megalm.kernels.bindings import bind_kernel_plan
+    from megainfer.kernels.bindings import bind_kernel_plan
 
     config = _assistant_config()
     bindings = bind_kernel_plan(
@@ -208,9 +208,9 @@ def _mtp_model() -> Gemma4MultiTokenPredictor:
 
 
 def _vision_model():
-    from megalm.kernels.bindings import bind_kernel_plan
-    from megalm.models.gemma4.config import Gemma4VisionConfig
-    from megalm.models.gemma4.vision import Gemma4VisionModel, MultimodalEmbedder
+    from megainfer.kernels.bindings import bind_kernel_plan
+    from megainfer.models.gemma4.config import Gemma4VisionConfig
+    from megainfer.models.gemma4.vision import Gemma4VisionModel, MultimodalEmbedder
 
     cfg = Gemma4VisionConfig(
         hidden_size=32, intermediate_size=64, num_hidden_layers=2,
@@ -241,7 +241,7 @@ def _vision_model():
 
 
 def test_image_media_geometry_matches_reference() -> None:
-    from megalm.models.gemma4.media import image_geometry
+    from megainfer.models.gemma4.media import image_geometry
 
     geom = image_geometry(
         640,
@@ -269,7 +269,7 @@ def test_image_media_geometry_matches_reference() -> None:
 
 
 def test_audio_media_token_count_matches_reference() -> None:
-    from megalm.models.gemma4.media import num_audio_soft_tokens
+    from megainfer.models.gemma4.media import num_audio_soft_tokens
 
     count = num_audio_soft_tokens(
         16_000,
@@ -305,9 +305,9 @@ def test_vision_tower_and_connector() -> None:
 
 
 def test_audio_tower() -> None:
-    from megalm.kernels.bindings import bind_kernel_plan
-    from megalm.models.gemma4.audio import Gemma4AudioModel
-    from megalm.models.gemma4.config import Gemma4AudioConfig
+    from megainfer.kernels.bindings import bind_kernel_plan
+    from megainfer.models.gemma4.audio import Gemma4AudioModel
+    from megainfer.models.gemma4.config import Gemma4AudioConfig
 
     cfg = Gemma4AudioConfig(
         hidden_size=32, num_hidden_layers=1, num_attention_heads=4,
@@ -335,9 +335,9 @@ def test_audio_tower() -> None:
 
 
 def test_unified_embedders() -> None:
-    from megalm.kernels.bindings import bind_kernel_plan
-    from megalm.models.gemma4.config import Gemma4VisionConfig
-    from megalm.models.gemma4.unified import (
+    from megainfer.kernels.bindings import bind_kernel_plan
+    from megainfer.models.gemma4.config import Gemma4VisionConfig
+    from megainfer.models.gemma4.unified import (
         Gemma4UnifiedAudioEmbedder,
         Gemma4UnifiedVisionEmbedder,
     )
@@ -355,7 +355,7 @@ def test_unified_embedders() -> None:
         vision, text, device=tensorplay.device("cpu"),
         dtype=tensorplay.float32, kernel_bindings=bindings,
     )
-    from megalm.models.gemma4.config import Gemma4AudioConfig
+    from megainfer.models.gemma4.config import Gemma4AudioConfig
 
     audio_model = Gemma4UnifiedAudioEmbedder(
         Gemma4AudioConfig(output_proj_dims=32),
@@ -430,7 +430,7 @@ def test_mtp_masked_embedder() -> None:
 def test_tokenizer_expands_gemma4_media_placeholders() -> None:
     from pathlib import Path
 
-    from megalm.runtime.tokenizer import ModelTokenizer
+    from megainfer.runtime.tokenizer import ModelTokenizer
 
     roots = sorted(
         Path("/home/bluemoon/.cache/huggingface/hub").glob(
@@ -464,8 +464,8 @@ def test_tokenizer_expands_gemma4_media_placeholders() -> None:
 def test_media_admission_uses_plain_positions_for_gemma4() -> None:
     from types import SimpleNamespace
 
-    from megalm.contracts.request import ImageInput
-    from megalm.runtime.media_admission import (
+    from megainfer.contracts.request import ImageInput
+    from megainfer.runtime.media_admission import (
         MultimodalAdmission,
         build_media_admission,
     )
@@ -510,7 +510,7 @@ def test_media_admission_uses_plain_positions_for_gemma4() -> None:
 def test_tokenizer_detects_gemma4_grammar() -> None:
     from pathlib import Path
 
-    from megalm.runtime.tokenizer import ModelTokenizer
+    from megainfer.runtime.tokenizer import ModelTokenizer
 
     roots = sorted(
         Path("/home/bluemoon/.cache/huggingface/hub").glob(

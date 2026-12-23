@@ -14,7 +14,7 @@ import tensorplay as tp
 
 pytest.importorskip("triton")
 
-from megalm.kernels import paged_decode_gqa as gqa  # noqa: E402
+from megainfer.kernels import paged_decode_gqa as gqa  # noqa: E402
 
 
 def _reference(

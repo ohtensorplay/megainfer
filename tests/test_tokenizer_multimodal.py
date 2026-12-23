@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from megalm.runtime.tokenizer import (
+from megainfer.runtime.tokenizer import (
     ModelTokenizer,
     _special_token_text,
     _template_strftime_now,

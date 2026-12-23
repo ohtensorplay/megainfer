@@ -7,8 +7,8 @@ import json
 import pytest
 import tensorplay
 
-from megalm.models.diffusiongemma.config import DiffusionGemmaConfig
-from megalm.models.diffusiongemma.sampler import (
+from megainfer.models.diffusiongemma.config import DiffusionGemmaConfig
+from megainfer.models.diffusiongemma.sampler import (
     DiffusionSamplingConfig,
     EntropyBoundSampler,
     StableAndConfidentStopping,

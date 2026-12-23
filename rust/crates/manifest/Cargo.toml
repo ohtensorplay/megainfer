@@ -1,0 +1,12 @@
+[package]
+name = "megainfer-manifest"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Verification-first Kern-style model package manifest parser and checker for MegaInfer"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }

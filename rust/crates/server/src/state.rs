@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use megalm_engine_client::WorkerSupervisor;
-use megalm_tokenizer::ModelTokenizer;
+use megainfer_engine_client::WorkerSupervisor;
+use megainfer_tokenizer::ModelTokenizer;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -57,7 +57,7 @@ pub struct AppState {
     pub responses: RwLock<HashMap<String, Value>>,
     pub auth: AuthState,
     pub profiler: Arc<crate::profiling::Profiler>,
-    /// Process-level `megalm_proxy_*` / `megalm_replica_*` counters. Always on
+    /// Process-level `megainfer_proxy_*` / `megainfer_replica_*` counters. Always on
     /// (a handful of atomics) so the metric series exist without opt-in flags.
     pub metrics: Arc<crate::replica_metrics::ReplicaMetrics>,
     pub tokenizer_batcher: crate::tokenizer_batcher::TokenizerBatcher,

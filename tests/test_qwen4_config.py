@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from megalm.models.qwen4.config import Qwen4ConfigError, Qwen4TextConfig
+from megainfer.models.qwen4.config import Qwen4ConfigError, Qwen4TextConfig
 
 
 def _payload() -> dict:

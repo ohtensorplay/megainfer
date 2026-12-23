@@ -9,8 +9,8 @@ machines without GPUs.
 import pytest
 import tensorplay
 
-from megalm.contracts.request import SamplingParams
-from megalm.runtime.sampler import Sampler, SamplingError
+from megainfer.contracts.request import SamplingParams
+from megainfer.runtime.sampler import Sampler, SamplingError
 
 
 @pytest.fixture
@@ -256,7 +256,7 @@ def test_top_logprobs_are_sorted_and_use_adjusted_distribution(
 
 
 def test_top_logprobs_require_logprobs() -> None:
-    from megalm.contracts.request import RequestContractError
+    from megainfer.contracts.request import RequestContractError
 
     with pytest.raises(RequestContractError, match="requires logprobs"):
         SamplingParams(top_logprobs=2)

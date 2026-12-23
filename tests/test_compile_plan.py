@@ -3,12 +3,12 @@ from dataclasses import replace
 import pytest
 import tensorplay
 
-from megalm.contracts.plan import CompiledPlan, PlanContractError
-from megalm.kernels.bindings import discover_kernel_plan
-from megalm.kernels.ops import KernelPolicy
-from megalm.planning import build_execution_plan
-from megalm.runtime.compile_backend import compiled_identity_digest
-from megalm.startup import build_plan_draft
+from megainfer.contracts.plan import CompiledPlan, PlanContractError
+from megainfer.kernels.bindings import discover_kernel_plan
+from megainfer.kernels.ops import KernelPolicy
+from megainfer.planning import build_execution_plan
+from megainfer.runtime.compile_backend import compiled_identity_digest
+from megainfer.startup import build_plan_draft
 from tests.test_model_and_plan import (
     _MIB,
     _TP_HARDWARE,
