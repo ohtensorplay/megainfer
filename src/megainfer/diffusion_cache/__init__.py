@@ -23,6 +23,7 @@ from megainfer.diffusion_cache.config import (
     DLLMCacheConfig,
     RollingTemporalCacheConfig,
     TeaCacheConfig,
+    UNetStageCacheConfig,
 )
 
 _LAZY_EXPORTS = {
@@ -38,6 +39,7 @@ _LAZY_EXPORTS = {
     "TaylorSeerCalibrator": ".calibrators",
     "TaylorSeerState": ".calibrators",
     "TeaCacheContext": ".dbcache",
+    "UNetStageCacheContext": ".unet_cache",
     "build_calibrator": ".calibrators",
     "build_dit_cache": ".cross_attn",
 }
@@ -74,6 +76,8 @@ __all__ = [
     "TaylorSeerState",
     "TeaCacheConfig",
     "TeaCacheContext",
+    "UNetStageCacheConfig",
+    "UNetStageCacheContext",
     "build_calibrator",
     "build_dit_cache",
 ]

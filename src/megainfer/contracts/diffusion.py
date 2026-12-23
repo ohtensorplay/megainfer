@@ -247,9 +247,266 @@ class AvatarGeometry:
         return cls.from_dict(raw)
 
 
+@dataclass(frozen=True, slots=True)
+class UNet2DGeometry:
+    """Architecture-agnostic 2D Latent Diffusion UNet contract (DDPM / DDIM / SurvAD / SD-UNet).
+
+    Covers 2D convolutional + self-attention UNets operating on spatial latents
+    ``[B, in_channels, H, W] -> [B, out_channels, H, W]`` with sinusoidal timestep
+    conditioning and optional channel-concatenated reference conditioning.
+    """
+
+    sample_size: int = 32
+    in_channels: int = 4
+    out_channels: int = 4
+    layers_per_block: int = 2
+    block_out_channels: tuple[int, ...] = (128, 256, 512, 512)
+    down_block_types: tuple[str, ...] = (
+        "DownBlock2D",
+        "AttnDownBlock2D",
+        "AttnDownBlock2D",
+        "AttnDownBlock2D",
+    )
+    up_block_types: tuple[str, ...] = (
+        "AttnUpBlock2D",
+        "AttnUpBlock2D",
+        "AttnUpBlock2D",
+        "UpBlock2D",
+    )
+    attention_head_dim: int = 64
+    norm_num_groups: int = 32
+    norm_eps: float = 1e-5
+    dropout: float = 0.0
+    act_fn: str = "silu"
+    mid_block_add_attention: bool = True
+    model_type: str = "unet2d"
+
+    @property
+    def time_embed_dim(self) -> int:
+        return self.block_out_channels[0] * 4
+
+    def validate(self) -> None:
+        if min(
+            self.sample_size,
+            self.in_channels,
+            self.out_channels,
+            self.layers_per_block,
+            self.attention_head_dim,
+            self.norm_num_groups,
+        ) <= 0:
+            raise DiffusionConfigError("UNet2D core dimensions must be positive")
+        if not self.block_out_channels:
+            raise DiffusionConfigError("UNet2D block_out_channels must be non-empty")
+        if (
+            len(self.down_block_types) != len(self.block_out_channels)
+            or len(self.up_block_types) != len(self.block_out_channels)
+        ):
+            raise DiffusionConfigError(
+                "UNet2D down_block_types and up_block_types must match block_out_channels length"
+            )
+        valid_down = {"DownBlock2D", "AttnDownBlock2D"}
+        valid_up = {"UpBlock2D", "AttnUpBlock2D"}
+        for ch in self.block_out_channels:
+            if ch <= 0 or ch % self.norm_num_groups != 0:
+                raise DiffusionConfigError(
+                    f"UNet2D channel {ch} must be positive and divisible by norm_num_groups={self.norm_num_groups}"
+                )
+        for bt, ch in zip(self.down_block_types, self.block_out_channels):
+            if bt not in valid_down:
+                raise DiffusionConfigError(f"unsupported UNet2D down block type {bt!r}")
+            if bt == "AttnDownBlock2D" and ch % self.attention_head_dim != 0:
+                raise DiffusionConfigError(
+                    f"AttnDownBlock2D channels {ch} not divisible by attention_head_dim={self.attention_head_dim}"
+                )
+        for bt, ch in zip(self.up_block_types, reversed(self.block_out_channels)):
+            if bt not in valid_up:
+                raise DiffusionConfigError(f"unsupported UNet2D up block type {bt!r}")
+            if bt == "AttnUpBlock2D" and ch % self.attention_head_dim != 0:
+                raise DiffusionConfigError(
+                    f"AttnUpBlock2D channels {ch} not divisible by attention_head_dim={self.attention_head_dim}"
+                )
+        if self.dropout < 0.0 or self.dropout >= 1.0:
+            raise DiffusionConfigError("UNet2D dropout must be in [0, 1)")
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> UNet2DGeometry:
+        ch_raw = raw.get("block_out_channels", (128, 256, 512, 512))
+        block_out = tuple(int(c) for c in ch_raw)
+        down_raw = raw.get(
+            "down_block_types",
+            ("DownBlock2D",) + ("AttnDownBlock2D",) * max(0, len(block_out) - 1),
+        )
+        up_raw = raw.get(
+            "up_block_types",
+            ("AttnUpBlock2D",) * max(0, len(block_out) - 1) + ("UpBlock2D",),
+        )
+        geom = cls(
+            sample_size=int(raw.get("sample_size") or 32),
+            in_channels=int(raw.get("in_channels") or 4),
+            out_channels=int(raw.get("out_channels") or 4),
+            layers_per_block=int(raw.get("layers_per_block") or 2),
+            block_out_channels=block_out,
+            down_block_types=tuple(str(x) for x in down_raw),
+            up_block_types=tuple(str(x) for x in up_raw),
+            attention_head_dim=int(raw.get("attention_head_dim") or 64),
+            norm_num_groups=int(raw.get("norm_num_groups") or 32),
+            norm_eps=float(raw.get("norm_eps") or 1e-5),
+            dropout=float(raw.get("dropout") or 0.0),
+            act_fn=str(raw.get("act_fn") or "silu").lower(),
+            mid_block_add_attention=bool(raw.get("mid_block_add_attention", True)),
+            model_type=str(raw.get("model_type") or "unet2d"),
+        )
+        geom.validate()
+        return geom
+
+    @classmethod
+    def from_path(cls, path: str | Path) -> UNet2DGeometry:
+        root = Path(path)
+        cfg = root / "config.json" if root.is_dir() else root
+        raw = json.loads(cfg.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise DiffusionConfigError("UNet2D config must be a JSON object")
+        return cls.from_dict(raw)
+
+
+@dataclass(frozen=True, slots=True)
+class AutoencoderKLGeometry:
+    """Architecture-agnostic Latent Diffusion VAE (SD-VAE / SDXL-VAE / Flux-VAE)."""
+
+    in_channels: int = 3
+    out_channels: int = 3
+    latent_channels: int = 4
+    block_out_channels: tuple[int, ...] = (128, 256, 512, 512)
+    layers_per_block: int = 2
+    norm_num_groups: int = 32
+    norm_eps: float = 1e-6
+    scaling_factor: float = 0.18215
+    shift_factor: float = 0.0
+    double_z: bool = True
+    use_quant_conv: bool = True
+    use_post_quant_conv: bool = True
+    mid_block_add_attention: bool = True
+    force_fp32: bool = True
+    act_fn: str = "silu"
+    model_type: str = "autoencoder_kl"
+
+    @property
+    def downsample_factor(self) -> int:
+        return 2 ** max(0, len(self.block_out_channels) - 1)
+
+    def validate(self) -> None:
+        if min(
+            self.in_channels,
+            self.out_channels,
+            self.latent_channels,
+            self.layers_per_block,
+            self.norm_num_groups,
+        ) <= 0:
+            raise DiffusionConfigError("AutoencoderKL core dimensions must be positive")
+        if not self.block_out_channels:
+            raise DiffusionConfigError("AutoencoderKL block_out_channels must be non-empty")
+        for ch in self.block_out_channels:
+            if ch <= 0 or ch % self.norm_num_groups != 0:
+                raise DiffusionConfigError(
+                    f"AutoencoderKL channel {ch} must be divisible by norm_num_groups={self.norm_num_groups}"
+                )
+        if self.scaling_factor <= 0.0:
+            raise DiffusionConfigError("AutoencoderKL scaling_factor must be positive")
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> AutoencoderKLGeometry:
+        ch_raw = raw.get("block_out_channels", (128, 256, 512, 512))
+        geom = cls(
+            in_channels=int(raw.get("in_channels") or 3),
+            out_channels=int(raw.get("out_channels") or 3),
+            latent_channels=int(raw.get("latent_channels") or 4),
+            block_out_channels=tuple(int(c) for c in ch_raw),
+            layers_per_block=int(raw.get("layers_per_block") or 2),
+            norm_num_groups=int(raw.get("norm_num_groups") or 32),
+            norm_eps=float(raw.get("norm_eps") or 1e-6),
+            scaling_factor=float(raw.get("scaling_factor") or 0.18215),
+            shift_factor=float(raw.get("shift_factor") or 0.0),
+            double_z=bool(raw.get("double_z", True)),
+            use_quant_conv=bool(raw.get("use_quant_conv", True)),
+            use_post_quant_conv=bool(raw.get("use_post_quant_conv", True)),
+            mid_block_add_attention=bool(raw.get("mid_block_add_attention", True)),
+            force_fp32=bool(raw.get("force_fp32", True)),
+            act_fn=str(raw.get("act_fn") or "silu").lower(),
+            model_type=str(raw.get("model_type") or "autoencoder_kl"),
+        )
+        geom.validate()
+        return geom
+
+    @classmethod
+    def from_path(cls, path: str | Path) -> AutoencoderKLGeometry:
+        root = Path(path)
+        cfg = root / "config.json" if root.is_dir() else root
+        raw = json.loads(cfg.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise DiffusionConfigError("AutoencoderKL config must be a JSON object")
+        return cls.from_dict(raw)
+
+
+@dataclass(frozen=True, slots=True)
+class DiffusionSchedulerSpec:
+    """Unified discrete/continuous diffusion noise schedule & sampler contract.
+
+    Covers DDIM (deterministic ``eta=0``), DDPM (ancestral ``eta=1``),
+    exposure-bias ``anchor`` baseline, and Flow-Matching Euler ODE under one
+    GPU-free SSOT schema shared by inference, training, and RL distillation.
+    """
+
+    num_train_timesteps: int = 1000
+    schedule: str = "cosine"  # "cosine" | "linear" | "flow_matching"
+    prediction_type: str = "sample"  # "sample" (x0) | "epsilon" | "v_prediction" | "velocity"
+    default_sampler: str = "ddim"  # "ddim" | "ddpm" | "anchor" | "euler"
+    cosine_s: float = 0.008
+    beta_start: float = 0.00085
+    beta_end: float = 0.012
+    beta_max: float = 0.999
+
+    def validate(self) -> None:
+        if self.num_train_timesteps <= 0:
+            raise DiffusionConfigError("num_train_timesteps must be positive")
+        if self.schedule not in {"cosine", "linear", "flow_matching"}:
+            raise DiffusionConfigError(f"unsupported diffusion schedule {self.schedule!r}")
+        if self.prediction_type not in {"sample", "epsilon", "v_prediction", "velocity"}:
+            raise DiffusionConfigError(
+                f"unsupported diffusion prediction_type {self.prediction_type!r}"
+            )
+        if self.default_sampler not in {"ddim", "ddpm", "anchor", "euler"}:
+            raise DiffusionConfigError(
+                f"unsupported diffusion sampler {self.default_sampler!r}"
+            )
+        if not 0.0 < self.beta_max < 1.0:
+            raise DiffusionConfigError("beta_max must be in (0, 1)")
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> DiffusionSchedulerSpec:
+        spec = cls(
+            num_train_timesteps=int(
+                raw.get("num_train_timesteps") or raw.get("T") or 1000
+            ),
+            schedule=str(raw.get("schedule") or "cosine").lower(),
+            prediction_type=str(raw.get("prediction_type") or "sample").lower(),
+            default_sampler=str(
+                raw.get("default_sampler") or raw.get("sampler") or "ddim"
+            ).lower(),
+            cosine_s=float(raw.get("cosine_s") or 0.008),
+            beta_start=float(raw.get("beta_start") or 0.00085),
+            beta_end=float(raw.get("beta_end") or 0.012),
+            beta_max=float(raw.get("beta_max") or 0.999),
+        )
+        spec.validate()
+        return spec
+
+
 __all__ = [
+    "AutoencoderKLGeometry",
+    "AvatarGeometry",
     "BlockDiffusionLMGeometry",
     "DiffusionConfigError",
-    "AvatarGeometry",
+    "DiffusionSchedulerSpec",
     "DiTGeometry",
+    "UNet2DGeometry",
 ]

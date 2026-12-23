@@ -25,18 +25,23 @@ from megainfer.contracts.diffusion_modules import (
     AvatarChunk,
     AvatarFlowModel,
     FlowSampleOutput,
+    UnifiedDiffusionScheduler,
+    UniversalAutoencoderKL,
     UniversalBlockDiffusionLM,
     UniversalDiTModel,
+    UniversalUNet2D,
 )
 from megainfer.contracts.digest import hash_named_tensor_bytes
 from megainfer.diffusion_cache.config import (
     DiTCacheConfig,
     DLLMCacheConfig,
     RollingTemporalCacheConfig,
+    UNetStageCacheConfig,
 )
 from megainfer.diffusion_cache.cross_attn import DiTCacheSession
 from megainfer.diffusion_cache.dllm_cache import DLLMKVCache
 from megainfer.diffusion_cache.temporal_kv import RollingTemporalKVCache
+from megainfer.diffusion_cache.unet_cache import UNetStageCacheContext
 
 
 class DiffusionEngineError(RuntimeError):
@@ -108,6 +113,37 @@ class AvatarStreamRequest:
     temporal_cache_config: RollingTemporalCacheConfig | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class UNetReconstructRequest:
+    """Serving / evaluation request for partial-noise latent UNet2D reconstruction."""
+
+    latents: tp.Tensor
+    t_start: int
+    num_steps: int
+    noise: tp.Tensor | None = None
+    ref: tp.Tensor | None = None
+    sampler: str | None = None
+    eps_scale: float = 1.0
+    fresh_noise: list[tp.Tensor] | None = None
+    decode_images: bool = False
+    return_traj: bool = False
+    cache_config: UNetStageCacheConfig | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UNetReconstructResult:
+    """Structured result for one UNet2D latent reconstruction request."""
+
+    latents: tp.Tensor
+    images: tp.Tensor | None
+    trajectory: list[dict[str, Any]] | None
+    total_steps: int
+    cached_steps: int
+    latency_ms: float
+    weight_version: int
+    cache_telemetry: dict[str, float | int] | None = None
+
+
 @dataclass(slots=True)
 class DiffusionEngineMetrics:
     """Observable runtime telemetry for ``DiffusionEngine``."""
@@ -136,21 +172,42 @@ class DiffusionEngineMetrics:
 
 
 class DiffusionEngine:
-    """Unified TensorPlay-native serving engine for DiT, Block dLLM, and Talking Avatars."""
+    """Unified TensorPlay-native serving engine for DiT, UNet2D, Block dLLM, and Avatars."""
 
     def __init__(
         self,
-        model: UniversalDiTModel | UniversalBlockDiffusionLM | AvatarFlowModel,
+        model: UniversalDiTModel
+        | UniversalUNet2D
+        | UniversalBlockDiffusionLM
+        | AvatarFlowModel,
         *,
+        vae: UniversalAutoencoderKL | None = None,
+        scheduler: UnifiedDiffusionScheduler | None = None,
         default_dit_cache: DiTCacheConfig | None = None,
+        default_unet_cache: UNetStageCacheConfig | None = None,
         default_dllm_cache: DLLMCacheConfig | None = None,
         default_temporal_cache: RollingTemporalCacheConfig | None = None,
+        compile_model: bool = False,
+        compile_vae: bool = False,
+        amp_dtype: Any | None = None,
     ) -> None:
         self.model = model
         self.model.eval()
+        self.vae = vae
+        if self.vae is not None:
+            self.vae.eval()
+        self.scheduler = scheduler
         self.default_dit_cache = default_dit_cache
+        self.default_unet_cache = default_unet_cache
         self.default_dllm_cache = default_dllm_cache
         self.default_temporal_cache = default_temporal_cache
+        self.amp_dtype = amp_dtype
+        self._compiled_model = tp.compile(self.model) if compile_model else None
+        self._compiled_vae_decode = (
+            tp.compile(self.vae.decode_latents)
+            if (compile_vae and self.vae is not None)
+            else None
+        )
         self.weight_version: int = 0
         self.weight_digest: str = self._compute_weight_digest()
         self.metrics = DiffusionEngineMetrics()
@@ -163,6 +220,8 @@ class DiffusionEngine:
             return "dllm"
         if isinstance(self.model, UniversalDiTModel):
             return "dit"
+        if isinstance(self.model, UniversalUNet2D):
+            return "unet2d"
         return type(self.model).__name__
 
     def _compute_weight_digest(self) -> str:
@@ -353,6 +412,91 @@ class DiffusionEngine:
         self.metrics.total_latency_ms += dt_ms
         self.metrics.last_cache_telemetry = last_tel
 
+    @tp.no_grad()
+    def reconstruct_latents(
+        self,
+        request: UNetReconstructRequest,
+        *,
+        stage_cache: UNetStageCacheContext | None = None,
+    ) -> UNetReconstructResult:
+        """Execute one partial-noise UNet2D latent reconstruction (with optional VAE decode)."""
+
+        if not isinstance(self.model, UniversalUNet2D):
+            raise DiffusionEngineError(
+                f"reconstruct_latents requires UniversalUNet2D, got {self.kind!r}"
+            )
+        scheduler = self.scheduler or UnifiedDiffusionScheduler().to(request.latents.device)
+        t0 = time.perf_counter()
+        z0 = request.latents
+        cache_ctx: UNetStageCacheContext | None = stage_cache
+        if cache_ctx is None:
+            cache_cfg = (
+                request.cache_config
+                if request.cache_config is not None
+                else self.default_unet_cache
+            )
+            if cache_cfg is not None and cache_cfg.enabled:
+                cache_ctx = UNetStageCacheContext(cache_cfg)
+        elif cache_ctx is not None:
+            cache_ctx.reset()
+
+        if request.num_steps == 0:
+            z_rec = z0
+            traj: list[dict[str, Any]] | None = [] if request.return_traj else None
+        else:
+            noise = request.noise if request.noise is not None else tp.randn_like(z0)
+            t_start = tp.full((z0.shape[0],), request.t_start, device=z0.device, dtype=tp.long)
+            x_start = scheduler.q_sample(z0, t_start, noise)
+            dev_type = "cuda" if str(z0.device).startswith("cuda") else "cpu"
+            use_amp = self.amp_dtype is not None and dev_type == "cuda"
+            runner = self._compiled_model if (self._compiled_model is not None and cache_ctx is None) else self.model
+
+            def _step_fn(x_t: tp.Tensor, tt: tp.Tensor) -> tp.Tensor:
+                with tp.autocast(dev_type, dtype=self.amp_dtype, enabled=use_amp):
+                    if cache_ctx is not None:
+                        return self.model(x_t, tt, request.ref, stage_cache=cache_ctx)
+                    return runner(x_t, tt, request.ref)
+
+            out = scheduler.rollout(
+                _step_fn,
+                x_start,
+                request.t_start,
+                request.num_steps,
+                return_traj=request.return_traj,
+                sampler=request.sampler,
+                eps_scale=request.eps_scale,
+                noise0=noise,
+                fresh=request.fresh_noise,
+            )
+            if request.return_traj:
+                z_rec, traj = out  # type: ignore[misc]
+            else:
+                z_rec, traj = out, None  # type: ignore[assignment]
+
+        images: tp.Tensor | None = None
+        if request.decode_images:
+            if self.vae is None:
+                raise DiffusionEngineError("decode_images=True requires a VAE attached to DiffusionEngine")
+            decode_fn = self._compiled_vae_decode or self.vae.decode_latents
+            images = decode_fn(z_rec)
+
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        tel = cache_ctx.telemetry.snapshot() if cache_ctx is not None else None
+        cached_steps = int(tel["cached_steps"]) if tel is not None else 0
+        self.metrics.requests_completed += 1
+        self.metrics.total_latency_ms += dt_ms
+        self.metrics.last_cache_telemetry = tel
+        return UNetReconstructResult(
+            latents=z_rec,
+            images=images,
+            trajectory=traj,
+            total_steps=request.num_steps,
+            cached_steps=cached_steps,
+            latency_ms=dt_ms,
+            weight_version=self.weight_version,
+            cache_telemetry=tel,
+        )
+
     def snapshot_metrics(self) -> dict[str, Any]:
         return self.metrics.snapshot(
             weight_version=self.weight_version,
@@ -369,4 +513,6 @@ __all__ = [
     "DiffusionEngineMetrics",
     "DiffusionGenerationRequest",
     "DiffusionGenerationResult",
+    "UNetReconstructRequest",
+    "UNetReconstructResult",
 ]

@@ -1156,10 +1156,26 @@ class AvatarFlowModel(nn.Module):
             )
 
 
+from megainfer.contracts.latent_diffusion_modules import (
+    UnifiedDiffusionScheduler,
+    UniversalAutoencoderKL,
+    UniversalUNet2D,
+    cosine_alphas_cumprod,
+    ddim_timesteps,
+    linear_alphas_cumprod,
+)
+
+
 __all__ = [
     "AvatarChunk",
     "AvatarFlowModel",
     "FlowSampleOutput",
+    "UnifiedDiffusionScheduler",
+    "UniversalAutoencoderKL",
     "UniversalBlockDiffusionLM",
     "UniversalDiTModel",
+    "UniversalUNet2D",
+    "cosine_alphas_cumprod",
+    "ddim_timesteps",
+    "linear_alphas_cumprod",
 ]

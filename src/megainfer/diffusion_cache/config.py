@@ -144,6 +144,38 @@ class RollingTemporalCacheConfig:
             raise DiffusionCacheError("sink_tokens must be in [0, max_window_tokens)")
 
 
+@dataclass(frozen=True, slots=True)
+class UNetStageCacheConfig:
+    """DeepCache / residual-gated deep-branch cache for 2D Latent Diffusion UNets.
+
+    Always evaluates the shallowest ``branch_depth`` encoder and decoder stages
+    so high-frequency spatial skip connections stay fresh, while caching/calibrating
+    the deep branch (``down_blocks[branch_depth:] -> mid_block -> up_blocks[:-branch_depth]``)
+    across adjacent denoising steps.
+    """
+
+    enabled: bool = True
+    branch_depth: int = 1
+    cache_interval: int = 2
+    warmup_steps: int = 1
+    residual_diff_threshold: float | None = None
+    max_continuous_cached_steps: int = 2
+    calibrator: CalibratorConfig = CalibratorConfig()
+
+    def validate(self) -> None:
+        if self.branch_depth <= 0:
+            raise DiffusionCacheError("UNetStageCache branch_depth must be positive")
+        if self.cache_interval <= 0:
+            raise DiffusionCacheError("UNetStageCache cache_interval must be positive")
+        if self.warmup_steps < 0:
+            raise DiffusionCacheError("UNetStageCache warmup_steps must be non-negative")
+        if self.residual_diff_threshold is not None and self.residual_diff_threshold < 0.0:
+            raise DiffusionCacheError("UNetStageCache residual_diff_threshold must be non-negative")
+        if self.max_continuous_cached_steps < 0:
+            raise DiffusionCacheError("UNetStageCache max_continuous_cached_steps must be non-negative")
+        self.calibrator.validate()
+
+
 __all__ = [
     "CFGCacheConfig",
     "CalibratorConfig",
@@ -154,4 +186,5 @@ __all__ = [
     "MAX_HICACHE_ORDER",
     "RollingTemporalCacheConfig",
     "TeaCacheConfig",
+    "UNetStageCacheConfig",
 ]

@@ -31,6 +31,11 @@ from megainfer.manifest.schema import (
     has_manifest,
     hash_file_sha256,
 )
+from megainfer.manifest.search_lock import (
+    benchmark_kernel_candidate,
+    promote_kernel_to_manifest,
+    verify_package_with_lock,
+)
 from megainfer.manifest.verify import (
     ManifestVerificationReport,
     manifest_to_model_spec,
@@ -79,13 +84,16 @@ __all__ = [
     "ProgramDecl",
     "StateDecl",
     "WeightDecl",
+    "benchmark_kernel_candidate",
     "compile_checkpoint_to_manifest",
     "compile_hf_config_to_manifest",
     "has_manifest",
     "hash_file_sha256",
     "manifest_to_model_spec",
+    "promote_kernel_to_manifest",
     "read_safetensors_shapes",
     "try_compile_day0_manifest",
     "verify_manifest",
     "verify_manifest_package",
+    "verify_package_with_lock",
 ]
