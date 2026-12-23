@@ -71,13 +71,13 @@ class _LoweredProgram:
 class _ManifestModelConfig:
     """Minimal config view expected by ``Engine`` and ``PagedKVCache``."""
 
-    def __init__(self, meta: ManifestMetadata) -> None:
+    def __init__(self, meta: ManifestMetadata, *, tp_size: int = 1) -> None:
         self.model_type = meta.model_type
         self.vocab_size = meta.vocab_size
         self.hidden_size = meta.hidden_size
         self.num_hidden_layers = meta.num_layers
-        self.num_attention_heads = meta.num_attention_heads
-        self.num_key_value_heads = meta.num_key_value_heads
+        self.num_attention_heads = meta.num_attention_heads // tp_size
+        self.num_key_value_heads = meta.num_key_value_heads // tp_size
         self.head_dim = meta.head_dim
         self.max_position_embeddings = meta.max_position_embeddings
         self.rms_norm_eps = meta.rms_norm_eps
@@ -85,6 +85,143 @@ class _ManifestModelConfig:
         self.tie_word_embeddings = meta.tie_word_embeddings
         self.vision_config: Any = None
         self.audio_config: Any = None
+
+
+def _tp_shard_kind(weight_name: str) -> str:
+    """Classify a manifest weight name into its Megatron-LM TP sharding rule."""
+
+    if weight_name.endswith((".self_attn.qkv.weight", ".self_attn.qkv.bias")):
+        return "qkv"
+    if weight_name.endswith(
+        (
+            ".self_attn.sinks",
+            ".mlp.fc1.weight",
+            ".mlp.fc1.bias",
+        )
+    ):
+        return "col_dim0"
+    if weight_name.endswith(
+        (
+            ".mlp.gate_up.weight",
+            ".mlp.gate_up.bias",
+            ".mlp.shared_expert.gate_up.weight",
+        )
+    ):
+        return "gate_up_dim0"
+    if weight_name.endswith(
+        (
+            ".self_attn.o_proj.weight",
+            ".mlp.down_proj.weight",
+            ".mlp.shared_expert.down_proj.weight",
+        )
+    ):
+        return "row_dim1"
+    if weight_name.endswith(
+        (
+            ".mlp.experts.gate_up.weight",
+            ".mlp.experts.gate_up.bias",
+        )
+    ):
+        return "experts_gate_up_dim1"
+    if weight_name.endswith(".mlp.experts.down.weight"):
+        return "experts_down_dim2"
+    if weight_name.endswith(".mlp.experts.down.bias"):
+        return "rank0_only"
+    return "replicated"
+
+
+def _tp_div(size: int, tp_size: int, what: str) -> int:
+    if size % tp_size != 0:
+        raise ManifestError(f"{what} ({size}) is not divisible by tp_size={tp_size}")
+    return size // tp_size
+
+
+def _tp_local_shape(
+    weight_name: str,
+    shape: tuple[int, ...],
+    tp_size: int,
+) -> tuple[int, ...]:
+    if tp_size <= 1:
+        return shape
+    kind = _tp_shard_kind(weight_name)
+    if kind in {"qkv", "col_dim0", "gate_up_dim0"}:
+        return (_tp_div(shape[0], tp_size, weight_name), *shape[1:])
+    if kind == "row_dim1":
+        return (shape[0], _tp_div(shape[1], tp_size, weight_name), *shape[2:])
+    if kind == "experts_gate_up_dim1":
+        return (shape[0], _tp_div(shape[1], tp_size, weight_name), *shape[2:])
+    if kind == "experts_down_dim2":
+        return (shape[0], shape[1], _tp_div(shape[2], tp_size, weight_name))
+    return shape
+
+
+def _tp_slice_axis(
+    tensor: tensorplay.Tensor,
+    axis: int,
+    tp_size: int,
+    tp_rank: int,
+    what: str,
+) -> tensorplay.Tensor:
+    full = int(tensor.shape[axis])
+    local = _tp_div(full, tp_size, what)
+    start = tp_rank * local
+    return tensor.narrow(axis, start, local).contiguous()
+
+
+def _tp_shard_full_tensor(
+    weight_name: str,
+    tensor: tensorplay.Tensor,
+    *,
+    tp_size: int,
+    tp_rank: int,
+    meta: ManifestMetadata,
+) -> tensorplay.Tensor:
+    if tp_size <= 1:
+        return tensor
+    kind = _tp_shard_kind(weight_name)
+    if kind == "replicated":
+        return tensor
+    if kind == "rank0_only":
+        return tensor if tp_rank == 0 else tensorplay.zeros_like(tensor)
+    if kind == "col_dim0":
+        return _tp_slice_axis(tensor, 0, tp_size, tp_rank, weight_name)
+    if kind == "row_dim1":
+        return _tp_slice_axis(tensor, 1, tp_size, tp_rank, weight_name)
+    if kind == "qkv":
+        q_w = meta.num_attention_heads * meta.head_dim
+        kv_w = meta.num_key_value_heads * meta.head_dim
+        q, k, v = tensor.split((q_w, kv_w, kv_w), dim=0)
+        return tensorplay.cat(
+            (
+                _tp_slice_axis(q, 0, tp_size, tp_rank, f"{weight_name}.q"),
+                _tp_slice_axis(k, 0, tp_size, tp_rank, f"{weight_name}.k"),
+                _tp_slice_axis(v, 0, tp_size, tp_rank, f"{weight_name}.v"),
+            ),
+            dim=0,
+        )
+    if kind == "gate_up_dim0":
+        half = _tp_div(int(tensor.shape[0]), 2, weight_name)
+        gate, up = tensor.split((half, half), dim=0)
+        return tensorplay.cat(
+            (
+                _tp_slice_axis(gate, 0, tp_size, tp_rank, f"{weight_name}.gate"),
+                _tp_slice_axis(up, 0, tp_size, tp_rank, f"{weight_name}.up"),
+            ),
+            dim=0,
+        )
+    if kind == "experts_gate_up_dim1":
+        half = _tp_div(int(tensor.shape[1]), 2, weight_name)
+        gate, up = tensor.split((half, half), dim=1)
+        return tensorplay.cat(
+            (
+                _tp_slice_axis(gate, 1, tp_size, tp_rank, f"{weight_name}.gate"),
+                _tp_slice_axis(up, 1, tp_size, tp_rank, f"{weight_name}.up"),
+            ),
+            dim=1,
+        )
+    if kind == "experts_down_dim2":
+        return _tp_slice_axis(tensor, 2, tp_size, tp_rank, weight_name)
+    return tensor
 
 
 def _load_pinned_kernel_callable(
@@ -360,18 +497,41 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         dtype: tensorplay.dtype,
         kernel_policy: KernelPolicy | None = None,
         kernel_bindings: KernelBindings | None = None,
+        tp_size: int = 1,
+        tp_rank: int = 0,
         collective: CollectiveGroup | None = None,
     ) -> None:
         super().__init__()
+        if tp_size <= 0 or not (0 <= tp_rank < tp_size):
+            raise ManifestError(
+                f"invalid TP geometry: tp_size={tp_size}, tp_rank={tp_rank}"
+            )
+        if tp_size > 1:
+            _tp_div(manifest.metadata.num_attention_heads, tp_size, "num_attention_heads")
+            _tp_div(manifest.metadata.num_key_value_heads, tp_size, "num_key_value_heads")
+            for prog in manifest.programs:
+                for call in prog.calls:
+                    if call.op in {"mla_attention", "gated_delta_net", "short_conv1d"}:
+                        raise ManifestError(
+                            f"TP>1 is not supported for manifest op {call.op!r} yet"
+                        )
+            for decl in manifest.weights:
+                if decl.name.endswith((".self_attn.q_gate_proj.weight", ".self_attn.kv.weight")):
+                    raise ManifestError(
+                        f"TP>1 is not supported for split gated-attention weight {decl.name!r} yet"
+                    )
         self.manifest = manifest
         self.package_root = package_root
         self.device = tensorplay.device(device)
         self.dtype = dtype
-        self.config = _ManifestModelConfig(manifest.metadata)
+        self.tp_size = int(tp_size)
+        self.tp_rank = int(tp_rank)
+        self.collective = collective or NOOP_COLLECTIVE
+        self.config = _ManifestModelConfig(manifest.metadata, tp_size=self.tp_size)
         self.num_kv_cache_layers = (
             manifest.metadata.num_layers * max(1, manifest.metadata.num_loops)
         )
-        self._all_reduce = bind_all_reduce(collective or NOOP_COLLECTIVE)
+        self._all_reduce = bind_all_reduce(self.collective)
         self.kernel_policy = kernel_policy or KernelPolicy(
             use_triton=self.device.type == "cuda"
         )
@@ -396,7 +556,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             persistent=False,
         )
 
-        # Allocate declared weights; alias weights share the underlying Parameter.
+        # Allocate declared weights (sharded per TP rank when tp_size > 1).
         self._weight_map: dict[str, nn.Parameter] = {}
         self._weight_params = nn.ParameterDict()
         for decl in manifest.weights:
@@ -412,8 +572,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 )
                 else self.dtype
             )
+            local_shape = _tp_local_shape(decl.name, decl.shape, self.tp_size)
             param = allocated_parameter(
-                decl.shape, device=self.device, dtype=param_dtype
+                local_shape, device=self.device, dtype=param_dtype
             )
             safe_key = decl.name.replace(".", "__")
             self._weight_params[safe_key] = param
@@ -457,6 +618,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         kernel_bindings: KernelBindings | None = None,
         enable_mtp: bool = False,
         mtp_model_path: str | Path | None = None,
+        tp_size: int = 1,
+        tp_rank: int = 0,
+        collective: CollectiveGroup | None = None,
     ) -> tuple[ManifestModel, WeightLoadReport]:
         root = Path(model_path)
         pkg_root = root if root.is_dir() else root.parent
@@ -470,6 +634,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             kernel_bindings=kernel_bindings,
             enable_mtp=enable_mtp,
             mtp_model_path=mtp_model_path,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            collective=collective,
             _already_verified=True,
         )
 
@@ -485,6 +652,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         kernel_bindings: KernelBindings | None = None,
         enable_mtp: bool = False,
         mtp_model_path: str | Path | None = None,
+        tp_size: int = 1,
+        tp_rank: int = 0,
+        collective: CollectiveGroup | None = None,
         _already_verified: bool = False,
     ) -> tuple[ManifestModel, WeightLoadReport]:
         pkg_root = Path(package_root)
@@ -501,6 +671,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             dtype=dtype,
             kernel_policy=kernel_policy,
             kernel_bindings=kernel_bindings,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            collective=collective,
         )
         load_report = model.load_weights(pkg_root)
         model._attach_multimodal_towers(pkg_root)
@@ -730,8 +903,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         dim0: int,
     ) -> tuple[tuple[int, int], ...] | None:
         meta = self.manifest.metadata
-        q_width = meta.num_attention_heads * meta.head_dim
-        kv_width = meta.num_key_value_heads * meta.head_dim
+        q_width = self.config.num_attention_heads * meta.head_dim
+        kv_width = self.config.num_key_value_heads * meta.head_dim
         if (
             num_sources == 3
             and ".qkv." in decl_name
@@ -858,6 +1031,14 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         k = packed[:, groups].reshape(kv_w, meta.hidden_size)
                         v = packed[:, groups + 1].reshape(kv_w, meta.hidden_size)
                         src_t = tensorplay.cat((q, k, v), dim=0)
+                    if self.tp_size > 1:
+                        src_t = _tp_shard_full_tensor(
+                            tname,
+                            src_t,
+                            tp_size=self.tp_size,
+                            tp_rank=self.tp_rank,
+                            meta=self.manifest.metadata,
+                        )
                     if tuple(src_t.shape) != tuple(target.shape):
                         raise ManifestError(
                             f"weight {tname!r} shape mismatch: "
@@ -870,12 +1051,25 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 slice_info = direct_slices.get(name)
                 if slice_info is not None:
                     tname, idx, target_view = slice_info
-                    if tuple(tensor.shape) != tuple(target_view.shape):
+                    src_slice = tensor.to(device=self.device, dtype=target_view.dtype)
+                    if self.tp_size > 1:
+                        kind = _tp_shard_kind(tname)
+                        if kind in {"qkv", "gate_up_dim0", "col_dim0", "experts_gate_up_dim1"}:
+                            src_slice = _tp_slice_axis(
+                                src_slice, 0, self.tp_size, self.tp_rank, name
+                            )
+                        elif kind == "experts_down_dim2":
+                            src_slice = _tp_slice_axis(
+                                src_slice, 1, self.tp_size, self.tp_rank, name
+                            )
+                        elif kind == "rank0_only" and self.tp_rank > 0:
+                            src_slice = tensorplay.zeros_like(src_slice)
+                    if tuple(src_slice.shape) != tuple(target_view.shape):
                         raise ManifestError(
                             f"weight slice {name!r} for {tname!r} shape mismatch: "
-                            f"expected {tuple(target_view.shape)}, got {tuple(tensor.shape)}"
+                            f"expected {tuple(target_view.shape)}, got {tuple(src_slice.shape)}"
                         )
-                    target_view.copy_(tensor.to(device=self.device, dtype=target_view.dtype))
+                    target_view.copy_(src_slice)
                     seen = seen_slices[tname]
                     seen.add(idx)
                     if partial or len(seen) == expected_slice_counts[tname]:
@@ -890,6 +1084,14 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     if all(p is not None for p in parts):
                         _count, target = staged_decls[tname]
                         packed = tensorplay.cat(parts, dim=0)
+                        if self.tp_size > 1:
+                            packed = _tp_shard_full_tensor(
+                                tname,
+                                packed,
+                                tp_size=self.tp_size,
+                                tp_rank=self.tp_rank,
+                                meta=self.manifest.metadata,
+                            )
                         if tuple(packed.shape) != tuple(target.shape):
                             raise ManifestError(
                                 f"packed weight {tname!r} shape mismatch: "
@@ -1093,6 +1295,10 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             bias = bound_weights[1] if len(bound_weights) > 1 else None
             linear_fn = core.linear
             lora_binding = self._resolve_lora_linear_target(call.weights[0])
+            needs_tp_reduce = (
+                self.tp_size > 1 and _tp_shard_kind(call.weights[0]) == "row_dim1"
+            )
+            reduce_fn = self._all_reduce
             if lora_binding is not None and self._lora is not None:
                 lora_layer_idx, lora_target = lora_binding
                 lora_state = self._lora
@@ -1107,21 +1313,46 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     _ls=lora_state,
                     _li=lora_layer_idx,
                     _lt=lora_target,
+                    _red=needs_tp_reduce,
+                    _rf=reduce_fn,
                 ) -> tensorplay.Tensor:
+                    if _red:
+                        out = _lf(x, _w)
+                        if batch.lora_slots is not None:
+                            _ls.apply(_lt, x, out, batch.lora_slots, layer_index=_li)
+                        _rf(out)
+                        return out if _b is None else out + _b
                     out = _lf(x, _w) if _b is None else F.linear(x, _w, _b)
                     if batch.lora_slots is not None:
                         _ls.apply(_lt, x, out, batch.lora_slots, layer_index=_li)
                     return out
 
                 fn = _run_lora_linear
+            elif needs_tp_reduce:
+                def _run_tp_row_linear(
+                    batch: ExecutionBatch,
+                    cache: PagedKVCache,
+                    x: tensorplay.Tensor,
+                    _w=weight,
+                    _b=bias,
+                    _lf=linear_fn,
+                    _rf=reduce_fn,
+                ) -> tensorplay.Tensor:
+                    out = _lf(x, _w)
+                    _rf(out)
+                    return out if _b is None else out + _b
+
+                fn = _run_tp_row_linear
             elif bias is None:
                 fn = lambda batch, cache, x, _w=weight, _f=linear_fn: _f(x, _w)
             else:
                 fn = lambda batch, cache, x, _w=weight, _b=bias: F.linear(x, _w, _b)
         elif call.op == "qkv_rope_kv_write":
             layer_idx = int(attrs["layer_index"])
-            num_heads = int(attrs["num_heads"])
-            num_kv_heads = int(attrs["num_kv_heads"])
+            num_heads = _tp_div(int(attrs["num_heads"]), self.tp_size, "num_heads")
+            num_kv_heads = _tp_div(
+                int(attrs["num_kv_heads"]), self.tp_size, "num_kv_heads"
+            )
             head_dim = int(attrs["head_dim"])
             q_width = num_heads * head_dim
             kv_width = num_kv_heads * head_dim
@@ -1636,7 +1867,10 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                             else _mk.routed_fallback
                         )
                         out = routed_impl(x, _guw, _dw, topk_ids, topk_weights)
-                    return out * _rs if _rs != 1.0 else out
+                    out = out * _rs if _rs != 1.0 else out
+                    if self.tp_size > 1:
+                        self._all_reduce(out)
+                    return out
 
                 fn = _run_triton_moe
             else:
@@ -1673,7 +1907,10 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         swiglu_limit=_lim,
                         swiglu_alpha=_alp,
                     )
-                    return out * _rs if _rs != 1.0 else out
+                    out = out * _rs if _rs != 1.0 else out
+                    if self.tp_size > 1:
+                        self._all_reduce(out)
+                    return out
 
                 fn = _run_portable_moe
         elif call.op == "short_conv1d":

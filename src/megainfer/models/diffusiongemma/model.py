@@ -142,26 +142,19 @@ def _apply_rope(
     )
 
 
-class DiffusionKVCache:
-    """Contiguous per-layer encoder cache for one sequence.
+from megainfer.diffusion_cache.dllm_cache import ContiguousPrefixKVCache
 
+
+class DiffusionKVCache(ContiguousPrefixKVCache):
+    """Contiguous per-layer encoder cache for one DiffusionGemma sequence.
+
+    Thin typed adapter over :class:`megainfer.diffusion_cache.ContiguousPrefixKVCache`.
     The decoder reads it and appends nothing; only :meth:`DiffusionGemmaModel.encode`
     writes into it.  ``capacity`` covers the prompt plus every canvas that the
     request may append.
     """
 
-    __slots__ = ("keys", "values", "length", "capacity")
-
-    def __init__(
-        self,
-        keys: list[tensorplay.Tensor],
-        values: list[tensorplay.Tensor],
-        capacity: int,
-    ) -> None:
-        self.keys = keys
-        self.values = values
-        self.length = 0
-        self.capacity = capacity
+    __slots__ = ()
 
     @classmethod
     def allocate(
@@ -172,35 +165,14 @@ class DiffusionKVCache:
         if capacity <= 0:
             raise DiffusionGemmaError("KV cache capacity must be positive")
         config = model.config.text
-        keys: list[tensorplay.Tensor] = []
-        values: list[tensorplay.Tensor] = []
-        for layer in range(config.num_hidden_layers):
-            heads = config.layer_num_key_value_heads[layer]
-            head_dim = config.layer_head_dims[layer]
-            keys.append(
-                tensorplay.empty(
-                    (capacity, heads, head_dim),
-                    dtype=model.dtype,
-                    device=model.device,
-                )
-            )
-            values.append(
-                tensorplay.empty(
-                    (capacity, heads, head_dim),
-                    dtype=model.dtype,
-                    device=model.device,
-                )
-            )
-        return cls(keys, values, capacity)
-
-    def nbytes(self) -> int:
-        return sum(
-            int(tensor.numel()) * tensor.element_size()
-            for tensor in (*self.keys, *self.values)
+        base = cls.allocate_specs(
+            layer_num_kv_heads=config.layer_num_key_value_heads,
+            layer_head_dims=config.layer_head_dims,
+            capacity=capacity,
+            device=model.device,
+            dtype=model.dtype,
         )
-
-    def reset(self) -> None:
-        self.length = 0
+        return cls(base.keys, base.values, capacity)
 
 
 class _Projection(nn.Module):

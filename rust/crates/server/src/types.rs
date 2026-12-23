@@ -427,6 +427,143 @@ impl EmbeddingRequest {
     }
 }
 
+fn default_diffusion_steps() -> usize {
+    20
+}
+
+fn default_guidance_scale() -> f32 {
+    4.0
+}
+
+fn default_cache_strategy() -> String {
+    "dbcache".into()
+}
+
+fn default_calibrator() -> String {
+    "none".into()
+}
+
+/// Unified OpenAI-compatible request contract for `/v1/images/generations`
+/// and `/v1/videos/generations` routed to `DiffusionEngine`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DiffusionGenerationRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub negative_prompt: Option<String>,
+    #[serde(default = "default_diffusion_steps")]
+    pub num_steps: usize,
+    #[serde(default = "default_guidance_scale")]
+    pub guidance_scale: f32,
+    #[serde(default)]
+    pub width: Option<usize>,
+    #[serde(default)]
+    pub height: Option<usize>,
+    #[serde(default)]
+    pub num_frames: Option<usize>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default = "default_cache_strategy")]
+    pub cache_strategy: String,
+    #[serde(default = "default_calibrator")]
+    pub calibrator: String,
+}
+
+impl DiffusionGenerationRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.prompt.trim().is_empty() {
+            return Err("prompt must not be empty".into());
+        }
+        if self.num_steps == 0 || self.num_steps > 256 {
+            return Err("num_steps must be in 1..=256".into());
+        }
+        if !self.guidance_scale.is_finite() || self.guidance_scale < 0.0 {
+            return Err("guidance_scale must be finite and non-negative".into());
+        }
+        if !matches!(self.cache_strategy.as_str(), "none" | "dbcache" | "teacache") {
+            return Err(format!(
+                "unsupported cache_strategy {:?}",
+                self.cache_strategy
+            ));
+        }
+        if !matches!(self.calibrator.as_str(), "none" | "taylorseer" | "hicache") {
+            return Err(format!("unsupported calibrator {:?}", self.calibrator));
+        }
+        Ok(())
+    }
+}
+
+fn default_avatar_fps() -> f32 {
+    25.0
+}
+
+fn default_avatar_chunk_frames() -> usize {
+    16
+}
+
+fn default_avatar_overlap_frames() -> usize {
+    4
+}
+
+fn default_temporal_window() -> usize {
+    64
+}
+
+fn default_sink_tokens() -> usize {
+    4
+}
+
+/// Real-time audio-driven Talking Avatar streaming request contract for `/v1/avatar/stream`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AvatarStreamRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_avatar_fps")]
+    pub fps: f32,
+    #[serde(default = "default_avatar_chunk_frames")]
+    pub chunk_frames: usize,
+    #[serde(default = "default_avatar_overlap_frames")]
+    pub overlap_frames: usize,
+    #[serde(default = "default_diffusion_steps")]
+    pub num_steps: usize,
+    #[serde(default = "default_temporal_window")]
+    pub max_window_tokens: usize,
+    #[serde(default = "default_sink_tokens")]
+    pub sink_tokens: usize,
+    #[serde(default = "default_cache_strategy")]
+    pub cache_strategy: String,
+    #[serde(default = "default_calibrator")]
+    pub calibrator: String,
+}
+
+impl AvatarStreamRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.fps.is_finite() || self.fps <= 0.0 {
+            return Err("fps must be positive".into());
+        }
+        if self.chunk_frames == 0 || self.overlap_frames >= self.chunk_frames {
+            return Err("overlap_frames must be in 0..chunk_frames".into());
+        }
+        if self.num_steps == 0 || self.num_steps > 128 {
+            return Err("num_steps must be in 1..=128".into());
+        }
+        if self.max_window_tokens == 0 || self.sink_tokens >= self.max_window_tokens {
+            return Err("sink_tokens must be in 0..max_window_tokens".into());
+        }
+        if !matches!(self.cache_strategy.as_str(), "none" | "dbcache" | "teacache") {
+            return Err(format!(
+                "unsupported cache_strategy {:?}",
+                self.cache_strategy
+            ));
+        }
+        if !matches!(self.calibrator.as_str(), "none" | "taylorseer" | "hicache") {
+            return Err(format!("unsupported calibrator {:?}", self.calibrator));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,6 +641,7 @@ mod tests {
         assert!(request.validate().is_err());
     }
 
+    #[test]
     fn template_extras_accepts_top_level_reasoning_effort() {
         let mut request = ChatCompletionRequest::default();
         request
@@ -513,5 +651,44 @@ mod tests {
             request.template_extras().unwrap(),
             Some(json!({"reasoning_effort": "low"}))
         );
+    }
+
+    #[test]
+    fn diffusion_and_avatar_requests_validate_cache_policies() {
+        let ok_diff = DiffusionGenerationRequest {
+            model: Some("wan2.2".into()),
+            prompt: "a futuristic robot".into(),
+            negative_prompt: None,
+            num_steps: 20,
+            guidance_scale: 4.5,
+            width: Some(1024),
+            height: Some(1024),
+            num_frames: Some(16),
+            seed: Some(42),
+            cache_strategy: "dbcache".into(),
+            calibrator: "hicache".into(),
+        };
+        assert!(ok_diff.validate().is_ok());
+
+        let mut bad_diff = ok_diff.clone();
+        bad_diff.calibrator = "invalid".into();
+        assert!(bad_diff.validate().is_err());
+
+        let ok_avatar = AvatarStreamRequest {
+            model: Some("avatar-v2".into()),
+            fps: 25.0,
+            chunk_frames: 16,
+            overlap_frames: 4,
+            num_steps: 6,
+            max_window_tokens: 64,
+            sink_tokens: 4,
+            cache_strategy: "dbcache".into(),
+            calibrator: "taylorseer".into(),
+        };
+        assert!(ok_avatar.validate().is_ok());
+
+        let mut bad_avatar = ok_avatar;
+        bad_avatar.sink_tokens = 64;
+        assert!(bad_avatar.validate().is_err());
     }
 }
