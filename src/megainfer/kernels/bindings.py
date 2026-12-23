@@ -218,22 +218,23 @@ def bind_kernel_plan(
 
     artifact_tuple = discovered.artifacts
     if attention_config is not None and attention_config.mode != "causal":
-        from megainfer.kernels.attention import build_attention_backend
-
         if attention_config.mode == "mla":
-            raise KernelBindingError(
-                "MLA attention requires checkpoint up-projection weights; "
-                "bind MLAAttention directly until model wiring lands"
+            # ManifestModel executes MLA latent compression/up-projection inside
+            # ``mla_rope_kv_write`` and consumes standard paged prefill/decode
+            # attention over the projected K/V cache arena.
+            pass
+        else:
+            from megainfer.kernels.attention import build_attention_backend
+
+            backend = build_attention_backend(
+                attention_config,
+                sink_logits=sink_logits,
             )
-        backend = build_attention_backend(
-            attention_config,
-            sink_logits=sink_logits,
-        )
-        core = replace(
-            core,
-            paged_prefill_attention=backend.prefill,
-            paged_decode_attention=backend.decode,
-        )
+            core = replace(
+                core,
+                paged_prefill_attention=backend.prefill,
+                paged_decode_attention=backend.decode,
+            )
     return KernelBindings(
         policy=policy,
         linear_backend=discovered.linear_backend,

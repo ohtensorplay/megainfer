@@ -80,6 +80,22 @@ def test_config_validation_and_backend_ids():
     with pytest.raises(AttentionConfigError):
         AttentionConfig(mode="mla")
 
+    from megainfer.kernels.bindings import KernelPolicy, bind_kernel_plan
+
+    mla_cfg = AttentionConfig(
+        mode="mla",
+        mla_kv_lora_rank=16,
+        mla_qk_rope_head_dim=8,
+        mla_qk_nope_head_dim=8,
+    )
+    bindings = bind_kernel_plan(
+        KernelPolicy(use_triton=False),
+        device="cpu",
+        dtype=tensorplay.float32,
+        attention_config=mla_cfg,
+    )
+    assert bindings.core is not None
+
 
 def test_non_causal_prefill_matches_dense_reference():
     key, value, tables = _cache()
