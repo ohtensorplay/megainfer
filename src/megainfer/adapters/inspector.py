@@ -23,8 +23,6 @@ from typing import Any
 from megainfer.adapters.registry import load_model_spec
 from megainfer.contracts.families import (
     GENERIC_ADAPTER_MODEL_TYPES,
-    GENERIC_LORA_SUPPORTED_MODEL_TYPES,
-    GENERIC_TP_DENSE_MODEL_TYPES,
     infer_generic_model_type,
 )
 from megainfer.contracts.model import (
@@ -448,10 +446,31 @@ def inspect_checkpoint(model_path: str | Path) -> CheckpointInspection:
             weights=weights,
         )
 
+    is_dense_full_text = (
+        bool(spec.layers)
+        and all(
+            layer.attention is AttentionKind.FULL
+            and layer.feed_forward is FeedForwardKind.DENSE
+            for layer in spec.layers
+        )
+        and "mla" not in features
+        and "vision" not in features
+        and "audio" not in features
+    )
+    has_standard_dense_layout = (
+        weights is not None
+        and "packed_qkv" not in features
+        and "packed_gate_up" not in features
+        and "model.layers.0.self_attn.q_proj.weight" in weights.tensor_names
+        and "model.layers.0.mlp.gate_proj.weight" in weights.tensor_names
+    )
     is_generic_dense = (
-        spec.model_type in GENERIC_ADAPTER_MODEL_TYPES
-        and all(layer.feed_forward is FeedForwardKind.DENSE for layer in spec.layers)
+        is_dense_full_text
         and quant_format is None
+        and (
+            spec.model_type in GENERIC_ADAPTER_MODEL_TYPES
+            or has_standard_dense_layout
+        )
     )
     weight_audit: WeightAudit | None = None
     if is_generic_dense and weights is not None:
@@ -475,13 +494,14 @@ def inspect_checkpoint(model_path: str | Path) -> CheckpointInspection:
         vocab_size=spec.vocab_size,
         max_positions=spec.position.max_positions,
         supported_tp_degrees=spec.parallel.supported_tp_degrees,
-        supports_lora=spec.model_type in GENERIC_LORA_SUPPORTED_MODEL_TYPES,
+        supports_lora=(
+            is_dense_full_text
+            and spec.loop is None
+            and quant_format is None
+        ),
         supports_training_generic=(
-            spec.model_type in GENERIC_TP_DENSE_MODEL_TYPES
-            and all(
-                layer.feed_forward is FeedForwardKind.DENSE
-                for layer in spec.layers
-            )
+            is_dense_full_text
+            and quant_format is None
         ),
         kv_bytes_per_token_bf16=_kv_bytes_per_token_bf16(spec),
         quantization_format=quant_format,
