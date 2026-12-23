@@ -18,7 +18,7 @@ def test_structured_log_formatter_preserves_event_fields() -> None:
         (),
         None,
     )
-    record._megainfer_fields = {  # type: ignore[attr-defined]
+    record._tp_fields = {  # type: ignore[attr-defined]
         "phase": "ready",
         "plan_digest": "a" * 64,
     }

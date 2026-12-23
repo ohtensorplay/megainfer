@@ -142,6 +142,24 @@ class _TowerMLP(nn.Module):
         return self.fc2(_apply_act(self.fc1(x), self.hidden_act))
 
 
+class _LayerScale(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        *,
+        init_value: float = 1.0,
+        device: Any,
+        dtype: Any,
+    ) -> None:
+        super().__init__()
+        self.gamma = nn.Parameter(
+            tp.full((dim,), init_value, device=device, dtype=dtype)
+        )
+
+    def forward(self, x: tp.Tensor) -> tp.Tensor:
+        return x * self.gamma
+
+
 class _EncoderBlock(nn.Module):
     def __init__(
         self,
@@ -153,6 +171,8 @@ class _EncoderBlock(nn.Module):
         eps: float = 1e-6,
         hidden_act: str = "gelu",
         mlp_gated: bool = False,
+        use_layer_scale: bool = False,
+        layer_scale_init_value: float = 1.0,
         bias: bool = True,
         device: Any,
         dtype: Any,
@@ -163,6 +183,16 @@ class _EncoderBlock(nn.Module):
         )
         self.self_attn = _TowerAttention(
             hidden_size, num_heads, bias=bias, device=device, dtype=dtype
+        )
+        self.ls1: _LayerScale | None = (
+            _LayerScale(
+                hidden_size,
+                init_value=layer_scale_init_value,
+                device=device,
+                dtype=dtype,
+            )
+            if use_layer_scale
+            else None
         )
         self.layer_norm2 = _make_tower_norm(
             hidden_size, norm_type=norm_type, eps=eps, device=device, dtype=dtype
@@ -176,13 +206,28 @@ class _EncoderBlock(nn.Module):
             device=device,
             dtype=dtype,
         )
+        self.ls2: _LayerScale | None = (
+            _LayerScale(
+                hidden_size,
+                init_value=layer_scale_init_value,
+                device=device,
+                dtype=dtype,
+            )
+            if use_layer_scale
+            else None
+        )
 
     def forward(
         self, x: tp.Tensor, *, key_padding_mask: tp.Tensor | None = None
     ) -> tp.Tensor:
-        x = x + self.self_attn(self.layer_norm1(x), key_padding_mask=key_padding_mask)
-        x = x + self.mlp(self.layer_norm2(x))
-        return x
+        attn_out = self.self_attn(self.layer_norm1(x), key_padding_mask=key_padding_mask)
+        if self.ls1 is not None:
+            attn_out = self.ls1(attn_out)
+        x = x + attn_out
+        mlp_out = self.mlp(self.layer_norm2(x))
+        if self.ls2 is not None:
+            mlp_out = self.ls2(mlp_out)
+        return x + mlp_out
 
 
 class _MultimodalProjector(nn.Module):
@@ -243,6 +288,17 @@ class UniversalVisionTower(nn.Module):
             if config.has_class_token
             else None
         )
+        self.register_tokens: nn.Parameter | None = (
+            nn.Parameter(
+                tp.zeros(
+                    (1, config.num_register_tokens, config.hidden_size),
+                    device=self.device,
+                    dtype=dtype,
+                )
+            )
+            if config.num_register_tokens > 0
+            else None
+        )
         pos_len = config.num_patches + (1 if config.has_class_token else 0)
         self.position_embedding = nn.Embedding(
             pos_len, config.hidden_size, device=self.device, dtype=dtype
@@ -257,6 +313,8 @@ class UniversalVisionTower(nn.Module):
                     eps=config.layer_norm_eps,
                     hidden_act=config.hidden_act,
                     mlp_gated=config.mlp_gated,
+                    use_layer_scale=config.use_layer_scale,
+                    layer_scale_init_value=config.layer_scale_init_value,
                     bias=True,
                     device=self.device,
                     dtype=dtype,
@@ -277,13 +335,17 @@ class UniversalVisionTower(nn.Module):
         )
         merge = max(1, config.spatial_merge_size)
         proj_in = config.hidden_size * merge * merge
-        self.projector = _MultimodalProjector(
-            proj_in,
-            config.text_hidden_size,
-            projector_type=config.projector_type,
-            hidden_dim=config.projector_hidden_size,
-            device=self.device,
-            dtype=dtype,
+        self.projector: _MultimodalProjector | None = (
+            None
+            if config.projector_type in {"none", "identity"}
+            else _MultimodalProjector(
+                proj_in,
+                config.text_hidden_size,
+                projector_type=config.projector_type,
+                hidden_dim=config.projector_hidden_size,
+                device=self.device,
+                dtype=dtype,
+            )
         )
         if not requires_grad:
             for p in self.parameters():
@@ -331,6 +393,150 @@ class UniversalVisionTower(nn.Module):
             grid_thw,
         )
 
+    def _interpolated_pos_embed(
+        self,
+        *,
+        grid_h: int,
+        grid_w: int,
+        dtype: Any,
+    ) -> tp.Tensor:
+        cfg = self.config
+        weight = self.position_embedding.weight
+        has_cls = self.class_embedding is not None
+        base_patches = int(weight.shape[0]) - (1 if has_cls else 0)
+        target_patches = grid_h * grid_w
+        if not cfg.interpolate_pos_embed or (target_patches == base_patches and grid_h == grid_w):
+            return weight[: target_patches + (1 if has_cls else 0)].unsqueeze(0).to(dtype)
+        pos_f = weight.float()
+        cls_pos = pos_f[:1] if has_cls else None
+        patch_pos = pos_f[1:] if has_cls else pos_f
+        dim = int(pos_f.shape[-1])
+        m_side = int(round(base_patches**0.5))
+        if m_side * m_side != base_patches:
+            raise MultimodalConfigError(
+                f"non-square base position embedding count {base_patches} cannot interpolate"
+            )
+        if cfg.interpolate_offset:
+            sx = float(grid_h + cfg.interpolate_offset) / float(m_side)
+            sy = float(grid_w + cfg.interpolate_offset) / float(m_side)
+            patch_2d = F.interpolate(
+                patch_pos.reshape(1, m_side, m_side, dim).permute(0, 3, 1, 2),
+                scale_factor=(sx, sy),
+                mode="bicubic",
+                antialias=cfg.interpolate_antialias,
+            )
+        else:
+            patch_2d = F.interpolate(
+                patch_pos.reshape(1, m_side, m_side, dim).permute(0, 3, 1, 2),
+                size=(grid_h, grid_w),
+                mode="bicubic",
+                antialias=cfg.interpolate_antialias,
+            )
+        patch_flat = patch_2d.permute(0, 2, 3, 1).reshape(1, grid_h * grid_w, dim)
+        if cls_pos is not None:
+            return tp.cat([cls_pos.unsqueeze(0), patch_flat], dim=1).to(dtype)
+        return patch_flat.to(dtype)
+
+    def _encode_tokens(
+        self,
+        patches: tp.Tensor,
+        *,
+        grid_h: int,
+        grid_w: int,
+    ) -> tuple[tp.Tensor | None, tp.Tensor, tp.Tensor]:
+        cfg = self.config
+        bsz = int(patches.shape[0])
+        x = self.patch_embedding(patches.to(device=self.device, dtype=self.dtype))
+        if self.class_embedding is not None:
+            cls_tok = self.class_embedding.expand(bsz, 1, cfg.hidden_size)
+            x = tp.cat((cls_tok, x), dim=1)
+        pos = self._interpolated_pos_embed(grid_h=grid_h, grid_w=grid_w, dtype=x.dtype)
+        if int(pos.shape[1]) == int(x.shape[1]):
+            x = x + pos
+        elif int(x.shape[1]) <= int(self.position_embedding.weight.shape[0]):
+            pos_ids = tp.arange(int(x.shape[1]), dtype=tp.int64, device=self.device)
+            x = x + self.position_embedding(pos_ids).unsqueeze(0)
+        if self.register_tokens is not None:
+            reg = self.register_tokens.expand(bsz, -1, -1)
+            if self.class_embedding is not None:
+                x = tp.cat((x[:, :1, :], reg, x[:, 1:, :]), dim=1)
+            else:
+                x = tp.cat((reg, x), dim=1)
+        for layer in self.layers:
+            x = layer(x)
+        x_norm = self.post_layernorm(x) if self.post_layernorm is not None else x
+        cls_out: tp.Tensor | None = x_norm[:, 0] if self.class_embedding is not None else None
+        patch_offset = (1 if self.class_embedding is not None else 0) + (
+            cfg.num_register_tokens if self.register_tokens is not None else 0
+        )
+        patch_tokens = x_norm[:, patch_offset:, :]
+        return cls_out, patch_tokens, x_norm
+
+    def _patchify_4d(self, images: tp.Tensor) -> tuple[tp.Tensor, int, int]:
+        """Convert 4D ``[B, C, H, W]`` image tensor to ``[B, gh*gw, C*P*P]`` matching Conv2d."""
+
+        b, c, h, w = images.shape
+        p = self.config.patch_size
+        if h % p != 0 or w % p != 0:
+            raise MultimodalConfigError(
+                f"image spatial size ({h}, {w}) must be divisible by patch_size={p}"
+            )
+        gh, gw = h // p, w // p
+        patches = (
+            images.reshape(b, c, gh, p, gw, p)
+            .permute(0, 2, 4, 1, 3, 5)
+            .reshape(b, gh * gw, c * p * p)
+        )
+        return patches, gh, gw
+
+    def forward_features(self, images: tp.Tensor) -> dict[str, tp.Tensor]:
+        """Encode 4D ``[B, C, H, W]`` normalized images -> CLS, patch tokens, and 2D patch grid."""
+
+        patches, gh, gw = self._patchify_4d(images)
+        cls_out, patch_tokens, all_tokens = self._encode_tokens(
+            patches, grid_h=gh, grid_w=gw
+        )
+        out: dict[str, tp.Tensor] = {
+            "patch_tokens": patch_tokens,
+            "patch_grid": patch_tokens.transpose(1, 2).reshape(
+                int(images.shape[0]), self.config.hidden_size, gh, gw
+            ),
+            "tokens": all_tokens,
+        }
+        if cls_out is not None:
+            out["cls_token"] = cls_out
+        return out
+
+    def _prep_image01(self, x01: tp.Tensor, size: int) -> tp.Tensor:
+        x = F.interpolate(
+            x01.to(device=self.device, dtype=tp.float32),
+            size=(size, size),
+            mode="bilinear",
+            align_corners=False,
+            antialias=True,
+        )
+        mean = tp.tensor(self.config.image_mean, device=self.device, dtype=tp.float32).view(
+            1, 3, 1, 1
+        )
+        std = tp.tensor(self.config.image_std, device=self.device, dtype=tp.float32).view(
+            1, 3, 1, 1
+        )
+        return ((x - mean) / std).to(self.dtype)
+
+    @tp.no_grad()
+    def encode_global_features(self, x01: tp.Tensor, *, size: int = 224) -> tp.Tensor:
+        """L2-normalized fp32 global feature (CLS token or mean-pooled patch tokens)."""
+
+        feats = self.forward_features(self._prep_image01(x01, size))
+        vec = feats["cls_token"] if "cls_token" in feats else feats["patch_tokens"].mean(dim=1)
+        return F.normalize(vec.float(), dim=-1)
+
+    @tp.no_grad()
+    def encode_patch_features(self, x01: tp.Tensor, *, size: int = 448) -> tp.Tensor:
+        """Fp32 2D patch grid ``[B, C, size//P, size//P]`` (e.g. for DINOv2 foreground/dense maps)."""
+
+        return self.forward_features(self._prep_image01(x01, size))["patch_grid"].float()
+
     def _encode_batched(
         self,
         patches: tp.Tensor,
@@ -339,20 +545,8 @@ class UniversalVisionTower(nn.Module):
         grid_w: int,
     ) -> tp.Tensor:
         cfg = self.config
-        bsz, n_patches, _ = patches.shape
-        x = self.patch_embedding(patches.to(device=self.device, dtype=self.dtype))
-        if self.class_embedding is not None:
-            cls_tok = self.class_embedding.expand(bsz, 1, cfg.hidden_size)
-            x = tp.cat((cls_tok, x), dim=1)
-        pos_ids = tp.arange(int(x.shape[1]), dtype=tp.int64, device=self.device)
-        if int(x.shape[1]) <= int(self.position_embedding.weight.shape[0]):
-            x = x + self.position_embedding(pos_ids).unsqueeze(0)
-        for layer in self.layers:
-            x = layer(x)
-        if self.post_layernorm is not None:
-            x = self.post_layernorm(x)
-        if self.class_embedding is not None:
-            x = x[:, 1:, :]
+        bsz = int(patches.shape[0])
+        _, x, _ = self._encode_tokens(patches, grid_h=grid_h, grid_w=grid_w)
         merge = max(1, cfg.spatial_merge_size)
         if merge > 1:
             if grid_h % merge != 0 or grid_w % merge != 0:
@@ -364,7 +558,7 @@ class UniversalVisionTower(nn.Module):
                 .permute(0, 1, 3, 2, 4, 5)
                 .reshape(bsz, (grid_h // merge) * (grid_w // merge), cfg.hidden_size * merge * merge)
             )
-        return self.projector(x)
+        return self.projector(x) if self.projector is not None else x
 
     def hf_named_tensors(self) -> Iterator[tuple[str, tp.Tensor]]:
         """Yield HF-canonical vision & projector tensors for live megaRL weight sync."""
@@ -384,13 +578,14 @@ class UniversalVisionTower(nn.Module):
         if self.post_layernorm is not None:
             for name, param in self.post_layernorm.named_parameters():
                 yield f"{vp}post_layernorm.{name}", param
-        yield f"{pp}linear_1.weight", self.projector.linear_1.weight
-        if self.projector.linear_1.bias is not None:
-            yield f"{pp}linear_1.bias", self.projector.linear_1.bias
-        if self.projector.linear_2 is not None:
-            yield f"{pp}linear_2.weight", self.projector.linear_2.weight
-            if self.projector.linear_2.bias is not None:
-                yield f"{pp}linear_2.bias", self.projector.linear_2.bias
+        if self.projector is not None:
+            yield f"{pp}linear_1.weight", self.projector.linear_1.weight
+            if self.projector.linear_1.bias is not None:
+                yield f"{pp}linear_1.bias", self.projector.linear_1.bias
+            if self.projector.linear_2 is not None:
+                yield f"{pp}linear_2.weight", self.projector.linear_2.weight
+                if self.projector.linear_2.bias is not None:
+                    yield f"{pp}linear_2.bias", self.projector.linear_2.bias
 
     def load_hf_tensors(self, tensors: Mapping[str, tp.Tensor]) -> int:
         """Load HF safetensors weights across SigLIP / CLIP / LLaVA / Qwen-VL layouts."""
@@ -407,6 +602,10 @@ class UniversalVisionTower(nn.Module):
                     if reshape_patch and src.ndim == 4:
                         # Conv2d [D, C, P, P] -> Linear [D, C*P*P] (matching CHW patchify)
                         src = src.reshape(int(src.shape[0]), -1)
+                    elif src.ndim == dst.ndim + 1 and src.shape[0] == 1:
+                        src = src.squeeze(0)
+                    elif src.ndim + 1 == dst.ndim and dst.shape[0] == 1:
+                        src = src.unsqueeze(0)
                     with tp.no_grad():
                         dst.copy_(src.to(device=self.device, dtype=dst.dtype))
                     loaded += 1
@@ -436,6 +635,12 @@ class UniversalVisionTower(nn.Module):
                 f"{vp}class_embedding",
                 f"{vp}cls_token",
             )
+        if self.register_tokens is not None:
+            _copy(
+                self.register_tokens,
+                f"{vp}register_tokens",
+                f"{vp}embeddings.register_tokens",
+            )
         _copy(
             self.position_embedding.weight,
             f"{vp}embeddings.position_embedding.weight",
@@ -458,6 +663,7 @@ class UniversalVisionTower(nn.Module):
                 f"{vp}post_ln.weight",
                 f"{vp}ln_post.weight",
                 f"{vp}layernorm.weight",
+                f"{vp}norm.weight",
             )
             if getattr(self.post_layernorm, "bias", None) is not None:
                 if not _copy(
@@ -466,11 +672,13 @@ class UniversalVisionTower(nn.Module):
                     f"{vp}post_ln.bias",
                     f"{vp}ln_post.bias",
                     f"{vp}layernorm.bias",
+                    f"{vp}norm.bias",
                 ):
                     with tp.no_grad():
                         self.post_layernorm.bias.zero_()
 
-        loaded += _load_projector(self.projector, tensors, pp, self.device)
+        if self.projector is not None:
+            loaded += _load_projector(self.projector, tensors, pp, self.device)
         return loaded
 
 
@@ -800,6 +1008,11 @@ def _load_encoder_block(
             if not _copy(block.mlp.fc2.bias, f"{lp}mlp.fc2.bias", f"{lp}fc2.bias"):
                 with tp.no_grad():
                     block.mlp.fc2.bias.zero_()
+
+    if block.ls1 is not None:
+        _copy(block.ls1.gamma, f"{lp}ls1.gamma", f"{lp}layer_scale1.lambda1")
+    if block.ls2 is not None:
+        _copy(block.ls2.gamma, f"{lp}ls2.gamma", f"{lp}layer_scale2.lambda1")
     return loaded
 
 

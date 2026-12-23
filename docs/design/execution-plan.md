@@ -72,7 +72,7 @@ TensorPlay 保留 reference / fallback，Triton 是 Ampere 路径的可移植基
 
 首选 provider 在 ready 前失败：销毁本次草案的 GPU 对象，整组 rank 最多重试一次 portable `DRAFT`，再失败则启动失败。shape guard 未命中进入计划内已绑定的 fallback。ready 后 kernel fault 不做单请求热切换；整组重建并用已隔离该 artifact 的新草案。
 
-原始 benchmark、profile trace、编译产物留在 CI artifact；已审核胜者与证据 digest 写入 kernel evidence lock。运行时读取 lock，不生成或搜索 tactic。
+原始 benchmark、profile trace、编译产物留在 CI artifact；已审核胜者与证据 digest 写入防篡改证据锁 `evidence.lock.json`（由 `tensorplay-observability` 的 `OptimizationEvidenceLock` 与 `megainfer.contracts.search` 统一定义，通过 `python -m megainfer.pack pin-kernel` / `verify-lock` 与 `manifest.json` 交叉校验）。运行时只读取并校验 lock，不生成或搜索 tactic。
 
 ## 6. 验证
 

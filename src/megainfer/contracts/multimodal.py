@@ -91,7 +91,13 @@ class VisionTowerGeometry:
     mlp_gated: bool = False
     has_class_token: bool = False
     has_post_layernorm: bool = True
-    projector_type: str = "mlp_gelu"  # "linear" | "mlp_gelu" | "mlp_silu"
+    use_layer_scale: bool = False
+    layer_scale_init_value: float = 1.0
+    num_register_tokens: int = 0
+    interpolate_pos_embed: bool = False
+    interpolate_offset: float = 0.1
+    interpolate_antialias: bool = False
+    projector_type: str = "mlp_gelu"  # "none" | "identity" | "linear" | "mlp_gelu" | "mlp_silu"
     projector_hidden_size: int = 0
     image_mean: tuple[float, float, float] = (0.5, 0.5, 0.5)
     image_std: tuple[float, float, float] = (0.5, 0.5, 0.5)
@@ -141,6 +147,62 @@ class VisionTowerGeometry:
             raise MultimodalConfigError(
                 "vision grid_size must be divisible by spatial_merge_size"
             )
+        if self.num_register_tokens < 0:
+            raise MultimodalConfigError("num_register_tokens must be non-negative")
+
+    @classmethod
+    def dinov2(
+        cls,
+        variant: str = "vits14",
+        *,
+        image_size: int = 518,
+        num_register_tokens: int = 0,
+        layer_norm_eps: float = 1e-6,
+        vision_prefix: str = "",
+    ) -> VisionTowerGeometry:
+        """Preset geometry for standalone DINOv2 ViT backbones (no LLM projector)."""
+
+        presets: dict[str, tuple[int, int, int, int]] = {
+            "vits14": (384, 12, 6, 14),
+            "vitb14": (768, 12, 12, 14),
+            "vitl14": (1024, 24, 16, 14),
+            "vitg14": (1536, 40, 24, 14),
+        }
+        key = variant.lower().replace("dinov2_", "")
+        if key not in presets:
+            raise MultimodalConfigError(f"unsupported DINOv2 variant {variant!r}")
+        hidden, layers, heads, patch = presets[key]
+        geom = cls(
+            hidden_size=hidden,
+            intermediate_size=hidden * 4,
+            num_hidden_layers=layers,
+            num_attention_heads=heads,
+            patch_size=patch,
+            image_size=image_size,
+            text_hidden_size=hidden,
+            num_channels=3,
+            spatial_merge_size=1,
+            layer_norm_eps=layer_norm_eps,
+            norm_type="layer_norm",
+            hidden_act="gelu",
+            mlp_gated=False,
+            has_class_token=True,
+            has_post_layernorm=True,
+            use_layer_scale=True,
+            layer_scale_init_value=1.0,
+            num_register_tokens=num_register_tokens,
+            interpolate_pos_embed=True,
+            interpolate_offset=0.1,
+            interpolate_antialias=False,
+            projector_type="none",
+            projector_hidden_size=0,
+            image_mean=(0.485, 0.456, 0.406),
+            image_std=(0.229, 0.224, 0.225),
+            vision_prefix=vision_prefix,
+            projector_prefix="",
+        )
+        geom.validate()
+        return geom
 
     @classmethod
     def from_dict(
@@ -203,7 +265,7 @@ class VisionTowerGeometry:
             proj_type = "mlp_gelu"
         elif proj_type in {"silu", "swiglu"}:
             proj_type = "mlp_silu"
-        elif proj_type not in {"linear", "mlp_gelu", "mlp_silu"}:
+        elif proj_type not in {"none", "identity", "linear", "mlp_gelu", "mlp_silu"}:
             proj_type = "mlp_gelu"
         proj_hidden = int(
             parent_map.get("projector_hidden_size")
@@ -226,6 +288,12 @@ class VisionTowerGeometry:
             mlp_gated=mlp_gated,
             has_class_token=bool(raw.get("has_class_token", False)),
             has_post_layernorm=bool(raw.get("has_post_layernorm", True)),
+            use_layer_scale=bool(raw.get("use_layer_scale", False)),
+            layer_scale_init_value=float(raw.get("layer_scale_init_value", 1.0)),
+            num_register_tokens=int(raw.get("num_register_tokens", 0)),
+            interpolate_pos_embed=bool(raw.get("interpolate_pos_embed", False)),
+            interpolate_offset=float(raw.get("interpolate_offset", 0.1)),
+            interpolate_antialias=bool(raw.get("interpolate_antialias", False)),
             projector_type=proj_type,
             projector_hidden_size=proj_hidden,
         )

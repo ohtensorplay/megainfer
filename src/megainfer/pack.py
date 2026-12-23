@@ -14,11 +14,14 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
+from megainfer.contracts.search import EvidenceError, OptimizationEvidenceLock
 from megainfer.manifest import (
     ManifestError,
     ModelPackageManifest,
     compile_checkpoint_to_manifest,
+    promote_kernel_to_manifest,
     verify_manifest_package,
+    verify_package_with_lock,
 )
 
 
@@ -54,6 +57,39 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_show = sub.add_parser("show", help="Print manifest summary")
     p_show.add_argument("package_path", help="Model package directory or manifest.json")
+
+    p_pin = sub.add_parser(
+        "pin-kernel",
+        help="Hash-pin a verified kernel artifact into kernels/ and re-seal manifest.json",
+    )
+    p_pin.add_argument("package_path", help="Model package directory or manifest.json")
+    p_pin.add_argument("--name", required=True, help="Logical kernel name")
+    p_pin.add_argument("--source", required=True, help="Path to verified kernel file")
+    p_pin.add_argument("--entrypoint", default="run", help="Callable entrypoint symbol")
+    p_pin.add_argument("--target", default="portable", help="Target ISA/SM tag")
+    p_pin.add_argument(
+        "--wire-post-norm",
+        action="store_true",
+        help="Insert custom_kernel call after final norm in prefill/decode programs",
+    )
+    p_pin.add_argument("--json", action="store_true")
+
+    p_lock = sub.add_parser(
+        "verify-lock",
+        help="Verify an OptimizationEvidenceLock (optionally cross-checked against a package)",
+    )
+    p_lock.add_argument("lock_path", help="Path to evidence.lock.json")
+    p_lock.add_argument(
+        "--package",
+        default=None,
+        help="Optional model package directory to cross-check manifest & kernel hashes",
+    )
+    p_lock.add_argument(
+        "--no-weight-check",
+        action="store_true",
+        help="Skip safetensors header key verification when --package is given",
+    )
+    p_lock.add_argument("--json", action="store_true")
     return parser
 
 
@@ -110,7 +146,63 @@ def main(argv: Sequence[str] | None = None) -> int:
             manifest = ModelPackageManifest.load(args.package_path)
             print(manifest.to_json(), end="")
             return 0
-    except ManifestError as exc:
+        if args.command == "pin-kernel":
+            manifest, report, _ = promote_kernel_to_manifest(
+                args.package_path,
+                kernel_name=args.name,
+                source_file=args.source,
+                entrypoint=args.entrypoint,
+                target=args.target,
+                wire_post_norm=args.wire_post_norm,
+                check_weights=False,
+            )
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": report.ok,
+                            "manifest_digest": manifest.manifest_digest,
+                            "num_kernels_verified": report.num_kernels_verified,
+                            "kernel": args.name,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(
+                    f"Pinned kernel {args.name!r} -> digest={manifest.manifest_digest[:16]} "
+                    f"(kernels_verified={report.num_kernels_verified})"
+                )
+            return 0
+        if args.command == "verify-lock":
+            if args.package:
+                report, lock = verify_package_with_lock(
+                    args.package,
+                    args.lock_path,
+                    check_weights=not args.no_weight_check,
+                )
+                payload = {
+                    "ok": report.ok,
+                    "lock_digest": lock.lock_digest,
+                    "entries": len(lock.entries),
+                    "manifest_digest": report.manifest_digest,
+                    "num_kernels_verified": report.num_kernels_verified,
+                }
+            else:
+                lock = OptimizationEvidenceLock.load(args.lock_path, verify=True)
+                payload = {
+                    "ok": True,
+                    "lock_digest": lock.lock_digest,
+                    "entries": len(lock.entries),
+                }
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    f"OK: lock_digest={lock.lock_digest[:16]} entries={len(lock.entries)}"
+                )
+            return 0
+    except (ManifestError, EvidenceError) as exc:
         print(f"error: {exc}")
         return 1
     return 1
