@@ -3,9 +3,9 @@
 """Pure-TensorPlay SSOT Diffusion (DiT / Video-DiT / dLLM) & Talking Avatar modules.
 
 Zero serving-runtime, Triton, FastAPI, or gateway imports — shared directly by
-``megaInfer`` (inference + CUDA Graph + TeaCache + streaming talking avatar),
-``megaTrain`` (Flow-Matching & Masked-Diffusion pretraining/SFT), and ``megaRL``
-(Flow-GRPO / DiffNFT continuous RL & dLLM RL).
+``megaInfer`` (inference + CUDA Graph + ``megainfer.diffusion_cache`` + streaming
+talking avatar), ``megaTrain`` (Flow-Matching & Masked-Diffusion pretraining/SFT),
+and ``megaRL`` (Flow-GRPO / DiffNFT continuous RL & dLLM RL).
 """
 
 from __future__ import annotations
@@ -21,11 +21,23 @@ import tensorplay.nn as nn
 import tensorplay.nn.functional as F
 
 from megainfer.contracts.diffusion import (
-    BlockDiffusionLMGeometry,
     AvatarGeometry,
+    BlockDiffusionLMGeometry,
     DiTGeometry,
 )
 from megainfer.contracts.rotary import RotaryCache
+from megainfer.diffusion_cache.config import (
+    DiTCacheConfig,
+    DLLMCacheConfig,
+    RollingTemporalCacheConfig,
+)
+from megainfer.diffusion_cache.cross_attn import (
+    CrossAttnKVCache,
+    DiTCacheSession,
+    build_dit_cache,
+)
+from megainfer.diffusion_cache.dllm_cache import DLLMKVCache
+from megainfer.diffusion_cache.temporal_kv import RollingTemporalKVCache
 
 
 def _sinusoidal_timestep_embedding(
@@ -89,19 +101,60 @@ class _DiTAttention(nn.Module):
             self.q_norm = None
             self.k_norm = None
 
-    def forward(self, x: tp.Tensor, context: tp.Tensor | None = None) -> tp.Tensor:
+    def forward(
+        self,
+        x: tp.Tensor,
+        context: tp.Tensor | None = None,
+        *,
+        cross_kv_cache: CrossAttnKVCache | None = None,
+        temporal_kv: RollingTemporalKVCache | None = None,
+        commit_temporal: bool = False,
+        layer_index: int = 0,
+        stream: str = "cond",
+    ) -> tp.Tensor:
         b, n_q, d = x.shape
-        kv_src = x if context is None else context
-        n_kv = int(kv_src.shape[1])
         q = self.q_proj(x).reshape(b, n_q, self.num_heads, self.head_dim)
-        k = self.k_proj(kv_src).reshape(b, n_kv, self.num_heads, self.head_dim)
-        v = self.v_proj(kv_src).reshape(b, n_kv, self.num_heads, self.head_dim)
-        if self.q_norm is not None and self.k_norm is not None:
+        if self.q_norm is not None:
             q = self.q_norm(q)
-            k = self.k_norm(k)
         q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
+
+        if context is not None:
+            if cross_kv_cache is not None:
+                def _project_kv(ctx: tp.Tensor) -> tuple[tp.Tensor, tp.Tensor]:
+                    n_kv = int(ctx.shape[1])
+                    k_c = self.k_proj(ctx).reshape(b, n_kv, self.num_heads, self.head_dim)
+                    v_c = self.v_proj(ctx).reshape(b, n_kv, self.num_heads, self.head_dim)
+                    if self.k_norm is not None:
+                        k_c = self.k_norm(k_c)
+                    return k_c.transpose(1, 2), v_c.transpose(1, 2)
+
+                k, v = cross_kv_cache.get_or_compute(
+                    stream=stream,
+                    layer_index=layer_index,
+                    context=context,
+                    compute_kv=_project_kv,
+                )
+            else:
+                n_kv = int(context.shape[1])
+                k = self.k_proj(context).reshape(b, n_kv, self.num_heads, self.head_dim)
+                v = self.v_proj(context).reshape(b, n_kv, self.num_heads, self.head_dim)
+                if self.k_norm is not None:
+                    k = self.k_norm(k)
+                k = k.transpose(1, 2)
+                v = v.transpose(1, 2)
+        else:
+            k = self.k_proj(x).reshape(b, n_q, self.num_heads, self.head_dim)
+            v = self.v_proj(x).reshape(b, n_q, self.num_heads, self.head_dim)
+            if self.k_norm is not None:
+                k = self.k_norm(k)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+            if temporal_kv is not None:
+                k_cur, v_cur = k, v
+                k, v = temporal_kv.attend_kv(layer_index, k_cur, v_cur)
+                if commit_temporal:
+                    temporal_kv.commit_chunk(layer_index, k_cur, v_cur)
+
         out = F.scaled_dot_product_attention(q, k, v, is_causal=False)
         return self.out_proj(out.transpose(1, 2).reshape(b, n_q, d))
 
@@ -204,13 +257,31 @@ class _DiTBlock(nn.Module):
         x: tp.Tensor,
         t_cond: tp.Tensor,
         context: tp.Tensor | None = None,
+        *,
+        cross_kv_cache: CrossAttnKVCache | None = None,
+        temporal_kv: RollingTemporalKVCache | None = None,
+        commit_temporal: bool = False,
+        layer_index: int = 0,
+        stream: str = "cond",
     ) -> tp.Tensor:
         mod = self.ada_ln(F.silu(t_cond)).unsqueeze(1)
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(6, dim=-1)
         h = _rms_norm_no_weight(x, self.eps) * (1.0 + scale_msa) + shift_msa
-        x = x + gate_msa * self.self_attn(h)
+        x = x + gate_msa * self.self_attn(
+            h,
+            temporal_kv=temporal_kv,
+            commit_temporal=commit_temporal,
+            layer_index=layer_index,
+            stream=stream,
+        )
         if self.cross_attn is not None and self.cross_norm is not None and context is not None:
-            x = x + self.cross_attn(self.cross_norm(x), context=context)
+            x = x + self.cross_attn(
+                self.cross_norm(x),
+                context=context,
+                cross_kv_cache=cross_kv_cache,
+                layer_index=layer_index,
+                stream=stream,
+            )
         h2 = _rms_norm_no_weight(x, self.eps) * (1.0 + scale_mlp) + shift_mlp
         x = x + gate_mlp * self.ffn(h2)
         return x
@@ -224,9 +295,10 @@ class FlowSampleOutput:
     trajectory: tp.Tensor | None = None  # [B, K+1, ...] when SDE trajectory is recorded
     sigmas: tuple[float, ...] = ()
     step_logprobs: tp.Tensor | None = None  # [B, K]
-    teacache_skips: int = 0
+    cached_steps: int = 0
     total_steps: int = 0
     used_cuda_graph: bool = False
+    cache_telemetry: dict[str, float | int] | None = None
 
 
 class UniversalDiTModel(nn.Module):
@@ -274,17 +346,6 @@ class UniversalDiTModel(nn.Module):
         with tp.no_grad():
             self.final_ada.weight.zero_()
             self.final_ada.bias.zero_()
-        # TeaCache inference state (reset per sample call)
-        self._teacache_prev_mod: tp.Tensor | None = None
-        self._teacache_prev_residual: tp.Tensor | None = None
-        self._teacache_accum: float = 0.0
-        self._teacache_skips: int = 0
-
-    def reset_teacache(self) -> None:
-        self._teacache_prev_mod = None
-        self._teacache_prev_residual = None
-        self._teacache_accum = 0.0
-        self._teacache_skips = 0
 
     def forward(
         self,
@@ -293,9 +354,17 @@ class UniversalDiTModel(nn.Module):
         *,
         context: tp.Tensor | None = None,
         pooled_cond: tp.Tensor | None = None,
-        use_teacache: bool = False,
+        cache: DiTCacheSession | None = None,
+        temporal_kv: RollingTemporalKVCache | None = None,
+        commit_temporal: bool = False,
+        stream: str = "cond",
     ) -> tp.Tensor:
-        """Predict Flow-Matching velocity ``[B, N, out_channels]``."""
+        """Predict Flow-Matching velocity ``[B, N, out_channels]``.
+
+        All inference caching (DBCache Fn/Bn, TaylorSeer, HiCache, TeaCache,
+        lossless Cross-Attn KV-Cache, Rolling Temporal KV-Cache) is decoupled
+        into :mod:`megainfer.diffusion_cache`.
+        """
 
         x = self.in_proj(latents.to(device=self.device, dtype=self.dtype))
         t_emb = _sinusoidal_timestep_embedding(
@@ -307,29 +376,49 @@ class UniversalDiTModel(nn.Module):
                 pooled_cond.to(device=self.device, dtype=self.dtype)
             )
 
-        skip_blocks = False
-        thresh = self.config.teacache_threshold
-        if use_teacache and thresh > 0.0 and not self.training:
-            mod0 = self.blocks[0].ada_ln(F.silu(t_cond))
-            if self._teacache_prev_mod is not None and self._teacache_prev_residual is not None:
-                denom = float(self._teacache_prev_mod.float().abs().mean().item()) + 1e-6
-                rel = float((mod0 - self._teacache_prev_mod).float().abs().mean().item()) / denom
-                self._teacache_accum += rel
-                if self._teacache_accum < thresh:
-                    skip_blocks = True
-                    self._teacache_skips += 1
-                else:
-                    self._teacache_accum = 0.0
-            self._teacache_prev_mod = mod0.detach()
-
-        if skip_blocks and self._teacache_prev_residual is not None:
-            h = x + self._teacache_prev_residual
+        cross_kv = (
+            cache.cross_attn_kv
+            if (cache is not None and not self.training and not commit_temporal)
+            else None
+        )
+        if cache is not None and not self.training and not commit_temporal:
+            mod_probe: tp.Tensor | None = None
+            if cache.teacache is not None and len(self.blocks) > 0:
+                mod0 = self.blocks[0].ada_ln(F.silu(t_cond)).unsqueeze(1)
+                shift0, scale0, _, _, _, _ = mod0.chunk(6, dim=-1)
+                mod_probe = (
+                    _rms_norm_no_weight(x, self.config.rms_norm_eps) * (1.0 + scale0)
+                    + shift0
+                )
+            block_fns = [
+                (
+                    lambda h_in, _b=block, _idx=idx: _b(
+                        h_in,
+                        t_cond,
+                        context=context,
+                        cross_kv_cache=cross_kv,
+                        temporal_kv=temporal_kv,
+                        commit_temporal=False,
+                        layer_index=_idx,
+                        stream=stream,
+                    )
+                )
+                for idx, block in enumerate(self.blocks)
+            ]
+            h = cache.run_blocks(x, block_fns, mod_probe=mod_probe, stream=stream)
         else:
             h = x
-            for block in self.blocks:
-                h = block(h, t_cond, context=context)
-            if use_teacache and thresh > 0.0 and not self.training:
-                self._teacache_prev_residual = (h - x).detach()
+            for idx, block in enumerate(self.blocks):
+                h = block(
+                    h,
+                    t_cond,
+                    context=context,
+                    cross_kv_cache=cross_kv,
+                    temporal_kv=temporal_kv,
+                    commit_temporal=commit_temporal,
+                    layer_index=idx,
+                    stream=stream,
+                )
 
         shift, scale = self.final_ada(F.silu(t_cond)).unsqueeze(1).chunk(2, dim=-1)
         h = _rms_norm_no_weight(h, self.config.rms_norm_eps) * (1.0 + scale) + shift
@@ -379,10 +468,11 @@ class UniversalDiTModel(nn.Module):
         pooled_cond: tp.Tensor | None = None,
         guidance_scale: float = 1.0,
         noise: tp.Tensor | None = None,
-        use_teacache: bool = False,
+        cache: DiTCacheSession | DiTCacheConfig | None = None,
+        temporal_kv: RollingTemporalKVCache | None = None,
         enable_cuda_graph: bool = False,
     ) -> FlowSampleOutput:
-        """Deterministic Rectified-Flow Euler ODE sampling (+ CFG, TeaCache, CUDA Graph)."""
+        """Deterministic Rectified-Flow Euler ODE sampling (+ CFG, DiT Cache, CUDA Graph)."""
 
         steps = max(1, int(num_steps or self.config.default_num_steps))
         bsz, seq_len, ch = shape
@@ -392,14 +482,23 @@ class UniversalDiTModel(nn.Module):
             else noise.to(device=self.device, dtype=self.dtype).clone()
         )
         sigmas = tuple(1.0 - i / steps for i in range(steps + 1))
-        self.reset_teacache()
-        used_graph = False
 
+        session: DiTCacheSession | None
+        if isinstance(cache, DiTCacheSession):
+            session = cache
+            session.reset()
+        elif isinstance(cache, DiTCacheConfig):
+            session = build_dit_cache(cache)
+        else:
+            session = None
+
+        used_graph = False
         can_graph = (
             enable_cuda_graph
             and self.device.type == "cuda"
             and guidance_scale == 1.0
-            and not use_teacache
+            and session is None
+            and temporal_kv is None
         )
         if can_graph:
             static_x = x.clone()
@@ -449,16 +548,29 @@ class UniversalDiTModel(nn.Module):
                     t_tensor,
                     context=context,
                     pooled_cond=pooled_cond,
-                    use_teacache=use_teacache,
+                    cache=session,
+                    temporal_kv=temporal_kv,
+                    stream="cond",
                 )
                 if guidance_scale != 1.0 and null_context is not None:
-                    v_uncond = self.forward(
-                        x,
-                        t_tensor,
-                        context=null_context,
-                        pooled_cond=pooled_cond,
-                        use_teacache=False,
-                    )
+                    if (
+                        session is not None
+                        and session.cfg_cache is not None
+                        and session.cfg_cache.should_skip_uncond()
+                    ):
+                        v_uncond = session.cfg_cache.estimate_uncond(v_cond)
+                    else:
+                        v_uncond = self.forward(
+                            x,
+                            t_tensor,
+                            context=null_context,
+                            pooled_cond=pooled_cond,
+                            cache=session,
+                            temporal_kv=temporal_kv,
+                            stream="uncond",
+                        )
+                        if session is not None and session.cfg_cache is not None:
+                            session.cfg_cache.record(v_cond, v_uncond)
                     v = v_uncond + guidance_scale * (v_cond - v_uncond)
                 else:
                     v = v_cond
@@ -467,9 +579,10 @@ class UniversalDiTModel(nn.Module):
         return FlowSampleOutput(
             latents=x,
             sigmas=sigmas,
-            teacache_skips=self._teacache_skips,
+            cached_steps=session.telemetry.cached_steps if session is not None else 0,
             total_steps=steps,
             used_cuda_graph=used_graph,
+            cache_telemetry=session.telemetry.snapshot() if session is not None else None,
         )
 
     @tp.inference_mode()
@@ -577,6 +690,10 @@ class _DLLMLayer(nn.Module):
         x: tp.Tensor,
         rotary: RotaryCache,
         position_ids: tp.Tensor,
+        *,
+        kv_cache: DLLMKVCache | None = None,
+        layer_index: int = 0,
+        commit_prefix: bool = False,
     ) -> tp.Tensor:
         b, length, _ = x.shape
         h = self.input_norm(x)
@@ -585,6 +702,11 @@ class _DLLMLayer(nn.Module):
         v = self.v_proj(h).reshape(b, length, self.num_kv_heads, self.head_dim).transpose(1, 2)
         q = rotary.apply(q, position_ids)
         k = rotary.apply(k, position_ids)
+        k_cur, v_cur = k, v
+        if kv_cache is not None:
+            k, v = kv_cache.attend_kv(layer_index, k_cur, v_cur)
+            if commit_prefix:
+                kv_cache.append_prefix(layer_index, k_cur, v_cur)
         rep = self.num_heads // self.num_kv_heads
         if rep > 1:
             k = k.repeat_interleave(rep, dim=1)
@@ -628,16 +750,34 @@ class UniversalBlockDiffusionLM(nn.Module):
                 config.hidden_size, config.vocab_size, bias=False, device=self.device, dtype=dtype
             )
         )
+        self.last_cache_telemetry: dict[str, float | int] | None = None
 
-    def forward(self, input_ids: tp.Tensor) -> tp.Tensor:
+    def forward(
+        self,
+        input_ids: tp.Tensor,
+        *,
+        kv_cache: DLLMKVCache | None = None,
+        start_pos: int = 0,
+        commit_prefix: bool = False,
+    ) -> tp.Tensor:
         ids = input_ids.to(device=self.device, dtype=tp.int64)
         bsz, length = ids.shape
         pos_ids = tp.broadcast_to(
-            tp.arange(length, dtype=tp.int64, device=self.device).reshape(1, -1), (bsz, length)
+            tp.arange(
+                start_pos, start_pos + length, dtype=tp.int64, device=self.device
+            ).reshape(1, -1),
+            (bsz, length),
         )
         h = self.embed_tokens(ids)
-        for layer in self.layers:
-            h = layer(h, self.rotary, pos_ids)
+        for layer_idx, layer in enumerate(self.layers):
+            h = layer(
+                h,
+                self.rotary,
+                pos_ids,
+                kv_cache=kv_cache,
+                layer_index=layer_idx,
+                commit_prefix=commit_prefix,
+            )
         h = self.norm(h)
         if self.lm_head is not None:
             return self.lm_head(h)
@@ -682,8 +822,10 @@ class UniversalBlockDiffusionLM(nn.Module):
         block_size: int | None = None,
         steps_per_block: int | None = None,
         confidence_threshold: float | None = None,
+        cache_config: DLLMCacheConfig | None = None,
+        kv_cache: DLLMKVCache | None = None,
     ) -> tuple[int, ...]:
-        """Parallel confidence-based block unmasking generation."""
+        """Parallel confidence-based block unmasking with optional Fast-dLLM KV-Cache."""
 
         blk = int(block_size or self.config.block_size)
         steps = max(1, int(steps_per_block or self.config.num_denoise_steps))
@@ -696,6 +838,64 @@ class UniversalBlockDiffusionLM(nn.Module):
         seq = list(int(t) for t in prompt_ids)
         generated: list[int] = []
 
+        active_cache: DLLMKVCache | None = None
+        if kv_cache is not None:
+            active_cache = kv_cache
+            active_cache.reset()
+        elif cache_config is not None and (
+            cache_config.enable_prefix_cache or cache_config.enable_dual_cache
+        ):
+            active_cache = DLLMKVCache(len(self.layers), cache_config)
+
+        if active_cache is not None and active_cache.config.enable_prefix_cache:
+            if seq:
+                self.forward(
+                    tp.tensor([seq], dtype=tp.int64, device=self.device),
+                    kv_cache=active_cache,
+                    start_pos=0,
+                    commit_prefix=True,
+                )
+            for _ in range(num_blocks):
+                block_start = len(seq)
+                block_tokens = [mask_id] * blk
+                remaining = set(range(blk))
+                for step in range(steps):
+                    if not remaining:
+                        break
+                    logits = self.forward(
+                        tp.tensor([block_tokens], dtype=tp.int64, device=self.device),
+                        kv_cache=active_cache,
+                        start_pos=block_start,
+                        commit_prefix=False,
+                    )[0]
+                    blk_logits = logits.float()
+                    blk_logits[:, mask_id] = -1e9
+                    probs = tp.softmax(blk_logits, dim=-1)
+                    confs, pred_ids = probs.max(dim=-1)
+                    confs_list = confs.tolist()
+                    preds_list = pred_ids.tolist()
+
+                    steps_left = steps - step
+                    quota = max(1, (len(remaining) + steps_left - 1) // steps_left)
+                    ranked = sorted(remaining, key=lambda idx: confs_list[idx], reverse=True)
+                    to_unmask = [idx for idx in ranked if confs_list[idx] >= thresh]
+                    if len(to_unmask) < quota:
+                        to_unmask = ranked[:quota]
+                    for idx in to_unmask:
+                        block_tokens[idx] = int(preds_list[idx])
+                        remaining.discard(idx)
+                self.forward(
+                    tp.tensor([block_tokens], dtype=tp.int64, device=self.device),
+                    kv_cache=active_cache,
+                    start_pos=block_start,
+                    commit_prefix=True,
+                )
+                seq.extend(block_tokens)
+                generated.extend(block_tokens)
+            self.last_cache_telemetry = active_cache.telemetry.snapshot()
+            return tuple(generated)
+
+        self.last_cache_telemetry = None
         for _ in range(num_blocks):
             block_start = len(seq)
             seq.extend([mask_id] * blk)
@@ -734,6 +934,8 @@ class AvatarChunk:
     lip_energy: tp.Tensor  # [B, step_frames] synchronized vocal-to-lip envelope
     latency_ms: float
     used_cuda_graph: bool = False
+    cache_telemetry: dict[str, float | int] | None = None
+    temporal_kv_tokens_reused: int = 0
 
 
 class AvatarFlowModel(nn.Module):
@@ -884,13 +1086,21 @@ class AvatarFlowModel(nn.Module):
         *,
         num_steps: int = 8,
         enable_cuda_graph: bool = False,
-        use_teacache: bool = False,
+        cache: DiTCacheSession | DiTCacheConfig | None = None,
+        temporal_cache: RollingTemporalKVCache | RollingTemporalCacheConfig | None = None,
     ) -> Iterator[AvatarChunk]:
-        """Stream synchronized avatar motion/video chunks with overlap blending."""
+        """Stream synchronized avatar motion/video chunks with overlap blending & temporal KV."""
 
         cfg = self.config
         overlap = cfg.overlap_frames
         prev_tail: tp.Tensor | None = None
+
+        temporal_kv: RollingTemporalKVCache | None = None
+        if isinstance(temporal_cache, RollingTemporalKVCache):
+            temporal_kv = temporal_cache
+            temporal_kv.reset()
+        elif isinstance(temporal_cache, RollingTemporalCacheConfig):
+            temporal_kv = RollingTemporalKVCache(len(self.dit.blocks), temporal_cache)
 
         for idx, mel in enumerate(mel_chunks):
             t0 = time.perf_counter()
@@ -906,7 +1116,8 @@ class AvatarFlowModel(nn.Module):
                 num_steps=num_steps,
                 context=context,
                 pooled_cond=pooled,
-                use_teacache=use_teacache,
+                cache=cache,
+                temporal_kv=temporal_kv,
                 enable_cuda_graph=enable_cuda_graph,
             )
             frames = out.latents
@@ -916,6 +1127,16 @@ class AvatarFlowModel(nn.Module):
                 ).reshape(1, overlap, 1)
                 blended = (1.0 - alpha) * prev_tail + alpha * frames[:, :overlap]
                 frames = tp.cat((blended, frames[:, overlap:]), dim=1)
+            if temporal_kv is not None:
+                t_zero = tp.zeros((bsz,), dtype=tp.float32, device=self.device)
+                self.dit(
+                    frames,
+                    t_zero,
+                    context=context,
+                    pooled_cond=pooled,
+                    temporal_kv=temporal_kv,
+                    commit_temporal=True,
+                )
             prev_tail = frames[:, -overlap:].clone() if overlap > 0 else None
             emit = frames[:, : cfg.step_frames] if idx + 1 < len(mel_chunks) else frames
             lip_env = emit.float().abs().mean(dim=-1)
@@ -926,6 +1147,12 @@ class AvatarFlowModel(nn.Module):
                 lip_energy=lip_env,
                 latency_ms=dt_ms,
                 used_cuda_graph=out.used_cuda_graph,
+                cache_telemetry=out.cache_telemetry,
+                temporal_kv_tokens_reused=(
+                    temporal_kv.telemetry.temporal_kv_tokens_reused
+                    if temporal_kv is not None
+                    else 0
+                ),
             )
 
 

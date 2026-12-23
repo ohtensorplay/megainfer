@@ -27,6 +27,10 @@ pub enum FrameType {
     SubmitMultimodalBatch = 11,
     SubmitEmbeddings = 12,
     EmbeddingResult = 13,
+    SubmitDiffusion = 14,
+    DiffusionResult = 15,
+    SubmitAvatarStream = 16,
+    AvatarChunk = 17,
 }
 
 impl FrameType {
@@ -45,6 +49,10 @@ impl FrameType {
             11 => Self::SubmitMultimodalBatch,
             12 => Self::SubmitEmbeddings,
             13 => Self::EmbeddingResult,
+            14 => Self::SubmitDiffusion,
+            15 => Self::DiffusionResult,
+            16 => Self::SubmitAvatarStream,
+            17 => Self::AvatarChunk,
             _ => return None,
         })
     }

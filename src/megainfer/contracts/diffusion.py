@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU-free SSOT contracts for Diffusion (DiT / Video-DiT / Audio-DiT / dLLM) & Talking Avatars.
 
-Shared across ``megaInfer`` (inference + CUDA Graph + TeaCache + streaming avatar),
-``megaTrain`` (Flow-Matching & Masked-Diffusion pretraining/SFT), and ``megaRL``
-(Flow-GRPO / DiffNFT / dLLM RL post-training) with zero TensorPlay or serving
-runtime imports.
+Shared across ``megaInfer`` (inference + CUDA Graph + ``megainfer.diffusion_cache`` +
+streaming avatar), ``megaTrain`` (Flow-Matching & Masked-Diffusion pretraining/SFT),
+and ``megaRL`` (Flow-GRPO / DiffNFT / dLLM RL post-training) with zero TensorPlay
+or serving runtime imports.
 """
 
 from __future__ import annotations
@@ -51,7 +51,6 @@ class DiTGeometry:
     timestep_scale: float = 1000.0
     default_num_steps: int = 20
     default_guidance_scale: float = 4.0
-    teacache_threshold: float = 0.0  # >0 enables training-free TeaCache block skipping
 
     @property
     def head_dim(self) -> int:
@@ -127,7 +126,6 @@ class DiTGeometry:
             timestep_scale=float(raw.get("timestep_scale") or 1000.0),
             default_num_steps=int(raw.get("default_num_steps") or 20),
             default_guidance_scale=float(raw.get("default_guidance_scale") or 4.0),
-            teacache_threshold=float(raw.get("teacache_threshold") or 0.0),
         )
         geom.validate()
         return geom

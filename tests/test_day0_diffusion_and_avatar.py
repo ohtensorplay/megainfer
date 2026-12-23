@@ -31,6 +31,7 @@ from megainfer.contracts.diffusion_modules import (
     UniversalBlockDiffusionLM,
     UniversalDiTModel,
 )
+from megainfer.diffusion_cache import DiTCacheConfig, TeaCacheConfig
 
 
 def test_dit_flow_matching_teacache_dllm_and_avatar_cpu() -> None:
@@ -47,7 +48,6 @@ def test_dit_flow_matching_teacache_dllm_and_avatar_cpu() -> None:
         patch_size=(1, 2, 2),
         cond_dim=32,
         pooled_cond_dim=32,
-        teacache_threshold=0.5,
     )
     dit = UniversalDiTModel(dit_cfg, device="cpu", dtype=tp.float32)
     clean = tp.randn((2, 8, 16), dtype=tp.float32)
@@ -71,7 +71,11 @@ def test_dit_flow_matching_teacache_dllm_and_avatar_cpu() -> None:
         pooled_cond=pooled[:1],
         guidance_scale=2.0,
         noise=noise,
-        use_teacache=True,
+        cache=DiTCacheConfig(
+            strategy="teacache",
+            teacache=TeaCacheConfig(rel_l1_threshold=0.5),
+            enable_cross_attn_kv_cache=True,
+        ),
     )
     assert ode_out.latents.shape == (1, 8, 16)
     assert ode_out.total_steps == 6

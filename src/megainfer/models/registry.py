@@ -45,13 +45,10 @@ def load_native_model(
     tp_size: int = 1,
     tp_rank: int = 0,
     collective: Any = None,
+    prefer_manifest: bool = True,
 ) -> tuple[tensorplay.nn.Module, WeightLoadReport]:
     path = Path(model_path)
     if has_manifest(path):
-        if tp_size > 1:
-            raise NativeModelError(
-                "TP>1 is not supported for manifest packages yet"
-            )
         from megainfer.manifest.runtime import ManifestModel
 
         try:
@@ -63,6 +60,9 @@ def load_native_model(
                 kernel_bindings=kernel_bindings,
                 enable_mtp=enable_mtp,
                 mtp_model_path=mtp_model_path,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                collective=collective,
             )
         except ManifestError as exc:
             raise NativeModelError(str(exc)) from exc
@@ -76,6 +76,57 @@ def load_native_model(
     if not isinstance(payload, dict):
         raise NativeModelError("native model config must be an object")
     model_type = infer_generic_model_type(payload)
+    if model_type == "diffusion_gemma":
+        raise NativeModelError(
+            "diffusion_gemma is a block-diffusion model; load it with "
+            "load_diffusion_model() and drive it with DiffusionGemmaGenerator "
+            "instead of the autoregressive engine"
+        )
+
+    # Specialized first-party families with bespoke multimodal/loop/quant runtimes
+    _specialized_models = {
+        "gemma4",
+        "gemma4_unified",
+        "gemma4_text",
+        "gemma4_unified_text",
+        "qwen3_5",
+        "qwen3_5_moe",
+        "qwen3_vl",
+        "qwen3_vl_moe",
+        "qwen2_5_omni",
+        "oxr",
+        "lfm3",
+        "nanbeige",
+        "inkling2",
+        "inkling2_loop",
+    }
+
+    # Next-gen Manifest-First path: compile standard & Day-0 checkpoints directly
+    # into the declarative ManifestModel (supports TP>1, MTP, EAGLE-2/3, Multimodal).
+    if prefer_manifest and model_type not in _specialized_models:
+        dtype_name = str(dtype).split(".")[-1]
+        day0 = try_compile_day0_manifest(path, dtype=dtype_name)
+        if day0 is not None:
+            from megainfer.manifest.runtime import ManifestModel
+
+            try:
+                return ManifestModel.from_manifest(
+                    day0,
+                    path,
+                    device=device,
+                    dtype=dtype,
+                    kernel_policy=kernel_policy,
+                    kernel_bindings=kernel_bindings,
+                    enable_mtp=enable_mtp,
+                    mtp_model_path=mtp_model_path,
+                    tp_size=tp_size,
+                    tp_rank=tp_rank,
+                    collective=collective,
+                    _already_verified=True,
+                )
+            except ManifestError as exc:
+                raise NativeModelError(str(exc)) from exc
+
     _native_mtp_models = {
         "qwen3_5",
         "inkling2",
@@ -86,10 +137,6 @@ def load_native_model(
         "gemma4_unified_text",
     }
     if enable_mtp and model_type not in _native_mtp_models:
-        if tp_size > 1:
-            raise NativeModelError(
-                "TP>1 is not supported for Day-0 manifest MTP models yet"
-            )
         dtype_name = str(dtype).split(".")[-1]
         day0 = try_compile_day0_manifest(path, dtype=dtype_name)
         if day0 is not None:
@@ -105,6 +152,9 @@ def load_native_model(
                     kernel_bindings=kernel_bindings,
                     enable_mtp=True,
                     mtp_model_path=mtp_model_path,
+                    tp_size=tp_size,
+                    tp_rank=tp_rank,
+                    collective=collective,
                     _already_verified=True,
                 )
             except ManifestError as exc:
@@ -121,7 +171,7 @@ def load_native_model(
     }:
         raise NativeModelError(
             f"TP>1 is not implemented for model_type={model_type!r}; "
-            "only generic dense causal LMs and dense Qwen3.5 are supported"
+            "use a Manifest-compiled model, generic dense causal LM, or dense Qwen3.5"
         )
     if model_type in {
         "gemma4",
@@ -220,19 +270,9 @@ def load_native_model(
             kernel_bindings=kernel_bindings,
             enable_mtp=enable_mtp,
         )
-    if model_type == "diffusion_gemma":
-        raise NativeModelError(
-            "diffusion_gemma is a block-diffusion model; load it with "
-            "load_diffusion_model() and drive it with DiffusionGemmaGenerator "
-            "instead of the autoregressive engine"
-        )
     dtype_name = str(dtype).split(".")[-1]
     day0 = try_compile_day0_manifest(path, dtype=dtype_name)
     if day0 is not None:
-        if tp_size > 1:
-            raise NativeModelError(
-                "TP>1 is not supported for Day-0 manifest models yet"
-            )
         from megainfer.manifest.runtime import ManifestModel
 
         try:
@@ -245,6 +285,9 @@ def load_native_model(
                 kernel_bindings=kernel_bindings,
                 enable_mtp=enable_mtp,
                 mtp_model_path=mtp_model_path,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                collective=collective,
                 _already_verified=True,
             )
         except ManifestError as exc:
