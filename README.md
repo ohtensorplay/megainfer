@@ -1,9 +1,12 @@
 <div align="center">
   <img src="brand/assets/github-banner-1280x320.png" alt="MegaInfer — Inference in motion. An inference engine by TensorPlay" width="1000">
 
-  <p><strong>A high-performance LLM inference engine built on <a href="https://github.com/bluemoon-o2/TensorPlay">TensorPlay</a></strong></p>
+  <p><strong>Inference &amp; serving engine of the <a href="https://www.tensorplay.cn/">TensorPlay Mega</a> ecosystem.</strong><br><sub>Travel light. Reach the frontier.</sub></p>
 
   <p>
+    <a href="https://www.tensorplay.cn/projects/megainfer">Website</a> ·
+    <a href="https://www.tensorplay.cn/docs/">Docs</a> ·
+    <a href="https://mega.tensorplay.cn/">MegaHub</a> ·
     <a href="#about-megainfer">About</a> ·
     <a href="#-news">News</a> ·
     <a href="#-built-on-tensorplay">Built on TensorPlay</a> ·
@@ -89,11 +92,14 @@ MegaInfer's compute kernels and weight loading are all built on TensorPlay — f
 - **Custom operators**: fused RMSNorm, paged attention, grouped tensor-core MoE, and persistent routing, hand-optimized on TensorPlay.
 - **CUDA Graph**: bucket capture/replay during decode to eliminate kernel launch overhead.
 - **Multi-LoRA**: vLLM-style per-request adapters on dense generic causal LMs, with a BGMV batched-GEMV kernel, dynamic registration, and a fixed slot budget ([docs/design/lora.md](docs/design/lora.md)).
+- **Kern-style Manifest packaging & offline evidence locks**: pure-stdlib SSOT search contracts in `megainfer.contracts.search` (`SearchSpaceSpec`, `VerificationGate`, `HardwareTarget`, plus `EvidenceLedger` / `OptimizationEvidenceLock` from `tensorplay-observability`), offline black-box kernel verification and SHA-256 pinning via `megainfer.manifest.search_lock`, and CLI subcommands `python -m megainfer.pack pin-kernel` / `verify-lock` — keeping production cold-start and request hot paths 100% deterministic with zero online search.
 - **Optional Stax prefill lowering**: `--compile-backend stax` probes SwiGLU dense-MLP prefill regions at exact token buckets, sharing one artifact across equal-shaped layers and admitting a bucket only when native lowering, numerics, shape, speed and CUDA Graph capture all pass under startup and device-memory budgets; attention projections and vision-tower MLPs are opt-in via `--compile-regions`. On the current TensorPlay build Stax is break-even against the fused hand-written kernels, so the default gate rejects every region and decode keeps the hand-written kernels (see [`docs/design/compile-backend.md`](docs/design/compile-backend.md)).
 
 ### Broad Model Support
 - Covers **Qwen3 / Qwen3.5** (Dense / MoE), **Gemma 4** (text / MoE / MTP / multimodal, native), **Qwen3-VL**, Llama, Mistral, Mixtral, Qwen2, Yi, DeepSeek, Phi3, InternLM, Granite, ERNIE, **MiniCPM4 / MiniCPM5**, **LFM3**, and more (`docs/models/gemma4.md`).
 - Native support for **Qwen2.5-Omni** multimodal Thinker and the **Inkling-2** recurrent architecture.
+- **Next-gen Embodied AI SSOT & dual-system runtime**: GPU-free contracts in `megainfer.contracts.embodied` (`VLAGeometry`, `WorldModelGeometry`, `LocomotionPolicyGeometry`, SHA-256 locked `EmbodimentNormStats`, `RUAToolProfile`, `TypedRobotJobSpec`), pure-TensorPlay differentiable modules (`ActionFlowExpert` with Real-Time Chunking pseudoinverse guidance, `UniversalVLAModel`, `UniversalWorldModel`, `AsymmetricActorCritic`), and `DualSystemPolicyRuntime` with `MGEM` binary framing plus staleness and safety-epoch guards.
+- **Next-gen CUA 2.0 (Computer-Use Agent) SSOT & session runtime**: GPU-free contracts in `megainfer.contracts.cua` (`ScreenGeometry`, SHA-256 locked `CoordinateSpaceSpec` unifying `normalized_1000` / `smart_resized_pixels` / `native_pixels`, hybrid GUI+API/code `CUAAction`, multi-dialect `parse_cua_actions` for UI-TARS / Anthropic / OpenAI / `cua-bench`, fail-closed `CUASafetyPolicy`, and `CUADeploymentParityBundle`), plus `megainfer.runtime.cua` (`VisualContextWindow` with sliding screenshot budget & SHA-256 frame deduplication, `CUARuntimeSession`, and `MGCU` binary framing).
 
 ### Complete Serving Protocols
 - **OpenAI Chat Completions**: ready-to-use streaming inference endpoint.
@@ -286,8 +292,8 @@ server sustains 60.7 / 88.6 / 134.6 tok/s at c = 1 / 2 / 4 with TTFT p95 of
 - [Architecture](docs/design/architecture.md) · [Scheduler](docs/design/scheduler.md) · [KV Cache](docs/design/kv-cache.md) · [ExecutionPlan](docs/design/execution-plan.md)
 - [Multi-LoRA](docs/design/lora.md) · [Structured output](docs/design/structured-output.md) · [Observability](docs/design/observability.md)
 - [Benchmarks](docs/benchmarks/README.md) — [serving benchmark tool](docs/benchmarks/serving.md) · [vs vLLM](docs/benchmarks/oxr-vllm.md) · [vs llama.cpp](docs/benchmarks/llamacpp.md)
-- [TensorPlay website](https://tensorplay.cn) · [TensorPlay source](https://github.com/bluemoon-o2/TensorPlay) · [Community forum](https://forum.tensorplay.org)
-- [MEGA Hub](https://mega.tensorplay.cn) · [ohtensorplay organization](https://github.com/ohtensorplay)
+- [TensorPlay website](https://www.tensorplay.cn/) · [MegaInfer project page](https://www.tensorplay.cn/projects/megainfer) · [TensorPlay source](https://github.com/bluemoon-o2/TensorPlay) · [Community forum](https://forum.tensorplay.cn)
+- [MegaHub](https://mega.tensorplay.cn/) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaRL](https://github.com/ohtensorplay/megarl) · [ohtensorplay organization](https://github.com/ohtensorplay)
 
 ---
 
@@ -300,5 +306,5 @@ server sustains 60.7 / 88.6 / 134.6 tok/s at c = 1 / 2 / 4 with TTFT p95 of
 ---
 
 <div align="center">
-  <p>MegaInfer is part of the TensorPlay ecosystem. If it's useful to you, feel free to Star and share feedback.</p>
+  <p>MegaInfer is part of the <strong>TensorPlay Mega</strong> ecosystem — Travel light. Reach the frontier.</p>
 </div>
