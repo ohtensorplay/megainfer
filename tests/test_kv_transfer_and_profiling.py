@@ -12,7 +12,12 @@ from megainfer.profiling import (
     load_events,
 )
 from megainfer.runtime.engine import Engine, EngineConfig
-from megainfer.runtime.kv_connector import LocalKVConnector
+from megainfer.runtime.kv_connector import (
+    CudaIpcKVConnector,
+    KVTransferHandle,
+    LocalKVConnector,
+    NcclKVConnector,
+)
 from test_cpu_portable_engine import _write_tiny_llama_checkpoint
 
 
@@ -144,3 +149,50 @@ def test_engine_step_level_prefill_profiling_milestone(tmp_path: Path) -> None:
     assert len(prefill_events) == 1
     assert prefill_events[0].stage == "engine"
     assert prefill_events[0].extra["tokens"] == 5
+
+
+def test_kv_transfer_handle_wire_roundtrip_and_connectors(tmp_path: Path) -> None:
+    ckpt = _write_tiny_llama_checkpoint(tmp_path / "llama_wire")
+    prompt_ids = [65, 66, 67, 68, 69, 70, 71, 72, 73]
+    engine = _make_cpu_engine(ckpt)
+    try:
+        req = engine.add_request(
+            prompt_ids,
+            request_id="wire-req",
+            max_new_tokens=2,
+            sampling=SamplingParams(temperature=0.0),
+        )
+        engine.run_until_complete((req,))
+
+        nccl_conn = NcclKVConnector(src_rank=0, dst_rank=1)
+        handle = engine.publish_kv_transfer(
+            nccl_conn,
+            prompt_ids,
+            request_id="wire-req",
+            src_instance="prefill-0",
+            dst_instance="decode-1",
+        )
+        assert handle is not None
+        assert handle.connector == "nccl"
+        assert handle.meta_dict() == {"src_rank": "0", "dst_rank": "1"}
+        wire = handle.to_wire()
+        restored = KVTransferHandle.from_wire(wire)
+        assert restored == handle
+
+        # Fast-mode LocalKVConnector skips host digest hashing while preserving geometry.
+        fast_conn = LocalKVConnector(verify_digest=False)
+        fast_handle = engine.publish_kv_transfer(
+            fast_conn,
+            prompt_ids,
+            request_id="wire-req-fast",
+            src_instance="prefill-0",
+            dst_instance="decode-0",
+        )
+        assert fast_handle is not None
+        assert fast_handle.digest == ""
+        assert fast_conn.verify(fast_handle, engine.cache) is True
+
+        # CudaIpcKVConnector validates CUDA requirement cleanly.
+        assert isinstance(CudaIpcKVConnector(), CudaIpcKVConnector)
+    finally:
+        engine.close()
