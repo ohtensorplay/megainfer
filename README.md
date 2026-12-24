@@ -8,7 +8,6 @@
     <a href="https://www.tensorplay.cn/docs/">Docs</a> ·
     <a href="https://mega.tensorplay.cn/">MegaHub</a> ·
     <a href="#about-megainfer">About</a> ·
-    <a href="#-news">News</a> ·
     <a href="#-built-on-tensorplay">Built on TensorPlay</a> ·
     <a href="#-key-features">Key Features</a> ·
     <a href="#-quick-start">Quick Start</a> ·
@@ -31,18 +30,6 @@
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-23347A?style=flat-square" alt="License: Apache-2.0"></a>
   </p>
 </div>
-
----
-
-## 📰 News
-
-- **[2026/11] Native Nanbeige4.2-3B adaptation** — a 22-layer dense RoPE/GQA decoder whose full stack is replayed twice with shared weights (3B non-embedding parameters). MegaInfer reuses the Llama-family TensorPlay hot path and streaming loader, adds loop scheduling with per-loop KV cache layers, and loads weights through the official Hub SDKs. \[[Model](https://huggingface.co/Nanbeige/Nanbeige4.2-3B)\] \[[Usage](docs/models/nanbeige.md)\]
-- **[2026/11] Native Inkling-2 support** — MegaInfer now runs `thinkingmachines/Inkling-2-Mini` end to end: a 26.4B-parameter recurrent model (3.4B active) with 24 mixed local/global attention layers, a 48-step loop, and NVFP4/MXFP8 expert weights resident during decode. The hot path stays free of Transformers. \[[Model](https://huggingface.co/thinkingmachines/Inkling-2-Mini)\] \[[Blog](https://thinkingmachines.ai/news/inkling-2-mini/)\]
-- **[2026/11] Native OXR-1.0 vision-language support** — the LLM and vision tower both execute on the TensorPlay hot path, with image placeholder expansion and full visual-cache semantics. \[[Model](https://huggingface.co/SoMarkAI/OXR-1.0)\] \[[GitHub](https://github.com/SoMarkAI/OXR)\]
-- **[2026/11] Head-to-head serving results** — on a single RTX 3090, native MegaInfer leads official vLLM 0.25 across four serving scenarios, and leads llama.cpp on all 18 throughput/latency points with identical greedy output. \[[vs vLLM](docs/benchmarks/oxr_vllm_comparison.png)\] \[[vs llama.cpp](docs/benchmarks/llamacpp_comparison.png)\]
-- **[2026/11] ModelBest MiniCPM5 adaptation** — MiniCPM5-1B/2B run on the native Llama-family hot path with explicitly declared (decoupled) `head_dim`; the family's `<function name=...><param name=...>` XML tool calls are parsed by the new `minicpm5` parser. \[[Model](https://www.modelscope.cn/models/OpenBMB/MiniCPM5-1B)\]
-- **[2026/11] ModelBest MiniCPM4-0.5B adaptation** — MiniCPM4 runs on the `minicpm` family path with native LongRoPE short/long-factor interpolation, `scale_emb`/`scale_depth`/`dim_model_base` scaling, and tied embedding/lm_head weights. Greedy output matches the official implementation token for token. \[[Model](https://www.modelscope.cn/models/OpenBMB/MiniCPM4-0.5B)\]
-- **[2026/11] Native LiquidAI LFM3-1.7B adaptation** — 24-layer tri-hybrid architecture (13 gated short convs, 5 sliding-window attention, 6 global attention) with QK-RMSNorm, per-head sigmoid gates, sandwich norm and managed convolution state on the paged KV path. \[[Model](https://huggingface.co/LiquidAI/LFM3-1.7B)\]
 
 ---
 

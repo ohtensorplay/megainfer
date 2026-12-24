@@ -8,7 +8,6 @@
     <a href="https://www.tensorplay.cn/docs/">文档</a> ·
     <a href="https://mega.tensorplay.cn/">MegaHub</a> ·
     <a href="#关于-megainfer">关于</a> ·
-    <a href="#-动态">动态</a> ·
     <a href="#-基于-tensorplay">技术基石</a> ·
     <a href="#-核心能力">核心能力</a> ·
     <a href="#-快速开始">快速开始</a> ·
@@ -31,18 +30,6 @@
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-23347A?style=flat-square" alt="License: Apache-2.0"></a>
   </p>
 </div>
-
----
-
-## 📰 动态
-
-- **[2026/11] 原生适配 Nanbeige4.2-3B** — 该模型是 22 层 dense RoPE/GQA 解码器整栈复用 2 次的循环架构（3B 非嵌入参数）。MegaInfer 复用 Llama 系列张量热路径与权重加载器，新增循环调度与逐 loop 独立 KV 缓存；权重下载走官方 Hub SDK。\[[模型](https://huggingface.co/Nanbeige/Nanbeige4.2-3B)\] \[[用法](docs/models/nanbeige.md)\]
-- **[2026/11] 原生支持 Inkling-2** — MegaInfer 现已端到端运行 `thinkingmachines/Inkling-2-Mini`：26.4B 总参数 / 3.4B 激活的循环架构模型，具备 24 层混合 local/global 注意力、48 次 loop 执行，以及 NVFP4/MXFP8 专家权重常驻解码；热路径不依赖 Transformers。\[[模型](https://huggingface.co/thinkingmachines/Inkling-2-Mini)\] \[[官方博客](https://thinkingmachines.ai/news/inkling-2-mini/)\]
-- **[2026/11] 原生适配 OXR-1.0 视觉语言模型** — LLM 与视觉塔均在 TensorPlay 热路径执行，支持图像占位符展开与完整的视觉缓存语义。\[[模型](https://huggingface.co/SoMarkAI/OXR-1.0)\] \[[GitHub](https://github.com/SoMarkAI/OXR)\]
-- **[2026/11] 正面对比结果** — 单卡 RTX 3090 上，原生 MegaInfer 在四个服务场景中领先官方 vLLM 0.25，并在全部 18 个吞吐/延迟点上领先 llama.cpp，贪心输出完全一致。\[[对比 vLLM](docs/benchmarks/oxr_vllm_comparison.png)\] \[[对比 llama.cpp](docs/benchmarks/llamacpp_comparison.png)\]
-- **[2026/11] 适配面壁智能 MiniCPM5** — MiniCPM5-1B/2B 通过原生 Llama 系列热路径运行，支持显式声明的解耦 `head_dim`；新增 `minicpm5` 解析器处理该系列的 `<function name=...><param name=...>` XML 工具调用。\[[模型](https://www.modelscope.cn/models/OpenBMB/MiniCPM5-1B)\]
-- **[2026/11] 适配面壁智能 MiniCPM4-0.5B** — MiniCPM4 走 `minicpm` 模型家族路径，原生支持 LongRoPE 短/长因子插值、`scale_emb` / `scale_depth` / `dim_model_base` 缩放，并用共享的 embedding/lm_head 权重加载。贪心输出已与官方实现逐 token 对齐。\[[模型](https://www.modelscope.cn/models/OpenBMB/MiniCPM4-0.5B)\]
-- **[2026/11] 原生适配 LiquidAI LFM3-1.7B** — 支持 24 层三混合架构（13 个门控短卷积、5 个滑窗注意力、6 个全局注意力）；实现了 QK-RMSNorm、逐头 sigmoid 门控、sandwich norm 与卷积状态管理，并复用 paged KV 缓存。\[[模型](https://huggingface.co/LiquidAI/LFM3-1.7B)\]
 
 ---
 
