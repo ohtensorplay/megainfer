@@ -34,6 +34,12 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: megainfer
+      - uses: actions/checkout@v4
+        with:
+          repository: ohtensorplay/tensorplay-observability
+          path: tensorplay-observability
       # PyO3 0.22 supports Python up to 3.13; the runner default (3.14) makes
       # its build script fail even for crates that do not use PyO3 directly.
       - uses: actions/setup-python@v5
@@ -42,6 +48,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust
+          workspaces: megainfer/rust
       - name: cargo check
-        run: cargo check --manifest-path rust/Cargo.toml --locked
+        run: cargo check --manifest-path megainfer/rust/Cargo.toml --locked
