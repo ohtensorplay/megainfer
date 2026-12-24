@@ -89,6 +89,18 @@ from megainfer.contracts.multimodal import (
     VisionTowerGeometry,
 )
 from megainfer.contracts.plan import ExecutionPlan
+from megainfer.contracts.physics import (
+    PHYSICS_NORM_DIGEST_DOMAIN,
+    PHYSICS_VERIFY_BUNDLE_DOMAIN,
+    NeuralOperatorGeometry,
+    PhysicalFieldSpec,
+    PhysicsConfigError,
+    PhysicsFieldFrame,
+    PhysicsGoldenSample,
+    PhysicsNormStats,
+    PhysicsVerificationBundle,
+    PhysicsWorldModelGeometry,
+)
 from megainfer.contracts.qwen4 import (
     Qwen4ConfigError,
     Qwen4TextConfig,
@@ -181,7 +193,17 @@ __all__ = [
     "ModelSpec",
     "MultimodalConfigError",
     "MultimodalGeometry",
+    "NeuralOperatorGeometry",
     "PARAMETER_DIGEST_DOMAIN",
+    "PHYSICS_NORM_DIGEST_DOMAIN",
+    "PHYSICS_VERIFY_BUNDLE_DOMAIN",
+    "PhysicalFieldSpec",
+    "PhysicsConfigError",
+    "PhysicsFieldFrame",
+    "PhysicsGoldenSample",
+    "PhysicsNormStats",
+    "PhysicsVerificationBundle",
+    "PhysicsWorldModelGeometry",
     "ProprioSpec",
     "Qwen4ConfigError",
     "Qwen4TextConfig",

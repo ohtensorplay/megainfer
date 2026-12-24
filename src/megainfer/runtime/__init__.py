@@ -12,6 +12,12 @@ from megainfer.runtime.diffusion_engine import (
     DLLMDenoiseRequest,
     DLLMDenoiseResult,
 )
+from megainfer.runtime.physics import (
+    FieldStreamCodec,
+    FieldStreamError,
+    PhysicsFieldRuntime,
+    PhysicsRuntimeConfig,
+)
 from megainfer.runtime.radix_cache import (
     RadixCacheStats,
     RadixKey,
@@ -32,8 +38,12 @@ __all__ = [
     "DiffusionGenerationRequest",
     "DiffusionGenerationResult",
     "ExecutionBatch",
+    "FieldStreamCodec",
+    "FieldStreamError",
     "KVCacheManager",
     "PagedKVCache",
+    "PhysicsFieldRuntime",
+    "PhysicsRuntimeConfig",
     "RadixCacheStats",
     "RadixKey",
     "RadixKeyBuilder",
