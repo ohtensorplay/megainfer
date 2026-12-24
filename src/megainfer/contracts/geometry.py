@@ -39,6 +39,61 @@ _CANDIDATE_PREFIXES = (
     "",
 )
 _CANDIDATE_LAYER_CONTAINERS = ("layers", "h", "blocks")
+_NESTED_CONFIG_KEYS = (
+    "text_config",
+    "llm_config",
+    "language_config",
+    "backbone_config",
+    "backbone",
+    "thinker_config",
+    "model_config",
+)
+_NON_LANGUAGE_PREFIX_TOKENS = (
+    "visual.",
+    "vision_tower.",
+    "vision_model.",
+    "vision_encoder.",
+    "vision.",
+    "audio_tower.",
+    "audio_encoder.",
+    "audio_model.",
+    "audio.",
+    "multi_modal_projector.",
+    "mm_projector.",
+    "audio_projector.",
+)
+_EMBED_WEIGHT_SUFFIXES = (
+    "embed_tokens.weight",
+    "tok_embeddings.weight",
+    "wte.weight",
+    "word_embeddings.weight",
+    "embed_in.weight",
+)
+_STANDALONE_READOUT_SUFFIXES = (
+    "score.weight",
+    "classifier.weight",
+    "value_head.weight",
+    "reward_head.weight",
+    "classification_head.weight",
+)
+
+
+def prefix_ancestors(prefix: str) -> tuple[str, ...]:
+    """Return ``prefix`` and every dotted ancestor prefix down to ``""``."""
+
+    out: list[str] = []
+    cur = prefix
+    while True:
+        if cur not in out:
+            out.append(cur)
+        if not cur:
+            break
+        trimmed = cur[:-1] if cur.endswith(".") else cur
+        if "." in trimmed:
+            cur = trimmed.rsplit(".", 1)[0] + "."
+        else:
+            cur = ""
+    return tuple(out)
 
 
 class GeometryError(ValueError):
@@ -114,10 +169,22 @@ def read_safetensors_shapes(model_path: str | Path) -> dict[str, tuple[int, ...]
     return shapes
 
 
+def _is_non_language_prefix(prefix: str) -> bool:
+    low = prefix.lower()
+    return any(
+        low.startswith(tok) or f".{tok}" in low
+        for tok in _NON_LANGUAGE_PREFIX_TOKENS
+    )
+
+
 def detect_weight_prefix_and_container(
     shapes: Mapping[str, tuple[int, ...]],
 ) -> tuple[str, str]:
-    """Detect ``(weight_prefix, layer_container)`` from safetensors keys."""
+    """Detect ``(weight_prefix, layer_container)`` from safetensors keys.
+
+    Checks well-known prefixes first, then performs topology-driven anchor
+    discovery across arbitrary wrapper depths (e.g. ``model.model.language_model.``).
+    """
 
     if not shapes:
         return "model.", "layers"
@@ -126,15 +193,80 @@ def detect_weight_prefix_and_container(
             probe = f"{prefix}{container}.0."
             if any(k.startswith(probe) for k in shapes):
                 return prefix, container
+
+    # Generic topology anchor discovery for arbitrarily nested wrappers.
+    discovered: dict[tuple[str, str], tuple[int, int, int, str]] = {}
+    for key in shapes:
+        for container in _CANDIDATE_LAYER_CONTAINERS:
+            marker = f"{container}.0."
+            idx = key.find(marker)
+            while idx != -1:
+                if idx == 0 or key[idx - 1] == ".":
+                    cand_prefix = key[:idx]
+                    pair = (cand_prefix, container)
+                    if pair not in discovered:
+                        is_non_lang = 1 if _is_non_language_prefix(cand_prefix) else 0
+                        has_embed = (
+                            0
+                            if any(
+                                f"{cand_prefix}{suf}" in shapes
+                                for suf in _EMBED_WEIGHT_SUFFIXES
+                            )
+                            else 1
+                        )
+                        probe = f"{cand_prefix}{container}.0."
+                        has_lang_ops = (
+                            0
+                            if any(
+                                k.startswith(probe)
+                                and (
+                                    ".self_attn." in k
+                                    or ".linear_attn." in k
+                                    or ".q_proj." in k
+                                    or ".in_proj_qkv." in k
+                                )
+                                for k in shapes
+                            )
+                            else 1
+                        )
+                        discovered[pair] = (
+                            is_non_lang,
+                            has_embed,
+                            has_lang_ops,
+                            cand_prefix,
+                        )
+                idx = key.find(marker, idx + 1)
+    if discovered:
+        best_pair = min(
+            discovered,
+            key=lambda pair: (
+                discovered[pair][0],
+                discovered[pair][1],
+                discovered[pair][2],
+                len(pair[0]),
+                _CANDIDATE_LAYER_CONTAINERS.index(pair[1]),
+                pair[0],
+            ),
+        )
+        if discovered[best_pair][0] == 0:
+            return best_pair
+
     for prefix in _CANDIDATE_PREFIXES:
-        if (
-            f"{prefix}embed_tokens.weight" in shapes
-            or f"{prefix}tok_embeddings.weight" in shapes
-            or f"{prefix}wte.weight" in shapes
-            or f"{prefix}word_embeddings.weight" in shapes
-            or f"{prefix}embed_in.weight" in shapes
-        ):
+        if any(f"{prefix}{suf}" in shapes for suf in _EMBED_WEIGHT_SUFFIXES):
             return prefix, "layers"
+
+    # Generic embedding suffix scan across arbitrary wrapper depth.
+    embed_prefixes: list[str] = []
+    for key in shapes:
+        for suf in _EMBED_WEIGHT_SUFFIXES:
+            if key == suf or key.endswith(f".{suf}"):
+                cand = key[: -len(suf)]
+                if not _is_non_language_prefix(cand):
+                    embed_prefixes.append(cand)
+    if embed_prefixes:
+        embed_prefixes.sort(key=lambda p: (len(p), p))
+        return embed_prefixes[0], "layers"
+
     return "model.", "layers"
 
 
@@ -142,22 +274,38 @@ def detect_weight_prefix(shapes: Mapping[str, tuple[int, ...]]) -> str:
     return detect_weight_prefix_and_container(shapes)[0]
 
 
-def unwrap_text_config(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Unwrap nested ``text_config`` / ``llm_config`` from VLM configs."""
+def _has_text_geometry_fields(payload: Mapping[str, Any]) -> bool:
+    return (
+        ("hidden_size" in payload or "n_embd" in payload)
+        and ("num_hidden_layers" in payload or "n_layer" in payload)
+    )
+
+
+def unwrap_text_config(
+    payload: Mapping[str, Any], *, _depth: int = 0
+) -> dict[str, Any]:
+    """Recursively unwrap nested text/backbone configs from VLMs and wrapper checkpoints."""
 
     merged = dict(payload)
-    for nested_key in ("text_config", "llm_config", "language_config"):
+    if _has_text_geometry_fields(merged) or _depth >= 6:
+        return merged
+
+    for nested_key in _NESTED_CONFIG_KEYS:
         sub = payload.get(nested_key)
-        if isinstance(sub, Mapping) and (
-            "hidden_size" in sub or "num_hidden_layers" in sub
+        if not isinstance(sub, Mapping):
+            continue
+        unwrapped = unwrap_text_config(sub, _depth=_depth + 1)
+        if _has_text_geometry_fields(unwrapped) or (
+            "hidden_size" in unwrapped or "num_hidden_layers" in unwrapped
         ):
-            unwrapped = dict(sub)
             for fallback_key in (
                 "architectures",
                 "tie_word_embeddings",
                 "vocab_size",
                 "eos_token_id",
                 "bos_token_id",
+                "is_causal",
+                "use_bidirectional_attention",
             ):
                 if fallback_key not in unwrapped and fallback_key in merged:
                     unwrapped[fallback_key] = merged[fallback_key]
@@ -183,6 +331,8 @@ class CausalLMGeometry:
     rms_norm_eps: float = 1e-6
     rope_theta: float = 10_000.0
     tie_word_embeddings: bool = False
+    is_causal: bool = True
+    lm_head_out_features: int = 0
     qkv_bias: bool = False
     o_proj_bias: bool = False
     qk_norm: bool = False
@@ -196,6 +346,24 @@ class CausalLMGeometry:
     linear_key_head_dim: int = 0
     linear_value_head_dim: int = 0
     linear_conv_kernel_dim: int = 4
+    gdn_output_gate_type: str = "silu"  # "silu" | "sigmoid"
+    # Hyper-Connections (multi-stream residual, e.g. Qwen4 / DeepSeek-V4)
+    hc_count: int = 1
+    hc_lowrank: int = 0
+    # Per-Layer N-gram Embedding (PLE / Engram)
+    ple_layer_ids: tuple[int, ...] = ()
+    ple_embed_dim: int = 0
+    ple_conv_kernel_size: int = 0
+    ngram_size: int = 0
+    heads_per_ngram: int = 0
+    split_ngram_parts: int = 0
+    eos_token_id: int = 0
+    # Block-pooled Sparse Attention Indexer (QSA / DSA)
+    indexer_n_heads: int = 0
+    indexer_kv_heads: int = 1
+    indexer_head_dim: int = 0
+    indexer_budget: int = 0
+    indexer_compress_ratio: int = 0
     no_rope_layers: tuple[int, ...] = ()
     attn_temperature_tuning: bool = False
     attn_scale: float = 0.1
@@ -300,14 +468,39 @@ class CausalLMGeometry:
         shapes = normalize_quantized_shapes(shapes)
         prefix, container = detect_weight_prefix_and_container(shapes)
         hp0 = f"{prefix}{container}.0"
-        lm_head_keys = (
-            "lm_head.weight",
-            "language_model.lm_head.weight",
-            f"{prefix}lm_head.weight",
-            "output.weight",
-            "embed_out.weight",
+        ancestors = prefix_ancestors(prefix)
+        lm_head_keys = tuple(
+            dict.fromkeys(
+                [f"{anc}lm_head.weight" for anc in ancestors]
+                + [
+                    "lm_head.weight",
+                    "language_model.lm_head.weight",
+                    "output.weight",
+                    "embed_out.weight",
+                ]
+            )
         )
-        tie = self.tie_word_embeddings or not any(k in shapes for k in lm_head_keys)
+        found_lm_head = next((k for k in lm_head_keys if k in shapes), None)
+        lm_head_out_features = self.lm_head_out_features
+        if found_lm_head is not None and len(shapes[found_lm_head]) == 2:
+            out_dim = int(shapes[found_lm_head][0])
+            if out_dim != self.vocab_size:
+                # Non-vocab projection head (e.g. 255-class decision/classification head)
+                # cannot be tied to embed_tokens.weight.
+                tie = False
+                lm_head_out_features = out_dim
+            else:
+                tie = self.tie_word_embeddings
+        else:
+            has_standalone_head = any(
+                f"{anc}{suf}" in shapes
+                for anc in ancestors
+                for suf in _STANDALONE_READOUT_SUFFIXES
+            )
+            if (has_standalone_head or not self.is_causal) and not self.tie_word_embeddings:
+                tie = False
+            else:
+                tie = True
 
         # LayerNorm + bias auto-detection (StarCoder2, Phi-2, OPT, Falcon, GPT-NeoX)
         norm_type = self.norm_type
@@ -333,7 +526,23 @@ class CausalLMGeometry:
                 f"{hp0}.norm_2.weight",
             )
         )
-        parallel_attn_mlp = self.parallel_attn_mlp or (not has_post_attn_norm)
+        # Detect Hyper-Connections (replaces standard input/post-attn layernorms)
+        hc_count = self.hc_count
+        hc_lowrank = self.hc_lowrank
+        hc_inject_key = f"{hp0}.attn_hyper_connection.block_inject_weight.weight"
+        hc_down_key = f"{hp0}.attn_hyper_connection.input_mix_weight_down.weight"
+        has_hc = hc_count > 1 or (hc_inject_key in shapes) or (
+            f"{hp0}.attn_hyper_connection.hc_norm.weight" in shapes
+        )
+        if has_hc:
+            if hc_count <= 1 and hc_inject_key in shapes and len(shapes[hc_inject_key]) >= 1:
+                hc_count = int(shapes[hc_inject_key][0])
+            if hc_lowrank <= 0 and hc_down_key in shapes and len(shapes[hc_down_key]) >= 1:
+                hc_lowrank = int(shapes[hc_down_key][0])
+        offset_rms_norm = self.offset_rms_norm or has_hc
+        parallel_attn_mlp = self.parallel_attn_mlp or (
+            (not has_post_attn_norm) and (not has_hc)
+        )
 
         # Detect per-layer Hybrid Linear Attention (Qwen3.5 / Qwen3-Next GatedDeltaNet)
         layer_types = self.layer_types
@@ -567,11 +776,25 @@ class CausalLMGeometry:
             head_dim = max(qk_nope + qk_rope, v_hd)
             num_kv_heads = self.num_attention_heads
 
+        # Block-pooled Sparse Attention Indexer (QSA / DSA) header refinement
+        indexer_n_heads = self.indexer_n_heads
+        indexer_kv_heads = self.indexer_kv_heads
+        indexer_head_dim = self.indexer_head_dim
+        idx_qk_key = f"{attn_hp}.self_attn.indexer.index_qk_proj.weight"
+        idx_qn_key = f"{attn_hp}.self_attn.indexer.q_layernorm.weight"
+        if idx_qk_key in shapes and len(shapes[idx_qk_key]) == 2:
+            if indexer_head_dim <= 0 and idx_qn_key in shapes:
+                indexer_head_dim = int(shapes[idx_qn_key][0])
+            if indexer_head_dim > 0 and indexer_n_heads <= 0:
+                total_idx_h = int(shapes[idx_qk_key][0]) // indexer_head_dim
+                indexer_n_heads = max(0, total_idx_h - indexer_kv_heads)
+
         return replace(
             self,
             head_dim=head_dim,
             num_key_value_heads=num_kv_heads,
             tie_word_embeddings=tie,
+            lm_head_out_features=lm_head_out_features,
             qk_norm=qk_norm,
             attn_output_gate=attn_output_gate,
             attention_sinks=attention_sinks,
@@ -581,10 +804,16 @@ class CausalLMGeometry:
             linear_key_head_dim=lin_k_dim,
             linear_value_head_dim=lin_v_dim,
             linear_conv_kernel_dim=lin_conv_k,
+            hc_count=hc_count,
+            hc_lowrank=hc_lowrank,
+            indexer_n_heads=indexer_n_heads,
+            indexer_kv_heads=indexer_kv_heads,
+            indexer_head_dim=indexer_head_dim,
             qkv_bias=qkv_bias,
             o_proj_bias=o_proj_bias,
             norm_type=norm_type,
             norm_bias=norm_bias,
+            offset_rms_norm=offset_rms_norm,
             post_norm_sandwich=post_norm,
             mlp_gated=mlp_gated,
             mlp_bias=mlp_bias,
@@ -689,6 +918,8 @@ class CausalLMGeometry:
             rms_norm_eps=float(meta.get("rms_norm_eps", 1e-6)),
             rope_theta=float(meta.get("rope_theta", 10_000.0)),
             tie_word_embeddings=bool(meta.get("tie_word_embeddings", False)),
+            is_causal=bool(meta.get("is_causal", True)),
+            lm_head_out_features=int(meta.get("lm_head_out_features", 0)),
             qkv_bias=bool(meta.get("qkv_bias", False)),
             o_proj_bias=bool(meta.get("o_proj_bias", False)),
             qk_norm=bool(meta.get("qk_norm", False)),
@@ -702,6 +933,21 @@ class CausalLMGeometry:
             linear_key_head_dim=int(meta.get("linear_key_head_dim", 0)),
             linear_value_head_dim=int(meta.get("linear_value_head_dim", 0)),
             linear_conv_kernel_dim=int(meta.get("linear_conv_kernel_dim", 4)),
+            gdn_output_gate_type=str(meta.get("gdn_output_gate_type", "silu")),
+            hc_count=max(1, int(meta.get("hc_count", 1))),
+            hc_lowrank=int(meta.get("hc_lowrank", 0)),
+            ple_layer_ids=tuple(int(x) for x in meta.get("ple_layer_ids", ())),
+            ple_embed_dim=int(meta.get("ple_embed_dim", 0)),
+            ple_conv_kernel_size=int(meta.get("ple_conv_kernel_size", 0)),
+            ngram_size=int(meta.get("ngram_size", 0)),
+            heads_per_ngram=int(meta.get("heads_per_ngram", 0)),
+            split_ngram_parts=int(meta.get("split_ngram_parts", 0)),
+            eos_token_id=int(meta.get("eos_token_id", 0)),
+            indexer_n_heads=int(meta.get("indexer_n_heads", 0)),
+            indexer_kv_heads=int(meta.get("indexer_kv_heads", 1)),
+            indexer_head_dim=int(meta.get("indexer_head_dim", 0)),
+            indexer_budget=int(meta.get("indexer_budget", 0)),
+            indexer_compress_ratio=int(meta.get("indexer_compress_ratio", 0)),
             no_rope_layers=tuple(int(x) for x in meta.get("no_rope_layers", ())),
             attn_temperature_tuning=bool(meta.get("attn_temperature_tuning", False)),
             attn_scale=float(meta.get("attn_scale", 0.1)),
@@ -788,8 +1034,9 @@ class CausalLMGeometry:
         if not isinstance(raw_payload, dict):
             raise GeometryError("model config must be a JSON object")
         payload = unwrap_text_config(raw_payload)
-        if payload.get("is_causal", True) is False:
-            raise GeometryError("causal LM geometry requires causal attention")
+        is_causal = bool(payload.get("is_causal", True))
+        if payload.get("use_bidirectional_attention") is True:
+            is_causal = False
 
         inferred = infer_generic_model_type(payload)
         model_type = inferred or str(payload.get("model_type") or "causal_lm")
@@ -1038,6 +1285,7 @@ class CausalLMGeometry:
             rms_norm_eps=eps,
             rope_theta=rope_theta,
             tie_word_embeddings=tie_word,
+            is_causal=is_causal,
             qkv_bias=qkv_bias,
             o_proj_bias=o_proj_bias,
             qk_norm=qk_norm,
@@ -1073,6 +1321,25 @@ class CausalLMGeometry:
             linear_key_head_dim=int(payload.get("linear_key_head_dim") or 0),
             linear_value_head_dim=int(payload.get("linear_value_head_dim") or 0),
             linear_conv_kernel_dim=int(payload.get("linear_conv_kernel_dim") or 4),
+            gdn_output_gate_type=str(payload.get("output_gate_type") or "silu"),
+            hc_count=max(1, int(payload.get("hc_count") or 1)),
+            hc_lowrank=int(payload.get("hc_lowrank") or 0),
+            ple_layer_ids=tuple(int(x) for x in (payload.get("ple_layer_ids") or ())),
+            ple_embed_dim=int(payload.get("ple_embed_dim") or 0),
+            ple_conv_kernel_size=int(payload.get("ple_conv_kernel_size") or 0),
+            ngram_size=int(payload.get("ngram_size") or 0),
+            heads_per_ngram=int(payload.get("heads_per_ngram") or 0),
+            split_ngram_parts=int(payload.get("split_ngram_parts") or 0),
+            eos_token_id=(
+                int(payload["eos_token_id"][-1])
+                if isinstance(payload.get("eos_token_id"), list) and payload["eos_token_id"]
+                else int(payload.get("eos_token_id") or 0)
+            ),
+            indexer_n_heads=int(payload.get("indexer_n_heads") or 0),
+            indexer_kv_heads=int(payload.get("indexer_kv_heads") or 1),
+            indexer_head_dim=int(payload.get("indexer_head_dim") or 0),
+            indexer_budget=int(payload.get("indexer_budget") or 0),
+            indexer_compress_ratio=int(payload.get("indexer_compress_ratio") or 0),
             no_rope_layers=no_rope_layers,
             attn_temperature_tuning=attn_temp_tuning,
             attn_scale=attn_scale,
@@ -1086,7 +1353,7 @@ class CausalLMGeometry:
             swiglu_alpha=swiglu_alpha,
             norm_type=norm_type,
             norm_bias=norm_bias,
-            offset_rms_norm=offset_rms_norm,
+            offset_rms_norm=offset_rms_norm or int(payload.get("hc_count") or 1) > 1,
             post_norm_sandwich=post_norm_sandwich,
             mlp_gated=mlp_gated,
             mlp_bias=mlp_bias,
@@ -1100,7 +1367,9 @@ class CausalLMGeometry:
             num_experts=num_experts,
             experts_per_token=experts_per_token,
             moe_intermediate_size=moe_inter,
-            norm_topk_prob=bool(payload.get("norm_topk_prob", False)),
+            norm_topk_prob=bool(
+                payload.get("norm_topk_prob", int(payload.get("hc_count") or 1) > 1)
+            ),
             moe_scoring_func=moe_scoring,
             moe_use_score_bias=moe_score_bias,
             moe_router_bias=bool(
@@ -1163,13 +1432,6 @@ class CausalLMGeometry:
                 raise GeometryError(
                     "LongRoPE requires a positive original_max_position_embeddings"
                 )
-        if self.qk_norm and (
-            self.partial_rotary_factor != 1
-            or self.rotary_style == "interleaved"
-        ):
-            raise GeometryError(
-                "partial or interleaved RoPE does not support QK-Norm"
-            )
         if self.rms_norm_eps <= 0 or self.rope_theta <= 0:
             raise GeometryError("norm and RoPE facts must be positive")
         if any(i < 0 or i >= self.num_hidden_layers for i in self.mlp_only_layers):
@@ -1515,6 +1777,7 @@ __all__ = [
     "parse_model_scales",
     "parse_rope_facts",
     "positive_int",
+    "prefix_ancestors",
     "read_safetensors_shapes",
     "unwrap_text_config",
 ]

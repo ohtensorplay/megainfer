@@ -324,6 +324,7 @@ def _gated_rms_norm_kernel(
     width: tl.constexpr,
     eps: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_SIGMOID: tl.constexpr,
 ):
     row = tl.program_id(0)
     token = row // heads
@@ -355,7 +356,10 @@ def _gated_rms_norm_kernel(
         tl.sum(source * source, axis=0) / width + eps
     )
     result = source * inverse_rms * weight
-    result *= gate * tl.sigmoid(gate)
+    if USE_SIGMOID:
+        result *= tl.sigmoid(gate)
+    else:
+        result *= gate * tl.sigmoid(gate)
     tl.store(
         output_ptr + row * width + offsets,
         result,
@@ -368,6 +372,8 @@ def gated_rms_norm(
     gate: tensorplay.Tensor,
     weight: tensorplay.Tensor,
     eps: float,
+    *,
+    gate_mode: str = "silu",
 ) -> tensorplay.Tensor:
     if hidden_states.shape != gate.shape or hidden_states.ndim != 3:
         raise ValueError("GDN gated norm expects matching [B, H, V] tensors")
@@ -378,6 +384,7 @@ def gated_rms_norm(
     width = hidden_states.shape[-1]
     output = tensorplay.empty_like(hidden_states)
     block = triton.next_power_of_2(width)
+    use_sigmoid = str(gate_mode).lower() == "sigmoid"
     _gated_rms_norm_kernel[
         (hidden_states.numel() // width,)
     ](
@@ -393,6 +400,7 @@ def gated_rms_norm(
         width=width,
         eps=eps,
         BLOCK=block,
+        USE_SIGMOID=use_sigmoid,
         num_warps=4,
     )
     return output

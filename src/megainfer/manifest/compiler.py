@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ from megainfer.contracts.geometry import (
     CausalLMGeometry,
     GeometryError,
     normalize_quantized_shapes,
+    prefix_ancestors,
     read_safetensors_shapes,
     unwrap_text_config,
 )
@@ -43,9 +45,235 @@ from megainfer.manifest.schema import (
     ParallelismDecl,
     ProgramCall,
     ProgramDecl,
+    ReadoutHeadDecl,
     StateDecl,
     WeightDecl,
 )
+
+
+_EXCLUDED_AUX_KEY_TOKENS: tuple[str, ...] = (
+    "visual.",
+    "vision_tower.",
+    "vision_model.",
+    "vision_encoder.",
+    "vision.",
+    "multi_modal_projector.",
+    "mm_projector.",
+    "vision_projector.",
+    "embed_vision.",
+    "audio_tower.",
+    "audio_encoder.",
+    "audio_model.",
+    "audio.",
+    "audio_projector.",
+    "embed_audio.",
+    "mtp.",
+    "draft_",
+    "embed_tokens.",
+    "tok_embeddings.",
+    "wte.",
+    "word_embeddings.",
+    "embed_in.",
+    "lm_head.",
+)
+_MLP_IN_NAMES: tuple[str, ...] = ("in_proj", "fc1", "dense", "linear1", "w1", "0")
+_MLP_OUT_NAMES: tuple[str, ...] = ("out_proj", "fc2", "proj", "linear2", "w2", "2")
+_HEAD_NORM_NAMES: tuple[str, ...] = ("norm", "layernorm", "layer_norm", "ln", "rms_norm")
+_MAX_READOUT_SLOTS = 32
+
+
+def _canonical_head_name(module_prefix: str, existing: set[str]) -> str:
+    """Derive a clean, unique canonical head name from a safetensors module prefix."""
+
+    cand = module_prefix
+    for strip_prefix in ("model.model.", "model."):
+        if cand.startswith(strip_prefix) and len(cand) > len(strip_prefix):
+            cand = cand[len(strip_prefix) :]
+            break
+    if cand and cand not in existing:
+        return cand
+    if module_prefix not in existing:
+        return module_prefix
+    idx = 2
+    while f"{cand}_{idx}" in existing:
+        idx += 1
+    return f"{cand}_{idx}"
+
+
+def _discover_aux_readout_heads(
+    shapes: Mapping[str, tuple[int, ...]],
+    *,
+    hidden_size: int,
+    backbone_prefix: str,
+    layer_container: str,
+    consumed_sources: set[str],
+    default_act: str = "silu",
+) -> list[dict[str, Any]]:
+    """Auto-discover standalone linear and 2-layer MLP readout heads from headers.
+
+    Covers classification/decision/reward/reranker linear heads (``score``,
+    ``classifier``, ``value_head``) and single/multi-slot MLP heads
+    (``norm -> reshape_slots -> in_proj -> act -> out_proj``) with zero
+    hardcoded ``model_type`` or head names.
+    """
+
+    if not shapes or hidden_size <= 0:
+        return []
+    layer_prefix = f"{backbone_prefix}{layer_container}."
+
+    def _is_candidate_key(key: str) -> bool:
+        if key in consumed_sources:
+            return False
+        if key.startswith(layer_prefix):
+            return False
+        if key.endswith(("_scale_inv", "_packed", "_scale")):
+            return False
+        low = key.lower()
+        for tok in _EXCLUDED_AUX_KEY_TOKENS:
+            if low.startswith(tok) or f".{tok}" in low:
+                return False
+        return True
+
+    candidate_keys = sorted(k for k in shapes if _is_candidate_key(k))
+    if not candidate_keys:
+        return []
+    cand_set = set(candidate_keys)
+    claimed: set[str] = set()
+    used_names: set[str] = set()
+    discovered: list[dict[str, Any]] = []
+
+    # 1. Discover 2-layer MLP readout heads: [norm] -> [reshape_slots] -> in_proj -> act -> out_proj
+    mlp_modules: set[str] = set()
+    for key in candidate_keys:
+        if not key.endswith(".weight"):
+            continue
+        stem = key[: -len(".weight")]
+        if "." not in stem:
+            continue
+        mod, sub = stem.rsplit(".", 1)
+        if sub in _MLP_IN_NAMES:
+            mlp_modules.add(mod)
+
+    for mod in sorted(mlp_modules):
+        in_name = next(
+            (
+                n
+                for n in _MLP_IN_NAMES
+                if f"{mod}.{n}.weight" in cand_set
+                and f"{mod}.{n}.weight" not in claimed
+                and len(shapes[f"{mod}.{n}.weight"]) == 2
+            ),
+            None,
+        )
+        if in_name is None:
+            continue
+        in_w_key = f"{mod}.{in_name}.weight"
+        mid_dim, in_dim = shapes[in_w_key]
+        if in_dim < hidden_size or (in_dim % hidden_size) != 0:
+            continue
+        slots = in_dim // hidden_size
+        if slots <= 0 or slots > _MAX_READOUT_SLOTS:
+            continue
+
+        out_name = next(
+            (
+                n
+                for n in _MLP_OUT_NAMES
+                if n != in_name
+                and f"{mod}.{n}.weight" in cand_set
+                and f"{mod}.{n}.weight" not in claimed
+                and len(shapes[f"{mod}.{n}.weight"]) == 2
+                and shapes[f"{mod}.{n}.weight"][1] == mid_dim
+            ),
+            None,
+        )
+        if out_name is None:
+            continue
+        out_w_key = f"{mod}.{out_name}.weight"
+        out_dim = int(shapes[out_w_key][0])
+        in_b_key = f"{mod}.{in_name}.bias"
+        if in_b_key not in cand_set or shapes.get(in_b_key) != (mid_dim,):
+            in_b_key = ""
+        out_b_key = f"{mod}.{out_name}.bias"
+        if out_b_key not in cand_set or shapes.get(out_b_key) != (out_dim,):
+            out_b_key = ""
+
+        norm_w_key = ""
+        norm_b_key = ""
+        norm_type = ""
+        norm_after_reshape = False
+        for nn_name in _HEAD_NORM_NAMES:
+            cand_nw = f"{mod}.{nn_name}.weight"
+            if cand_nw in cand_set and cand_nw not in claimed and len(shapes[cand_nw]) == 1:
+                ndim = int(shapes[cand_nw][0])
+                if ndim == hidden_size or ndim == in_dim:
+                    norm_w_key = cand_nw
+                    norm_after_reshape = ndim == in_dim and slots > 1
+                    cand_nb = f"{mod}.{nn_name}.bias"
+                    if cand_nb in cand_set and shapes.get(cand_nb) == (ndim,):
+                        norm_b_key = cand_nb
+                        norm_type = "layer_norm"
+                    else:
+                        norm_type = "rms_norm"
+                    break
+
+        head_name = _canonical_head_name(mod, used_names)
+        used_names.add(head_name)
+        for k in (in_w_key, in_b_key, out_w_key, out_b_key, norm_w_key, norm_b_key):
+            if k:
+                claimed.add(k)
+        discovered.append(
+            {
+                "name": head_name,
+                "kind": "mlp",
+                "slots": int(slots),
+                "in_dim": int(in_dim),
+                "mid_dim": int(mid_dim),
+                "out_dim": int(out_dim),
+                "in_w": in_w_key,
+                "in_b": in_b_key,
+                "out_w": out_w_key,
+                "out_b": out_b_key,
+                "norm_w": norm_w_key,
+                "norm_b": norm_b_key,
+                "norm_type": norm_type,
+                "norm_after_reshape": norm_after_reshape,
+                "activation": default_act,
+            }
+        )
+
+    # 2. Discover standalone linear readout heads: <mod>.weight [out_dim, hidden_size]
+    for key in candidate_keys:
+        if key in claimed or not key.endswith(".weight"):
+            continue
+        shape = shapes[key]
+        if len(shape) != 2 or int(shape[1]) != hidden_size:
+            continue
+        mod = key[: -len(".weight")]
+        out_dim = int(shape[0])
+        b_key = f"{mod}.bias"
+        if b_key not in cand_set or shapes.get(b_key) != (out_dim,):
+            b_key = ""
+        head_name = _canonical_head_name(mod, used_names)
+        used_names.add(head_name)
+        claimed.add(key)
+        if b_key:
+            claimed.add(b_key)
+        discovered.append(
+            {
+                "name": head_name,
+                "kind": "linear",
+                "slots": 1,
+                "in_dim": hidden_size,
+                "mid_dim": 0,
+                "out_dim": out_dim,
+                "w": key,
+                "b": b_key,
+            }
+        )
+
+    discovered.sort(key=lambda h: h["name"])
+    return discovered
 
 
 def _pick_first(
@@ -68,6 +296,7 @@ def compile_hf_config_to_manifest(
     kernels: tuple[KernelArtifactDecl, ...] = (),
     post_norm_kernel: str = "",
     tensor_shapes: Mapping[str, tuple[int, ...]] | None = None,
+    is_causal: bool | None = None,
 ) -> ModelPackageManifest:
     """Compile a HuggingFace ``config.json`` (+ optional header shapes) into a manifest."""
 
@@ -83,6 +312,7 @@ def compile_hf_config_to_manifest(
             geom = geom.refined_with_headers(shapes)
     except GeometryError as exc:
         raise ManifestError(str(exc)) from exc
+    effective_is_causal = geom.is_causal if is_causal is None else bool(is_causal)
 
     family = get_generic_family(geom.model_type)
     architectures = config.get("architectures") or unwrapped.get("architectures") or ()
@@ -123,16 +353,35 @@ def compile_hf_config_to_manifest(
         else ""
     )
 
-    lm_head_candidates = (
-        "lm_head.weight",
-        "language_model.lm_head.weight",
-        f"{prefix}lm_head.weight",
-        "output.weight",
-        "embed_out.weight",
+    lm_head_candidates = tuple(
+        dict.fromkeys(
+            [f"{anc}lm_head.weight" for anc in prefix_ancestors(prefix)]
+            + [
+                "lm_head.weight",
+                "language_model.lm_head.weight",
+                "output.weight",
+                "embed_out.weight",
+            ]
+        )
     )
     found_lm_head = next((k for k in lm_head_candidates if k in shapes), None)
     tie_embeddings = geom.tie_word_embeddings
     lm_head_key = found_lm_head or "lm_head.weight"
+    lm_head_bias_key = ""
+    if found_lm_head is not None and len(shapes[found_lm_head]) == 2:
+        has_lm_head = True
+        lm_head_out_features = int(shapes[found_lm_head][0])
+        if lm_head_out_features != geom.vocab_size:
+            tie_embeddings = False
+        cand_lm_b = found_lm_head[: -len(".weight")] + ".bias"
+        if cand_lm_b in shapes and shapes[cand_lm_b] == (lm_head_out_features,):
+            lm_head_bias_key = cand_lm_b
+    elif tie_embeddings or not shapes:
+        has_lm_head = True
+        lm_head_out_features = geom.vocab_size
+    else:
+        has_lm_head = False
+        lm_head_out_features = 0
 
     hidden_size = geom.hidden_size
     vocab_size = geom.vocab_size
@@ -163,6 +412,14 @@ def compile_hf_config_to_manifest(
     o_proj_in_width = (
         num_heads * mla_v_head_dim if is_mla else query_width
     )
+    hc_count = geom.hc_count
+    has_hc = hc_count > 1
+    hc_dim = hc_count * hidden_size
+    hc_lowrank = geom.hc_lowrank
+    ple_layer_set = frozenset(
+        lid - 1 for lid in geom.ple_layer_ids if 1 <= lid <= num_layers
+    )
+    has_indexer = geom.indexer_n_heads > 0 and geom.indexer_head_dim > 0
 
     metadata = ManifestMetadata(
         model_type=geom.model_type,
@@ -188,6 +445,21 @@ def compile_hf_config_to_manifest(
         linear_key_head_dim=geom.linear_key_head_dim,
         linear_value_head_dim=geom.linear_value_head_dim,
         linear_conv_kernel_dim=geom.linear_conv_kernel_dim,
+        gdn_output_gate_type=geom.gdn_output_gate_type,
+        hc_count=hc_count,
+        hc_lowrank=hc_lowrank,
+        ple_layer_ids=geom.ple_layer_ids,
+        ple_embed_dim=geom.ple_embed_dim,
+        ple_conv_kernel_size=geom.ple_conv_kernel_size,
+        ngram_size=geom.ngram_size,
+        heads_per_ngram=geom.heads_per_ngram,
+        split_ngram_parts=geom.split_ngram_parts,
+        eos_token_id=geom.eos_token_id,
+        indexer_n_heads=geom.indexer_n_heads,
+        indexer_kv_heads=geom.indexer_kv_heads,
+        indexer_head_dim=geom.indexer_head_dim,
+        indexer_budget=geom.indexer_budget,
+        indexer_compress_ratio=geom.indexer_compress_ratio,
         no_rope_layers=geom.no_rope_layers,
         attn_temperature_tuning=geom.attn_temperature_tuning,
         attn_scale=geom.attn_scale,
@@ -255,42 +527,88 @@ def compile_hf_config_to_manifest(
             dtype=dtype,
             sources=(embed_key,),
         ),
-        WeightDecl(
-            name="norm.weight",
-            shape=(hidden_size,),
-            dtype=dtype,
-            sources=(final_norm_key,),
-        ),
     ]
-    if final_norm_bias_key:
-        weights.append(
-            WeightDecl(
-                name="norm.bias",
-                shape=(hidden_size,),
-                dtype=dtype,
-                sources=(final_norm_bias_key,),
-            )
+    if has_hc:
+        hc_head_norm_src = f"{prefix}hyper_connection_mixer.hc_norm.weight"
+        hc_head_norm_shape = (
+            tuple(shapes[hc_head_norm_src])
+            if hc_head_norm_src in shapes
+            else (hc_dim,)
         )
-    if tie_embeddings:
-        weights.append(
-            WeightDecl(
-                name="lm_head.weight",
-                shape=(vocab_size, hidden_size),
-                dtype=dtype,
-                sources=(),
-                transform="alias",
-                alias_of="embed_tokens.weight",
+        weights.extend(
+            (
+                WeightDecl(
+                    name="hyper_connection_mixer.hc_norm.weight",
+                    shape=hc_head_norm_shape,
+                    dtype=dtype,
+                    sources=(hc_head_norm_src,),
+                ),
+                WeightDecl(
+                    name="hyper_connection_mixer.input_mix_weight_down.weight",
+                    shape=(hc_lowrank, hc_dim),
+                    dtype=dtype,
+                    sources=(
+                        f"{prefix}hyper_connection_mixer.input_mix_weight_down.weight",
+                    ),
+                ),
+                WeightDecl(
+                    name="hyper_connection_mixer.input_mix_weight_up.weight",
+                    shape=(hc_dim, hc_lowrank),
+                    dtype=dtype,
+                    sources=(
+                        f"{prefix}hyper_connection_mixer.input_mix_weight_up.weight",
+                    ),
+                ),
             )
         )
     else:
         weights.append(
             WeightDecl(
-                name="lm_head.weight",
-                shape=(vocab_size, hidden_size),
+                name="norm.weight",
+                shape=(hidden_size,),
                 dtype=dtype,
-                sources=(lm_head_key,),
+                sources=(final_norm_key,),
             )
         )
+        if final_norm_bias_key:
+            weights.append(
+                WeightDecl(
+                    name="norm.bias",
+                    shape=(hidden_size,),
+                    dtype=dtype,
+                    sources=(final_norm_bias_key,),
+                )
+            )
+    if has_lm_head:
+        if tie_embeddings and lm_head_out_features == vocab_size:
+            weights.append(
+                WeightDecl(
+                    name="lm_head.weight",
+                    shape=(vocab_size, hidden_size),
+                    dtype=dtype,
+                    sources=(),
+                    transform="alias",
+                    alias_of="embed_tokens.weight",
+                )
+            )
+        else:
+            weights.append(
+                WeightDecl(
+                    name="lm_head.weight",
+                    shape=(lm_head_out_features, hidden_size),
+                    dtype=dtype,
+                    sources=(lm_head_key,),
+                )
+            )
+            if lm_head_bias_key:
+                weights.append(
+                    WeightDecl(
+                        name="lm_head.bias",
+                        shape=(lm_head_out_features,),
+                        dtype=dtype,
+                        sources=(lm_head_bias_key,),
+                    )
+                )
 
     gdn_layer_set = {
         i
@@ -309,6 +627,7 @@ def compile_hf_config_to_manifest(
     layer_has_score_bias: dict[int, bool] = {}
     layer_has_router_bias: dict[int, bool] = {}
     layer_has_expert_bias: dict[int, bool] = {}
+    layer_has_indexer: dict[int, bool] = {}
     no_rope_set = frozenset(geom.no_rope_layers)
     max_shared_inter = geom.shared_expert_intermediate_size
 
@@ -316,80 +635,179 @@ def compile_hf_config_to_manifest(
         lp = f"layers.{i}"
         hp = f"{prefix}{container}.{i}"
 
-        # LayerNorms
-        in_norm_src = _pick_first(
-            shapes,
-            (
-                f"{hp}.input_layernorm.weight",
-                f"{hp}.attention_norm.weight",
-                f"{hp}.ln_1.weight",
-                f"{hp}.self_attn_layer_norm.weight",
-                f"{hp}.norm_1.weight",
-            ),
-            f"{hp}.input_layernorm.weight",
-        )
-        weights.append(
-            WeightDecl(
-                name=f"{lp}.input_layernorm.weight",
-                shape=(hidden_size,),
-                dtype=dtype,
-                sources=(in_norm_src,),
-            )
-        )
-        if geom.norm_bias:
-            in_norm_b = in_norm_src[: -len(".weight")] + ".bias"
-            weights.append(
-                WeightDecl(
-                    name=f"{lp}.input_layernorm.bias",
-                    shape=(hidden_size,),
-                    dtype=dtype,
-                    sources=(in_norm_b,),
+        # LayerNorms vs Hyper-Connections
+        if has_hc:
+            for hc_sub in ("attn_hyper_connection", "mlp_hyper_connection"):
+                hc_norm_src = f"{hp}.{hc_sub}.hc_norm.weight"
+                hc_norm_shape = (
+                    tuple(shapes[hc_norm_src])
+                    if hc_norm_src in shapes
+                    else (hc_dim,)
                 )
-            )
-        if not geom.parallel_attn_mlp:
-            post_attn_norm_src = _pick_first(
+                weights.extend(
+                    (
+                        WeightDecl(
+                            name=f"{lp}.{hc_sub}.hc_norm.weight",
+                            shape=hc_norm_shape,
+                            dtype=dtype,
+                            sources=(hc_norm_src,),
+                        ),
+                        WeightDecl(
+                            name=f"{lp}.{hc_sub}.input_mix_weight_down.weight",
+                            shape=(hc_lowrank, hc_dim),
+                            dtype=dtype,
+                            sources=(f"{hp}.{hc_sub}.input_mix_weight_down.weight",),
+                        ),
+                        WeightDecl(
+                            name=f"{lp}.{hc_sub}.input_mix_weight_up.weight",
+                            shape=(hc_dim, hc_lowrank),
+                            dtype=dtype,
+                            sources=(f"{hp}.{hc_sub}.input_mix_weight_up.weight",),
+                        ),
+                        WeightDecl(
+                            name=f"{lp}.{hc_sub}.block_inject_weight.weight",
+                            shape=(hc_count, hc_dim),
+                            dtype=dtype,
+                            sources=(f"{hp}.{hc_sub}.block_inject_weight.weight",),
+                        ),
+                    )
+                )
+        else:
+            in_norm_src = _pick_first(
                 shapes,
                 (
-                    f"{hp}.post_attention_layernorm.weight",
-                    f"{hp}.ffn_norm.weight",
-                    f"{hp}.ln_2.weight",
-                    f"{hp}.final_layer_norm.weight",
-                    f"{hp}.norm_2.weight",
+                    f"{hp}.input_layernorm.weight",
+                    f"{hp}.attention_norm.weight",
+                    f"{hp}.ln_1.weight",
+                    f"{hp}.self_attn_layer_norm.weight",
+                    f"{hp}.norm_1.weight",
                 ),
-                f"{hp}.post_attention_layernorm.weight",
+                f"{hp}.input_layernorm.weight",
             )
             weights.append(
                 WeightDecl(
-                    name=f"{lp}.post_attention_layernorm.weight",
+                    name=f"{lp}.input_layernorm.weight",
                     shape=(hidden_size,),
                     dtype=dtype,
-                    sources=(post_attn_norm_src,),
+                    sources=(in_norm_src,),
                 )
             )
             if geom.norm_bias:
-                post_b = post_attn_norm_src[: -len(".weight")] + ".bias"
+                in_norm_b = in_norm_src[: -len(".weight")] + ".bias"
                 weights.append(
                     WeightDecl(
-                        name=f"{lp}.post_attention_layernorm.bias",
+                        name=f"{lp}.input_layernorm.bias",
                         shape=(hidden_size,),
                         dtype=dtype,
-                        sources=(post_b,),
+                        sources=(in_norm_b,),
                     )
                 )
-        if geom.post_norm_sandwich:
+            if not geom.parallel_attn_mlp:
+                post_attn_norm_src = _pick_first(
+                    shapes,
+                    (
+                        f"{hp}.post_attention_layernorm.weight",
+                        f"{hp}.ffn_norm.weight",
+                        f"{hp}.ln_2.weight",
+                        f"{hp}.final_layer_norm.weight",
+                        f"{hp}.norm_2.weight",
+                    ),
+                    f"{hp}.post_attention_layernorm.weight",
+                )
+                weights.append(
+                    WeightDecl(
+                        name=f"{lp}.post_attention_layernorm.weight",
+                        shape=(hidden_size,),
+                        dtype=dtype,
+                        sources=(post_attn_norm_src,),
+                    )
+                )
+                if geom.norm_bias:
+                    post_b = post_attn_norm_src[: -len(".weight")] + ".bias"
+                    weights.append(
+                        WeightDecl(
+                            name=f"{lp}.post_attention_layernorm.bias",
+                            shape=(hidden_size,),
+                            dtype=dtype,
+                            sources=(post_b,),
+                        )
+                    )
+            if geom.post_norm_sandwich:
+                weights.extend(
+                    (
+                        WeightDecl(
+                            name=f"{lp}.pre_feedforward_layernorm.weight",
+                            shape=(hidden_size,),
+                            dtype=dtype,
+                            sources=(f"{hp}.pre_feedforward_layernorm.weight",),
+                        ),
+                        WeightDecl(
+                            name=f"{lp}.post_feedforward_layernorm.weight",
+                            shape=(hidden_size,),
+                            dtype=dtype,
+                            sources=(f"{hp}.post_feedforward_layernorm.weight",),
+                        ),
+                    )
+                )
+
+        # Per-Layer N-gram Embedding (PLE / Engram) GPU projection weights
+        # (Large sharded N-gram table stays CPU-resident in the runtime.)
+        if i in ple_layer_set:
+            ple_key_src = f"{hp}.ple.key_proj.weight"
+            ple_in_dim = (
+                int(shapes[ple_key_src][1])
+                if ple_key_src in shapes and len(shapes[ple_key_src]) == 2
+                else (geom.ple_embed_dim or hidden_size)
+            )
+            ple_conv_src = f"{hp}.ple.conv1d.weight"
+            ple_conv_shape = (
+                tuple(shapes[ple_conv_src])
+                if ple_conv_src in shapes
+                else (hc_dim, 1, max(1, geom.ple_conv_kernel_size))
+            )
             weights.extend(
                 (
                     WeightDecl(
-                        name=f"{lp}.pre_feedforward_layernorm.weight",
-                        shape=(hidden_size,),
+                        name=f"{lp}.ple.key_proj.weight",
+                        shape=(hc_dim, ple_in_dim),
                         dtype=dtype,
-                        sources=(f"{hp}.pre_feedforward_layernorm.weight",),
+                        sources=(ple_key_src,),
                     ),
                     WeightDecl(
-                        name=f"{lp}.post_feedforward_layernorm.weight",
-                        shape=(hidden_size,),
+                        name=f"{lp}.ple.value_proj.weight",
+                        shape=(hidden_size, ple_in_dim),
                         dtype=dtype,
-                        sources=(f"{hp}.post_feedforward_layernorm.weight",),
+                        sources=(f"{hp}.ple.value_proj.weight",),
+                    ),
+                    WeightDecl(
+                        name=f"{lp}.ple.norm_key.weight",
+                        shape=tuple(shapes[f"{hp}.ple.norm_key.weight"])
+                        if f"{hp}.ple.norm_key.weight" in shapes
+                        else (hc_dim,),
+                        dtype=dtype,
+                        sources=(f"{hp}.ple.norm_key.weight",),
+                    ),
+                    WeightDecl(
+                        name=f"{lp}.ple.norm_query.weight",
+                        shape=tuple(shapes[f"{hp}.ple.norm_query.weight"])
+                        if f"{hp}.ple.norm_query.weight" in shapes
+                        else (hc_dim,),
+                        dtype=dtype,
+                        sources=(f"{hp}.ple.norm_query.weight",),
+                    ),
+                    WeightDecl(
+                        name=f"{lp}.ple.norm_conv.weight",
+                        shape=tuple(shapes[f"{hp}.ple.norm_conv.weight"])
+                        if f"{hp}.ple.norm_conv.weight" in shapes
+                        else (hc_dim,),
+                        dtype=dtype,
+                        sources=(f"{hp}.ple.norm_conv.weight",),
+                    ),
+                    WeightDecl(
+                        name=f"{lp}.ple.conv1d.weight",
+                        shape=ple_conv_shape,
+                        dtype=dtype,
+                        sources=(ple_conv_src,),
                     ),
                 )
             )
@@ -678,6 +1096,35 @@ def compile_hf_config_to_manifest(
                         shape=(num_heads,),
                         dtype=dtype,
                         sources=(f"{hp}.self_attn.sinks",),
+                    )
+                )
+            idx_qk_src = f"{hp}.self_attn.indexer.index_qk_proj.weight"
+            if has_indexer and (not shapes or idx_qk_src in shapes):
+                layer_has_indexer[i] = True
+                idx_total_heads = geom.indexer_n_heads + geom.indexer_kv_heads
+                weights.extend(
+                    (
+                        WeightDecl(
+                            name=f"{lp}.self_attn.indexer.index_qk_proj.weight",
+                            shape=(
+                                idx_total_heads * geom.indexer_head_dim,
+                                hidden_size,
+                            ),
+                            dtype=dtype,
+                            sources=(idx_qk_src,),
+                        ),
+                        WeightDecl(
+                            name=f"{lp}.self_attn.indexer.q_layernorm.weight",
+                            shape=(geom.indexer_head_dim,),
+                            dtype=dtype,
+                            sources=(f"{hp}.self_attn.indexer.q_layernorm.weight",),
+                        ),
+                        WeightDecl(
+                            name=f"{lp}.self_attn.indexer.k_layernorm.weight",
+                            shape=(geom.indexer_head_dim,),
+                            dtype=dtype,
+                            sources=(f"{hp}.self_attn.indexer.k_layernorm.weight",),
+                        ),
                     )
                 )
 
@@ -1057,8 +1504,331 @@ def compile_hf_config_to_manifest(
                     )
                 )
 
+    # Discover auxiliary linear & MLP readout heads from remaining checkpoint headers.
+    consumed_sources = {
+        src for w in weights if w.transform != "alias" for src in w.sources
+    }
+    aux_heads = _discover_aux_readout_heads(
+        shapes,
+        hidden_size=hidden_size,
+        backbone_prefix=prefix,
+        layer_container=container,
+        consumed_sources=consumed_sources,
+        default_act=geom.hidden_act if geom.hidden_act in {"silu", "gelu", "gelu_pytorch_tanh", "relu", "tanh"} else "silu",
+    )
+
+    is_non_vocab_lm_head = has_lm_head and lm_head_out_features != vocab_size
+    if (
+        effective_is_causal
+        and has_lm_head
+        and not is_non_vocab_lm_head
+        and not aux_heads
+    ):
+        execution_mode = "causal_lm"
+    elif has_lm_head or aux_heads:
+        execution_mode = "readout"
+    else:
+        execution_mode = "encode"
+
+    metadata = replace(
+        metadata,
+        is_causal=effective_is_causal,
+        execution_mode=execution_mode,
+        lm_head_out_features=lm_head_out_features if has_lm_head else 0,
+    )
+
+    primary_aux_linear: dict[str, Any] | None = (
+        None
+        if has_lm_head
+        else next(
+            (h for h in aux_heads if h["kind"] == "linear" and h["slots"] == 1),
+            None,
+        )
+    )
+    primary_out_dim = (
+        lm_head_out_features
+        if has_lm_head
+        else (primary_aux_linear["out_dim"] if primary_aux_linear is not None else 0)
+    )
+
+    readout_head_decls: list[ReadoutHeadDecl] = []
+    head_buffers: list[BufferDecl] = []
+    head_programs: list[ProgramDecl] = []
+    if execution_mode != "causal_lm" and (has_lm_head or aux_heads):
+        head_buffers.append(BufferDecl("head_in", ("N", hidden_size), dtype))
+    if execution_mode != "causal_lm" and has_lm_head:
+        lm_w_tuple: tuple[str, ...] = (
+            ("lm_head.weight", "lm_head.bias")
+            if lm_head_bias_key
+            else ("lm_head.weight",)
+        )
+        head_buffers.append(
+            BufferDecl("head.lm_head", ("N", lm_head_out_features), dtype)
+        )
+        lm_head_calls: list[ProgramCall] = [
+            ProgramCall(
+                op="linear",
+                inputs=("head_in",),
+                outputs=("head.lm_head",),
+                weights=lm_w_tuple,
+            )
+        ]
+        if geom.logit_scale != 1.0:
+            lm_head_calls.append(
+                ProgramCall(
+                    op="scale",
+                    inputs=("head.lm_head",),
+                    outputs=("head.lm_head",),
+                    attrs=(("factor", geom.logit_scale),),
+                )
+            )
+        if geom.final_logit_softcapping > 0.0:
+            lm_head_calls.append(
+                ProgramCall(
+                    op="softcap",
+                    inputs=("head.lm_head",),
+                    outputs=("head.lm_head",),
+                    attrs=(("cap", geom.final_logit_softcapping),),
+                )
+            )
+        head_programs.append(
+            ProgramDecl(
+                name="head.lm_head",
+                inputs=("head_in",),
+                outputs=("head.lm_head",),
+                calls=tuple(lm_head_calls),
+            )
+        )
+        readout_head_decls.append(
+            ReadoutHeadDecl(
+                name="lm_head",
+                kind="linear",
+                program="head.lm_head",
+                out_features=lm_head_out_features,
+                slots=1,
+            )
+        )
+
+    for h in aux_heads:
+        hname = str(h["name"])
+        out_buf = f"head.{hname}"
+        if h["kind"] == "linear":
+            w_name = f"heads.{hname}.weight"
+            weights.append(
+                WeightDecl(
+                    name=w_name,
+                    shape=(h["out_dim"], hidden_size),
+                    dtype=dtype,
+                    sources=(h["w"],),
+                )
+            )
+            w_tuple: tuple[str, ...] = (w_name,)
+            if h["b"]:
+                b_name = f"heads.{hname}.bias"
+                weights.append(
+                    WeightDecl(
+                        name=b_name,
+                        shape=(h["out_dim"],),
+                        dtype=dtype,
+                        sources=(h["b"],),
+                    )
+                )
+                w_tuple = (w_name, b_name)
+            head_buffers.append(BufferDecl(out_buf, ("N", h["out_dim"]), dtype))
+            head_programs.append(
+                ProgramDecl(
+                    name=out_buf,
+                    inputs=("head_in",),
+                    outputs=(out_buf,),
+                    calls=(
+                        ProgramCall(
+                            op="linear",
+                            inputs=("head_in",),
+                            outputs=(out_buf,),
+                            weights=w_tuple,
+                        ),
+                    ),
+                )
+            )
+            readout_head_decls.append(
+                ReadoutHeadDecl(
+                    name=hname,
+                    kind="linear",
+                    program=out_buf,
+                    out_features=h["out_dim"],
+                    slots=1,
+                )
+            )
+        else:
+            # 2-layer MLP readout head: [norm] -> [reshape_slots] -> in_proj -> act -> out_proj
+            slots = int(h["slots"])
+            in_dim = int(h["in_dim"])
+            mid_dim = int(h["mid_dim"])
+            out_dim = int(h["out_dim"])
+            h_calls: list[ProgramCall] = []
+            cur_buf = "head_in"
+            norm_type = str(h["norm_type"])
+            norm_after_reshape = bool(h["norm_after_reshape"])
+            norm_w_tuple: tuple[str, ...] = ()
+            if h["norm_w"]:
+                norm_dim = in_dim if norm_after_reshape else hidden_size
+                nw_name = f"heads.{hname}.norm.weight"
+                weights.append(
+                    WeightDecl(
+                        name=nw_name,
+                        shape=(norm_dim,),
+                        dtype=dtype,
+                        sources=(h["norm_w"],),
+                    )
+                )
+                if h["norm_b"]:
+                    nb_name = f"heads.{hname}.norm.bias"
+                    weights.append(
+                        WeightDecl(
+                            name=nb_name,
+                            shape=(norm_dim,),
+                            dtype=dtype,
+                            sources=(h["norm_b"],),
+                        )
+                    )
+                    norm_w_tuple = (nw_name, nb_name)
+                else:
+                    norm_w_tuple = (nw_name,)
+                head_buffers.append(
+                    BufferDecl(f"{out_buf}.norm", ("N", norm_dim), dtype)
+                )
+
+            def _emit_head_norm(inp: str) -> str:
+                norm_buf = f"{out_buf}.norm"
+                eps_val = 1e-5 if norm_type == "layer_norm" else geom.rms_norm_eps
+                h_calls.append(
+                    ProgramCall(
+                        op="layer_norm" if norm_type == "layer_norm" else "rms_norm",
+                        inputs=(inp,),
+                        outputs=(norm_buf,),
+                        weights=norm_w_tuple,
+                        attrs=(("eps", eps_val),),
+                    )
+                )
+                return norm_buf
+
+            if h["norm_w"] and not norm_after_reshape:
+                cur_buf = _emit_head_norm(cur_buf)
+            if slots > 1:
+                slots_buf = f"{out_buf}.slots"
+                head_buffers.append(BufferDecl(slots_buf, ("M", in_dim), dtype))
+                h_calls.append(
+                    ProgramCall(
+                        op="reshape_slots",
+                        inputs=(cur_buf,),
+                        outputs=(slots_buf,),
+                        attrs=(("slots", slots), ("hidden_size", hidden_size)),
+                    )
+                )
+                cur_buf = slots_buf
+            if h["norm_w"] and norm_after_reshape:
+                cur_buf = _emit_head_norm(cur_buf)
+
+            in_w_name = f"heads.{hname}.in_proj.weight"
+            weights.append(
+                WeightDecl(
+                    name=in_w_name,
+                    shape=(mid_dim, in_dim),
+                    dtype=dtype,
+                    sources=(h["in_w"],),
+                )
+            )
+            in_w_tuple: tuple[str, ...] = (in_w_name,)
+            if h["in_b"]:
+                in_b_name = f"heads.{hname}.in_proj.bias"
+                weights.append(
+                    WeightDecl(
+                        name=in_b_name,
+                        shape=(mid_dim,),
+                        dtype=dtype,
+                        sources=(h["in_b"],),
+                    )
+                )
+                in_w_tuple = (in_w_name, in_b_name)
+
+            out_w_name = f"heads.{hname}.out_proj.weight"
+            weights.append(
+                WeightDecl(
+                    name=out_w_name,
+                    shape=(out_dim, mid_dim),
+                    dtype=dtype,
+                    sources=(h["out_w"],),
+                )
+            )
+            out_w_tuple: tuple[str, ...] = (out_w_name,)
+            if h["out_b"]:
+                out_b_name = f"heads.{hname}.out_proj.bias"
+                weights.append(
+                    WeightDecl(
+                        name=out_b_name,
+                        shape=(out_dim,),
+                        dtype=dtype,
+                        sources=(h["out_b"],),
+                    )
+                )
+                out_w_tuple = (out_w_name, out_b_name)
+
+            mid_buf = f"{out_buf}.mid"
+            act_buf = f"{out_buf}.act"
+            head_buffers.extend(
+                (
+                    BufferDecl(mid_buf, ("M", mid_dim), dtype),
+                    BufferDecl(act_buf, ("M", mid_dim), dtype),
+                    BufferDecl(out_buf, ("M", out_dim), dtype),
+                )
+            )
+            h_calls.extend(
+                (
+                    ProgramCall(
+                        op="linear",
+                        inputs=(cur_buf,),
+                        outputs=(mid_buf,),
+                        weights=in_w_tuple,
+                    ),
+                    ProgramCall(
+                        op="activation",
+                        inputs=(mid_buf,),
+                        outputs=(act_buf,),
+                        attrs=(("kind", h["activation"]),),
+                    ),
+                    ProgramCall(
+                        op="linear",
+                        inputs=(act_buf,),
+                        outputs=(out_buf,),
+                        weights=out_w_tuple,
+                    ),
+                )
+            )
+            head_programs.append(
+                ProgramDecl(
+                    name=out_buf,
+                    inputs=("head_in",),
+                    outputs=(out_buf,),
+                    calls=tuple(h_calls),
+                )
+            )
+            readout_head_decls.append(
+                ReadoutHeadDecl(
+                    name=hname,
+                    kind="mlp",
+                    program=out_buf,
+                    out_features=out_dim,
+                    slots=slots,
+                    activation=str(h["activation"]),
+                    norm_type=norm_type,
+                )
+            )
+
+    uses_kv_cache = bool(full_layer_indices) and (
+        effective_is_causal or is_mla or has_indexer
+    )
     state_list: list[StateDecl] = []
-    if full_layer_indices:
+    if uses_kv_cache:
         kv_indices = tuple(
             i + loop_idx * num_layers
             for loop_idx in range(num_loops)
@@ -1102,8 +1872,9 @@ def compile_hf_config_to_manifest(
         BufferDecl("mlp_act", ("T", intermediate_size), dtype),
         BufferDecl("mlp_out", ("T", hidden_size), dtype),
         BufferDecl("sampled_hidden", ("S", hidden_size), dtype),
-        BufferDecl("logits", ("S", vocab_size), dtype),
+        BufferDecl("logits", ("S", primary_out_dim or vocab_size), dtype),
     ]
+    buffer_list.extend(head_buffers)
     if is_mla:
         buffer_list.extend(
             (
@@ -1128,6 +1899,13 @@ def compile_hf_config_to_manifest(
                 BufferDecl("q_only", ("T", query_width), dtype),
                 BufferDecl("attn_gate", ("T", query_width), dtype),
                 BufferDecl("kv_only", ("T", 2 * kv_width), dtype),
+            )
+        )
+    if has_hc:
+        buffer_list.extend(
+            (
+                BufferDecl("streams", ("T", hc_count, hidden_size), dtype),
+                BufferDecl("hc_inject", ("T", hc_count), dtype),
             )
         )
     if any(layer_has_shared.values()):
@@ -1175,23 +1953,93 @@ def compile_hf_config_to_manifest(
                     attrs=(("factor", geom.embedding_multiplier),),
                 )
             )
+        if has_hc:
+            calls.append(
+                ProgramCall(
+                    op="hc_init",
+                    inputs=("hidden",),
+                    outputs=("streams",),
+                    attrs=(("hc_count", hc_count),),
+                )
+            )
         for loop_idx in range(num_loops):
             layer_offset = loop_idx * num_layers
             for i in range(num_layers):
                 lp = f"layers.{i}"
                 logical_layer_idx = i + layer_offset
-                calls.append(
-                    ProgramCall(
-                        op=norm_op,
-                        inputs=("hidden",),
-                        outputs=("normed",),
-                        weights=_norm_weights(f"{lp}.input_layernorm", geom.norm_bias),
-                        attrs=_norm_attrs(),
+                if i in ple_layer_set:
+                    ple_buf = "streams" if has_hc else "hidden"
+                    calls.append(
+                        ProgramCall(
+                            op="ple_ngram",
+                            inputs=("input_ids", ple_buf),
+                            outputs=(ple_buf,),
+                            weights=(
+                                f"{lp}.ple.key_proj.weight",
+                                f"{lp}.ple.value_proj.weight",
+                                f"{lp}.ple.norm_key.weight",
+                                f"{lp}.ple.norm_query.weight",
+                                f"{lp}.ple.norm_conv.weight",
+                                f"{lp}.ple.conv1d.weight",
+                            ),
+                            states=("gdn_state",) if gdn_layer_indices else (),
+                            attrs=(
+                                ("layer_index", logical_layer_idx),
+                                ("hc_count", hc_count),
+                                ("ngram_size", geom.ngram_size),
+                                ("heads_per_ngram", geom.heads_per_ngram),
+                                ("conv_kernel_size", geom.ple_conv_kernel_size),
+                                ("eos_token_id", geom.eos_token_id),
+                                ("eps", geom.rms_norm_eps),
+                                ("offset", True),
+                            ),
+                        )
                     )
-                )
+                if has_hc:
+                    calls.append(
+                        ProgramCall(
+                            op="hc_mix",
+                            inputs=("streams",),
+                            outputs=("normed", "hc_inject"),
+                            weights=(
+                                f"{lp}.attn_hyper_connection.hc_norm.weight",
+                                f"{lp}.attn_hyper_connection.input_mix_weight_down.weight",
+                                f"{lp}.attn_hyper_connection.input_mix_weight_up.weight",
+                                f"{lp}.attn_hyper_connection.block_inject_weight.weight",
+                            ),
+                            attrs=(
+                                ("hc_count", hc_count),
+                                ("eps", geom.rms_norm_eps),
+                                ("offset", True),
+                            ),
+                        )
+                    )
+                else:
+                    calls.append(
+                        ProgramCall(
+                            op=norm_op,
+                            inputs=("hidden",),
+                            outputs=("normed",),
+                            weights=_norm_weights(f"{lp}.input_layernorm", geom.norm_bias),
+                            attrs=_norm_attrs(),
+                        )
+                    )
 
                 # Attention block: Hybrid GatedDeltaNet vs Full/Sliding Attention
                 if i in gdn_layer_set:
+                    gdn_attrs: list[tuple[str, Any]] = [
+                        ("layer_index", logical_layer_idx),
+                        ("num_key_heads", geom.linear_num_key_heads),
+                        ("num_value_heads", geom.linear_num_value_heads),
+                        ("key_head_dim", geom.linear_key_head_dim),
+                        ("value_head_dim", geom.linear_value_head_dim),
+                        ("conv_kernel_dim", geom.linear_conv_kernel_dim),
+                        ("eps", geom.rms_norm_eps),
+                    ]
+                    if geom.gdn_output_gate_type != "silu":
+                        gdn_attrs.append(
+                            ("output_gate_type", geom.gdn_output_gate_type)
+                        )
                     calls.append(
                         ProgramCall(
                             op="gated_delta_net",
@@ -1207,15 +2055,7 @@ def compile_hf_config_to_manifest(
                                 f"{lp}.linear_attn.out_proj.weight",
                             ),
                             states=("gdn_state",),
-                            attrs=(
-                                ("layer_index", logical_layer_idx),
-                                ("num_key_heads", geom.linear_num_key_heads),
-                                ("num_value_heads", geom.linear_num_value_heads),
-                                ("key_head_dim", geom.linear_key_head_dim),
-                                ("value_head_dim", geom.linear_value_head_dim),
-                                ("conv_kernel_dim", geom.linear_conv_kernel_dim),
-                                ("eps", geom.rms_norm_eps),
-                            ),
+                            attrs=tuple(gdn_attrs),
                         )
                     )
                 else:
@@ -1300,6 +2140,10 @@ def compile_hf_config_to_manifest(
                                 op="split_half",
                                 inputs=("q_gate",),
                                 outputs=("q_only", "attn_gate"),
+                                attrs=(
+                                    ("interleaved", True),
+                                    ("head_dim", head_dim),
+                                ),
                             )
                         )
                         calls.append(
@@ -1308,33 +2152,6 @@ def compile_hf_config_to_manifest(
                                 inputs=("normed",),
                                 outputs=("kv_only",),
                                 weights=(f"{lp}.self_attn.kv.weight",),
-                            )
-                        )
-                        rope_weights = (
-                            (
-                                f"{lp}.self_attn.q_norm.weight",
-                                f"{lp}.self_attn.k_norm.weight",
-                            )
-                            if geom.qk_norm
-                            else ()
-                        )
-                        rope_attrs: list[tuple[str, Any]] = [
-                            ("layer_index", kv_layer_idx),
-                            ("num_heads", num_heads),
-                            ("num_kv_heads", num_kv_heads),
-                            ("head_dim", head_dim),
-                            ("eps", geom.rms_norm_eps),
-                        ]
-                        if offset_norm and geom.qk_norm:
-                            rope_attrs.append(("offset", True))
-                        calls.append(
-                            ProgramCall(
-                                op="qkv_rope_kv_write",
-                                inputs=("q_only", "kv_only"),
-                                outputs=("query",),
-                                weights=rope_weights,
-                                states=("kv_cache",),
-                                attrs=tuple(rope_attrs),
                             )
                         )
                     else:
@@ -1351,48 +2168,7 @@ def compile_hf_config_to_manifest(
                                 weights=qkv_weights,
                             )
                         )
-                        rope_weights = (
-                            (
-                                f"{lp}.self_attn.q_norm.weight",
-                                f"{lp}.self_attn.k_norm.weight",
-                            )
-                            if geom.qk_norm
-                            else ()
-                        )
-                        rope_attrs = [
-                            ("layer_index", kv_layer_idx),
-                            ("num_heads", num_heads),
-                            ("num_kv_heads", num_kv_heads),
-                            ("head_dim", head_dim),
-                            ("eps", geom.rms_norm_eps),
-                        ]
-                        if offset_norm and geom.qk_norm:
-                            rope_attrs.append(("offset", True))
-                        if i in no_rope_set:
-                            rope_attrs.append(("use_rope", False))
-                            if geom.attn_temperature_tuning:
-                                rope_attrs.append(("attn_temp_scale", geom.attn_scale))
-                                rope_attrs.append(("attn_temp_floor", geom.floor_scale))
-                        elif geom.qk_l2_norm:
-                            rope_attrs.append(("qk_l2_norm", True))
-                        calls.append(
-                            ProgramCall(
-                                op="qkv_rope_kv_write",
-                                inputs=("qkv",),
-                                outputs=("query",),
-                                weights=rope_weights,
-                                states=("kv_cache",),
-                                attrs=tuple(rope_attrs),
-                            )
-                        )
 
-                    attn_attrs: list[tuple[str, Any]] = [
-                        ("layer_index", kv_layer_idx),
-                        ("phase", phase),
-                        ("num_heads", num_heads),
-                        ("num_kv_heads", num_kv_heads),
-                        ("head_dim", head_dim),
-                    ]
                     layer_is_sliding = geom.sliding_window > 0 and (
                         not geom.layer_types
                         or (
@@ -1400,21 +2176,150 @@ def compile_hf_config_to_manifest(
                             and geom.layer_types[i] == "sliding_attention"
                         )
                     )
-                    if layer_is_sliding:
-                        attn_attrs.append(("sliding_window", geom.sliding_window))
-                    attn_weights = (
-                        (f"{lp}.self_attn.sinks",) if geom.attention_sinks else ()
-                    )
-                    calls.append(
-                        ProgramCall(
-                            op="paged_attention",
-                            inputs=("query",),
-                            outputs=("attn_out",),
-                            weights=attn_weights,
-                            states=("kv_cache",),
-                            attrs=tuple(attn_attrs),
+                    if (
+                        not effective_is_causal
+                        and not is_mla
+                        and not layer_has_indexer.get(i)
+                    ):
+                        dense_inputs: tuple[str, ...] = (
+                            ("q_only", "kv_only")
+                            if geom.attn_output_gate
+                            else ("qkv",)
                         )
-                    )
+                        dense_weights: list[str] = []
+                        if geom.qk_norm:
+                            dense_weights.extend(
+                                (
+                                    f"{lp}.self_attn.q_norm.weight",
+                                    f"{lp}.self_attn.k_norm.weight",
+                                )
+                            )
+                        if geom.attention_sinks:
+                            dense_weights.append(f"{lp}.self_attn.sinks")
+                        dense_attrs: list[tuple[str, Any]] = [
+                            ("num_heads", num_heads),
+                            ("num_kv_heads", num_kv_heads),
+                            ("head_dim", head_dim),
+                            ("eps", geom.rms_norm_eps),
+                            ("is_causal", False),
+                            ("has_qk_norm", bool(geom.qk_norm)),
+                            ("has_sinks", bool(geom.attention_sinks)),
+                        ]
+                        if offset_norm and geom.qk_norm:
+                            dense_attrs.append(("offset", True))
+                        if i in no_rope_set:
+                            dense_attrs.append(("use_rope", False))
+                            if geom.attn_temperature_tuning:
+                                dense_attrs.append(("attn_temp_scale", geom.attn_scale))
+                                dense_attrs.append(("attn_temp_floor", geom.floor_scale))
+                        elif geom.qk_l2_norm:
+                            dense_attrs.append(("qk_l2_norm", True))
+                        if layer_is_sliding:
+                            dense_attrs.append(("sliding_window", geom.sliding_window))
+                        calls.append(
+                            ProgramCall(
+                                op="dense_attention",
+                                inputs=dense_inputs,
+                                outputs=("attn_out",),
+                                weights=tuple(dense_weights),
+                                states=(),
+                                attrs=tuple(dense_attrs),
+                            )
+                        )
+                    else:
+                        if not is_mla:
+                            rope_weights = (
+                                (
+                                    f"{lp}.self_attn.q_norm.weight",
+                                    f"{lp}.self_attn.k_norm.weight",
+                                )
+                                if geom.qk_norm
+                                else ()
+                            )
+                            rope_attrs = [
+                                ("layer_index", kv_layer_idx),
+                                ("num_heads", num_heads),
+                                ("num_kv_heads", num_kv_heads),
+                                ("head_dim", head_dim),
+                                ("eps", geom.rms_norm_eps),
+                            ]
+                            if offset_norm and geom.qk_norm:
+                                rope_attrs.append(("offset", True))
+                            if (not geom.attn_output_gate) and i in no_rope_set:
+                                rope_attrs.append(("use_rope", False))
+                                if geom.attn_temperature_tuning:
+                                    rope_attrs.append(
+                                        ("attn_temp_scale", geom.attn_scale)
+                                    )
+                                    rope_attrs.append(
+                                        ("attn_temp_floor", geom.floor_scale)
+                                    )
+                            elif (not geom.attn_output_gate) and geom.qk_l2_norm:
+                                rope_attrs.append(("qk_l2_norm", True))
+                            calls.append(
+                                ProgramCall(
+                                    op="qkv_rope_kv_write",
+                                    inputs=(
+                                        ("q_only", "kv_only")
+                                        if geom.attn_output_gate
+                                        else ("qkv",)
+                                    ),
+                                    outputs=("query",),
+                                    weights=rope_weights,
+                                    states=("kv_cache",),
+                                    attrs=tuple(rope_attrs),
+                                )
+                            )
+
+                        attn_attrs: list[tuple[str, Any]] = [
+                            ("layer_index", kv_layer_idx),
+                            ("phase", phase),
+                            ("num_heads", num_heads),
+                            ("num_kv_heads", num_kv_heads),
+                            ("head_dim", head_dim),
+                        ]
+                        if not effective_is_causal:
+                            attn_attrs.append(("is_causal", False))
+                        if layer_is_sliding:
+                            attn_attrs.append(("sliding_window", geom.sliding_window))
+                        attn_weights_list: list[str] = (
+                            [f"{lp}.self_attn.sinks"] if geom.attention_sinks else []
+                        )
+                        attn_inputs: tuple[str, ...] = ("query",)
+                        if layer_has_indexer.get(i):
+                            attn_inputs = ("query", "normed")
+                            attn_weights_list.extend(
+                                (
+                                    f"{lp}.self_attn.indexer.index_qk_proj.weight",
+                                    f"{lp}.self_attn.indexer.q_layernorm.weight",
+                                    f"{lp}.self_attn.indexer.k_layernorm.weight",
+                                )
+                            )
+                            attn_attrs.extend(
+                                (
+                                    ("has_indexer", True),
+                                    ("indexer_n_heads", geom.indexer_n_heads),
+                                    ("indexer_kv_heads", geom.indexer_kv_heads),
+                                    ("indexer_head_dim", geom.indexer_head_dim),
+                                    ("indexer_budget", geom.indexer_budget),
+                                    (
+                                        "indexer_compress_ratio",
+                                        geom.indexer_compress_ratio,
+                                    ),
+                                    ("eps", geom.rms_norm_eps),
+                                    ("offset", offset_norm),
+                                )
+                            )
+                        calls.append(
+                            ProgramCall(
+                                op="paged_attention",
+                                inputs=attn_inputs,
+                                outputs=("attn_out",),
+                                weights=tuple(attn_weights_list),
+                                states=("kv_cache",),
+                                attrs=tuple(attn_attrs),
+                            )
+                        )
                     o_input = "attn_out"
                     if is_mla and mla_v_head_dim != head_dim:
                         calls.append(
@@ -1452,8 +2357,35 @@ def compile_hf_config_to_manifest(
                         )
                     )
 
-                # Residual + pre-MLP norm (parallel vs 4-norm sandwich vs standard pre-norm)
-                if geom.parallel_attn_mlp:
+                # Residual + pre-MLP norm (HC vs parallel vs 4-norm sandwich vs pre-norm)
+                if has_hc:
+                    calls.append(
+                        ProgramCall(
+                            op="hc_combine",
+                            inputs=("streams", "proj_out", "hc_inject"),
+                            outputs=("streams",),
+                            attrs=(("hc_count", hc_count),),
+                        )
+                    )
+                    calls.append(
+                        ProgramCall(
+                            op="hc_mix",
+                            inputs=("streams",),
+                            outputs=("normed", "hc_inject"),
+                            weights=(
+                                f"{lp}.mlp_hyper_connection.hc_norm.weight",
+                                f"{lp}.mlp_hyper_connection.input_mix_weight_down.weight",
+                                f"{lp}.mlp_hyper_connection.input_mix_weight_up.weight",
+                                f"{lp}.mlp_hyper_connection.block_inject_weight.weight",
+                            ),
+                            attrs=(
+                                ("hc_count", hc_count),
+                                ("eps", geom.rms_norm_eps),
+                                ("offset", True),
+                            ),
+                        )
+                    )
+                elif geom.parallel_attn_mlp:
                     # Both attention and MLP consume the same ``normed`` buffer.
                     pass
                 elif geom.post_norm_sandwich:
@@ -1540,6 +2472,11 @@ def compile_hf_config_to_manifest(
                                 f"{lp}.mlp.experts.down.bias",
                             )
                         )
+                    defer_moe_reduce = bool(
+                        layer_has_shared.get(i) and not geom.mlp_bias
+                    )
+                    if defer_moe_reduce:
+                        moe_attrs.append(("defer_tp_reduce", True))
                     calls.append(
                         ProgramCall(
                             op="moe_ffn",
@@ -1572,6 +2509,9 @@ def compile_hf_config_to_manifest(
                                 inputs=("shared_act",),
                                 outputs=("shared_out",),
                                 weights=(f"{lp}.mlp.shared_expert.down_proj.weight",),
+                                attrs=(("defer_tp_reduce", True),)
+                                if defer_moe_reduce
+                                else (),
                             )
                         )
                         if layer_has_shared_gate.get(i):
@@ -1598,6 +2538,14 @@ def compile_hf_config_to_manifest(
                                 attrs=(("scale", 1.0),),
                             )
                         )
+                        if defer_moe_reduce:
+                            calls.append(
+                                ProgramCall(
+                                    op="all_reduce",
+                                    inputs=("mlp_out",),
+                                    outputs=("mlp_out",),
+                                )
+                            )
                 elif not geom.mlp_gated:
                     fc1_w = (
                         (f"{lp}.mlp.fc1.weight", f"{lp}.mlp.fc1.bias")
@@ -1669,34 +2617,44 @@ def compile_hf_config_to_manifest(
                         )
                     )
 
-                if geom.post_norm_sandwich:
+                if has_hc:
                     calls.append(
                         ProgramCall(
-                            op=norm_op,
-                            inputs=("mlp_out",),
-                            outputs=("mlp_out",),
-                            weights=(f"{lp}.post_feedforward_layernorm.weight",),
-                            attrs=_norm_attrs(),
+                            op="hc_combine",
+                            inputs=("streams", "mlp_out", "hc_inject"),
+                            outputs=("streams",),
+                            attrs=(("hc_count", hc_count),),
                         )
                     )
-                if geom.parallel_attn_mlp:
+                else:
+                    if geom.post_norm_sandwich:
+                        calls.append(
+                            ProgramCall(
+                                op=norm_op,
+                                inputs=("mlp_out",),
+                                outputs=("mlp_out",),
+                                weights=(f"{lp}.post_feedforward_layernorm.weight",),
+                                attrs=_norm_attrs(),
+                            )
+                        )
+                    if geom.parallel_attn_mlp:
+                        calls.append(
+                            ProgramCall(
+                                op="residual_add",
+                                inputs=("hidden", "proj_out"),
+                                outputs=("hidden",),
+                                attrs=(("scale", geom.residual_multiplier),),
+                            )
+                        )
                     calls.append(
                         ProgramCall(
                             op="residual_add",
-                            inputs=("hidden", "proj_out"),
+                            inputs=("hidden", "mlp_out"),
                             outputs=("hidden",),
                             attrs=(("scale", geom.residual_multiplier),),
                         )
                     )
-                calls.append(
-                    ProgramCall(
-                        op="residual_add",
-                        inputs=("hidden", "mlp_out"),
-                        outputs=("hidden",),
-                        attrs=(("scale", geom.residual_multiplier),),
-                    )
-                )
-            if num_loops > 1 and not skip_loop_final_norm:
+            if num_loops > 1 and not skip_loop_final_norm and not has_hc:
                 calls.append(
                     ProgramCall(
                         op=norm_op,
@@ -1707,7 +2665,26 @@ def compile_hf_config_to_manifest(
                     )
                 )
 
-        if num_loops == 1 or skip_loop_final_norm:
+        if has_hc:
+            calls.append(
+                ProgramCall(
+                    op="hc_mix",
+                    inputs=("streams",),
+                    outputs=("normed",),
+                    weights=(
+                        "hyper_connection_mixer.hc_norm.weight",
+                        "hyper_connection_mixer.input_mix_weight_down.weight",
+                        "hyper_connection_mixer.input_mix_weight_up.weight",
+                    ),
+                    attrs=(
+                        ("hc_count", hc_count),
+                        ("eps", geom.rms_norm_eps),
+                        ("offset", True),
+                    ),
+                )
+            )
+            final_hidden_buf = "normed"
+        elif num_loops == 1 or skip_loop_final_norm:
             calls.append(
                 ProgramCall(
                     op=norm_op,
@@ -1729,6 +2706,8 @@ def compile_hf_config_to_manifest(
                     kernel=post_norm_kernel,
                 )
             )
+        if phase == "encode":
+            return _fuse_residual_rms_norm(tuple(calls))
         calls.append(
             ProgramCall(
                 op="sample_gather",
@@ -1736,59 +2715,115 @@ def compile_hf_config_to_manifest(
                 outputs=("sampled_hidden",),
             )
         )
-        calls.append(
-            ProgramCall(
-                op="linear",
-                inputs=("sampled_hidden",),
-                outputs=("logits",),
-                weights=("lm_head.weight",),
+        if has_lm_head:
+            lm_w = (
+                ("lm_head.weight", "lm_head.bias")
+                if lm_head_bias_key
+                else ("lm_head.weight",)
             )
-        )
-        if geom.logit_scale != 1.0:
             calls.append(
                 ProgramCall(
-                    op="scale",
-                    inputs=("logits",),
+                    op="linear",
+                    inputs=("sampled_hidden",),
                     outputs=("logits",),
-                    attrs=(("factor", geom.logit_scale),),
+                    weights=lm_w,
                 )
             )
-        if geom.final_logit_softcapping > 0.0:
+            if geom.logit_scale != 1.0:
+                calls.append(
+                    ProgramCall(
+                        op="scale",
+                        inputs=("logits",),
+                        outputs=("logits",),
+                        attrs=(("factor", geom.logit_scale),),
+                    )
+                )
+            if geom.final_logit_softcapping > 0.0:
+                calls.append(
+                    ProgramCall(
+                        op="softcap",
+                        inputs=("logits",),
+                        outputs=("logits",),
+                        attrs=(("cap", geom.final_logit_softcapping),),
+                    )
+                )
+        elif primary_aux_linear is not None:
+            p_name = str(primary_aux_linear["name"])
+            p_weights: tuple[str, ...] = (
+                (f"heads.{p_name}.weight", f"heads.{p_name}.bias")
+                if primary_aux_linear["b"]
+                else (f"heads.{p_name}.weight",)
+            )
             calls.append(
                 ProgramCall(
-                    op="softcap",
-                    inputs=("logits",),
+                    op="linear",
+                    inputs=("sampled_hidden",),
                     outputs=("logits",),
-                    attrs=(("cap", geom.final_logit_softcapping),),
+                    weights=p_weights,
                 )
             )
         return _fuse_residual_rms_norm(tuple(calls))
 
-    programs = (
-        ProgramDecl(
-            name="prefill",
-            inputs=("input_ids",),
-            outputs=("logits",),
-            calls=_build_calls("prefill"),
-        ),
-        ProgramDecl(
-            name="decode",
-            inputs=("input_ids",),
-            outputs=("logits",),
-            calls=_build_calls("decode"),
-        ),
-    )
+    if execution_mode == "causal_lm":
+        programs = (
+            ProgramDecl(
+                name="prefill",
+                inputs=("input_ids",),
+                outputs=("logits",),
+                calls=_build_calls("prefill"),
+            ),
+            ProgramDecl(
+                name="decode",
+                inputs=("input_ids",),
+                outputs=("logits",),
+                calls=_build_calls("decode"),
+            ),
+        )
+    else:
+        encode_out = (
+            "normed"
+            if (has_hc or num_loops == 1 or skip_loop_final_norm)
+            else "hidden"
+        )
+        prefill_out = (
+            "logits"
+            if (has_lm_head or primary_aux_linear is not None)
+            else "sampled_hidden"
+        )
+        program_list: list[ProgramDecl] = [
+            ProgramDecl(
+                name="encode",
+                inputs=("input_ids",),
+                outputs=(encode_out,),
+                calls=_build_calls("encode"),
+            ),
+            ProgramDecl(
+                name="prefill",
+                inputs=("input_ids",),
+                outputs=(prefill_out,),
+                calls=_build_calls("prefill"),
+            ),
+        ]
+        program_list.extend(head_programs)
+        programs = tuple(program_list)
 
-    tp_facts = (
+    tp_facts_list = [
         hidden_size,
         num_heads,
         num_kv_heads,
         head_dim,
-        vocab_size,
         intermediate_size,
-    )
+    ]
+    if execution_mode == "causal_lm":
+        tp_facts_list.append(vocab_size)
+    if gdn_layer_set:
+        tp_facts_list.extend(
+            (geom.linear_num_key_heads, geom.linear_num_value_heads)
+        )
+    if num_experts > 0:
+        tp_facts_list.append(num_experts)
     tp_degrees = tuple(
-        d for d in (1, 2, 4, 8) if all(val % d == 0 for val in tp_facts)
+        d for d in (1, 2, 4, 8) if all(val % d == 0 for val in tp_facts_list)
     ) or (1,)
 
     return ModelPackageManifest.create(
@@ -1799,6 +2834,7 @@ def compile_hf_config_to_manifest(
         programs=programs,
         kernels=kernels,
         parallelism=ParallelismDecl(supported_tp_degrees=tp_degrees),
+        readout_heads=tuple(readout_head_decls),
     )
 
 
@@ -1810,6 +2846,7 @@ def compile_checkpoint_to_manifest(
     kernels: tuple[KernelArtifactDecl, ...] = (),
     post_norm_kernel: str = "",
     write: bool = True,
+    is_causal: bool | None = None,
 ) -> tuple[ModelPackageManifest, Path | None]:
     """Read ``config.json`` + safetensors headers and emit a sealed ``manifest.json``."""
 
@@ -1830,6 +2867,7 @@ def compile_checkpoint_to_manifest(
         kernels=kernels,
         post_norm_kernel=post_norm_kernel,
         tensor_shapes=shapes,
+        is_causal=is_causal,
     )
     if not write:
         return manifest, None
@@ -1893,6 +2931,7 @@ def try_compile_day0_manifest(
     model_path: str | Path,
     *,
     dtype: str = "bfloat16",
+    is_causal: bool | None = None,
 ) -> ModelPackageManifest | None:
     """Attempt zero-step Day-0 in-memory compilation & full header verification.
 
@@ -1911,7 +2950,7 @@ def try_compile_day0_manifest(
         return None
     try:
         manifest, _ = compile_checkpoint_to_manifest(
-            root, dtype=dtype, write=False
+            root, dtype=dtype, write=False, is_causal=is_causal
         )
         verified, report = verify_manifest(manifest, root, check_weights=True)
     except ManifestError:

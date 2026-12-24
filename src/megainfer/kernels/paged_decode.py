@@ -125,7 +125,7 @@ def _paged_decode_single_kernel(
         new_max = tl.maximum(running_max, block_max)
         # A fully window-masked block has max -inf; clamp so exp(-inf - -inf)
         # cannot produce nan. Such blocks contribute zero probability anyway.
-        new_max = tl.where(new_max > -float("inf") / 2, new_max, 0.0)
+        new_max = tl.where(new_max != -float("inf"), new_max, 0.0)
         old_scale = tl.exp(running_max - new_max)
         probabilities = tl.where(
             token_mask,
@@ -277,7 +277,7 @@ def _paged_decode_split_kernel(
         new_max = tl.maximum(running_max, block_max)
         # A fully window-masked block has max -inf; clamp so exp(-inf - -inf)
         # cannot produce nan. Such blocks contribute zero probability anyway.
-        new_max = tl.where(new_max > -float("inf") / 2, new_max, 0.0)
+        new_max = tl.where(new_max != -float("inf"), new_max, 0.0)
         old_scale = tl.exp(running_max - new_max)
         probabilities = tl.exp(scores - new_max)
         probabilities = tl.where(token_mask, probabilities, 0.0)

@@ -468,7 +468,7 @@ def load_dequant_kv(
         )
         return tl.load(data_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
 
-    if MODE == 1 or MODE == 2 or MODE == 3:
+    if (MODE == 1 or MODE == 2) or MODE == 3:
         offsets = (
             slots[:, None] * stride_slot
             + kv_head * stride_head

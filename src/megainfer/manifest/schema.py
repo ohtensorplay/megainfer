@@ -38,6 +38,7 @@ SUPPORTED_OPS: frozenset[str] = frozenset(
         "qkv_rope_kv_write",
         "mla_rope_kv_write",
         "paged_attention",
+        "dense_attention",
         "slice_last",
         "split_half",
         "silu_mul",
@@ -48,8 +49,15 @@ SUPPORTED_OPS: frozenset[str] = frozenset(
         "moe_ffn",
         "short_conv1d",
         "gated_delta_net",
+        "hc_init",
+        "hc_mix",
+        "hc_combine",
+        "ple_ngram",
         "residual_add",
         "sample_gather",
+        "gather_positions",
+        "reshape_slots",
+        "sigmoid",
         "all_reduce",
         "custom_kernel",
     }
@@ -86,6 +94,9 @@ class ManifestMetadata:
     rope_theta: float = 10_000.0
     rms_norm_eps: float = 1e-6
     tie_word_embeddings: bool = False
+    is_causal: bool = True
+    execution_mode: str = "causal_lm"  # "causal_lm" | "readout" | "encode"
+    lm_head_out_features: int = 0
     qk_norm: bool = False
     qk_l2_norm: bool = False
     attn_output_gate: bool = False
@@ -97,6 +108,21 @@ class ManifestMetadata:
     linear_key_head_dim: int = 0
     linear_value_head_dim: int = 0
     linear_conv_kernel_dim: int = 4
+    gdn_output_gate_type: str = "silu"
+    hc_count: int = 1
+    hc_lowrank: int = 0
+    ple_layer_ids: tuple[int, ...] = ()
+    ple_embed_dim: int = 0
+    ple_conv_kernel_size: int = 0
+    ngram_size: int = 0
+    heads_per_ngram: int = 0
+    split_ngram_parts: int = 0
+    eos_token_id: int = 0
+    indexer_n_heads: int = 0
+    indexer_kv_heads: int = 1
+    indexer_head_dim: int = 0
+    indexer_budget: int = 0
+    indexer_compress_ratio: int = 0
     no_rope_layers: tuple[int, ...] = ()
     attn_temperature_tuning: bool = False
     attn_scale: float = 0.1
@@ -294,6 +320,31 @@ class ProgramDecl:
 
 
 @dataclass(frozen=True, slots=True)
+class ReadoutHeadDecl:
+    """Declarative readout head compiled into a verified named program."""
+
+    name: str
+    kind: str  # "linear" | "mlp"
+    program: str
+    out_features: int
+    slots: int = 1
+    activation: str = ""
+    norm_type: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.name or not self.program:
+            raise ManifestError("readout head requires non-empty name and program")
+        if self.kind not in {"linear", "mlp"}:
+            raise ManifestError(
+                f"readout head {self.name!r} has unsupported kind {self.kind!r}"
+            )
+        if self.out_features <= 0 or self.slots <= 0:
+            raise ManifestError(
+                f"readout head {self.name!r} requires positive out_features and slots"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class ParallelismDecl:
     supported_tp_degrees: tuple[int, ...] = (1,)
     pp_stages: int = 1
@@ -319,6 +370,7 @@ class ModelPackageManifest:
     programs: tuple[ProgramDecl, ...]
     kernels: tuple[KernelArtifactDecl, ...] = ()
     parallelism: ParallelismDecl = field(default_factory=ParallelismDecl)
+    readout_heads: tuple[ReadoutHeadDecl, ...] = ()
     schema_version: int = MANIFEST_SCHEMA_VERSION
     manifest_digest: str = ""
 
@@ -345,6 +397,7 @@ class ModelPackageManifest:
         programs: tuple[ProgramDecl, ...],
         kernels: tuple[KernelArtifactDecl, ...] = (),
         parallelism: ParallelismDecl = ParallelismDecl(),
+        readout_heads: tuple[ReadoutHeadDecl, ...] = (),
     ) -> ModelPackageManifest:
         provisional = cls(
             metadata=metadata,
@@ -354,6 +407,7 @@ class ModelPackageManifest:
             programs=programs,
             kernels=kernels,
             parallelism=parallelism,
+            readout_heads=readout_heads,
         )
         return ModelPackageManifest(
             metadata=provisional.metadata,
@@ -363,6 +417,7 @@ class ModelPackageManifest:
             programs=provisional.programs,
             kernels=provisional.kernels,
             parallelism=provisional.parallelism,
+            readout_heads=provisional.readout_heads,
             schema_version=provisional.schema_version,
             manifest_digest=provisional.computed_digest,
         )
@@ -412,6 +467,9 @@ class ModelPackageManifest:
             rope_theta=float(meta_raw.get("rope_theta", 10_000.0)),
             rms_norm_eps=float(meta_raw.get("rms_norm_eps", 1e-6)),
             tie_word_embeddings=bool(meta_raw.get("tie_word_embeddings", False)),
+            is_causal=bool(meta_raw.get("is_causal", True)),
+            execution_mode=str(meta_raw.get("execution_mode", "causal_lm")),
+            lm_head_out_features=int(meta_raw.get("lm_head_out_features", 0)),
             qk_norm=bool(meta_raw.get("qk_norm", False)),
             qk_l2_norm=bool(meta_raw.get("qk_l2_norm", False)),
             attn_output_gate=bool(meta_raw.get("attn_output_gate", False)),
@@ -423,6 +481,21 @@ class ModelPackageManifest:
             linear_key_head_dim=int(meta_raw.get("linear_key_head_dim", 0)),
             linear_value_head_dim=int(meta_raw.get("linear_value_head_dim", 0)),
             linear_conv_kernel_dim=int(meta_raw.get("linear_conv_kernel_dim", 4)),
+            gdn_output_gate_type=str(meta_raw.get("gdn_output_gate_type", "silu")),
+            hc_count=max(1, int(meta_raw.get("hc_count", 1))),
+            hc_lowrank=int(meta_raw.get("hc_lowrank", 0)),
+            ple_layer_ids=tuple(int(x) for x in meta_raw.get("ple_layer_ids", ())),
+            ple_embed_dim=int(meta_raw.get("ple_embed_dim", 0)),
+            ple_conv_kernel_size=int(meta_raw.get("ple_conv_kernel_size", 0)),
+            ngram_size=int(meta_raw.get("ngram_size", 0)),
+            heads_per_ngram=int(meta_raw.get("heads_per_ngram", 0)),
+            split_ngram_parts=int(meta_raw.get("split_ngram_parts", 0)),
+            eos_token_id=int(meta_raw.get("eos_token_id", 0)),
+            indexer_n_heads=int(meta_raw.get("indexer_n_heads", 0)),
+            indexer_kv_heads=int(meta_raw.get("indexer_kv_heads", 1)),
+            indexer_head_dim=int(meta_raw.get("indexer_head_dim", 0)),
+            indexer_budget=int(meta_raw.get("indexer_budget", 0)),
+            indexer_compress_ratio=int(meta_raw.get("indexer_compress_ratio", 0)),
             no_rope_layers=tuple(int(x) for x in meta_raw.get("no_rope_layers", ())),
             attn_temperature_tuning=bool(
                 meta_raw.get("attn_temperature_tuning", False)
@@ -580,6 +653,18 @@ class ModelPackageManifest:
             pp_stages=int(par_raw.get("pp_stages", 1)),
             ep_size=int(par_raw.get("ep_size", 1)),
         )
+        readout_heads = tuple(
+            ReadoutHeadDecl(
+                name=str(item["name"]),
+                kind=str(item["kind"]),
+                program=str(item["program"]),
+                out_features=int(item["out_features"]),
+                slots=int(item.get("slots", 1)),
+                activation=str(item.get("activation", "")),
+                norm_type=str(item.get("norm_type", "")),
+            )
+            for item in payload.get("readout_heads", ())
+        )
         return cls(
             metadata=metadata,
             weights=weights,
@@ -588,6 +673,7 @@ class ModelPackageManifest:
             programs=programs,
             kernels=kernels,
             parallelism=parallelism,
+            readout_heads=readout_heads,
             schema_version=int(payload.get("schema_version", MANIFEST_SCHEMA_VERSION)),
             manifest_digest=str(payload.get("manifest_digest", "")),
         )
@@ -638,6 +724,7 @@ __all__ = [
     "ParallelismDecl",
     "ProgramCall",
     "ProgramDecl",
+    "ReadoutHeadDecl",
     "SUPPORTED_OPS",
     "SUPPORTED_TRANSFORMS",
     "StateDecl",
