@@ -4654,7 +4654,11 @@ class Engine:
         if handle is None or not getattr(handle, "page_ids", ()):
             return 0
         dst_cache = self.cache.kv if isinstance(self.cache, HybridCache) else self.cache
-        src_kv = src_cache.kv if isinstance(src_cache, HybridCache) else src_cache
+        src_kv = (
+            None
+            if src_cache is None
+            else (src_cache.kv if isinstance(src_cache, HybridCache) else src_cache)
+        )
         try:
             return self.cache_manager.import_prefix_pages(
                 token_ids,

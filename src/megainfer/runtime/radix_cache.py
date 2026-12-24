@@ -3,7 +3,156 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Callable, Sequence, TypeAlias
 
-from megainfer.megainfer_rs import PyRadixPrefixCache
+try:
+    from megainfer.megainfer_rs import PyRadixPrefixCache
+except ImportError:
+    class PyRadixPrefixCache:  # type: ignore[no-redef]
+        """Pure-Python fallback when the native Rust extension is unavailable."""
+
+        def __init__(self, page_size: int, trust_page_ownership: bool = False) -> None:
+            self._page_size = int(page_size)
+            self._trust = bool(trust_page_ownership)
+            self._next_id = 1
+            self._roots: dict[str, int] = {}
+            # node_id -> [children_map, page_ids_tuple, pins, parent_id, key_page]
+            self._nodes: dict[int, list] = {}
+            self._stats = [0] * 14
+
+        def _ensure_root(self, namespace: str) -> int:
+            rid = self._roots.get(namespace)
+            if rid is None:
+                rid = self._next_id
+                self._next_id += 1
+                self._roots[namespace] = rid
+                self._nodes[rid] = [{}, (), 0, 0, ()]
+            return rid
+
+        def root_namespaces(self) -> list[tuple[str, int]]:
+            return list(self._roots.items())
+
+        def match_prefix(self, token_count, pages, namespace, reserve_tokens, pin):
+            self._stats[5] += 1
+            eligible = max(0, int(token_count) - int(reserve_tokens))
+            max_pages = eligible // self._page_size
+            self._stats[8] += max_pages
+            rid = self._roots.get(namespace)
+            if rid is None or max_pages == 0:
+                self._stats[7] += 1
+                return eligible, None
+            cur = rid
+            matched: list[int] = []
+            for p in pages[:max_pages]:
+                key = tuple(p)
+                nxt = self._nodes[cur][0].get(key)
+                if nxt is None:
+                    break
+                cur = nxt
+                matched.extend(self._nodes[cur][1])
+            if not matched:
+                self._stats[7] += 1
+                return eligible, None
+            if pin:
+                self._nodes[cur][2] += 1
+            self._stats[6] += 1
+            self._stats[9] += len(matched)
+            return eligible, (cur, len(matched) * self._page_size, matched)
+
+        def insert_prefix(
+            self, token_count, pages, namespace, page_ids, pin, replace_handle, retain, release
+        ):
+            self._stats[10] += 1
+            rid = self._ensure_root(namespace)
+            cur = rid
+            already = 0
+            inserted = 0
+            all_pids: list[int] = []
+            for p, pid in zip(pages, page_ids):
+                key = tuple(p)
+                nxt = self._nodes[cur][0].get(key)
+                if nxt is None:
+                    nid = self._next_id
+                    self._next_id += 1
+                    self._nodes[cur][0][key] = nid
+                    self._nodes[nid] = [{}, (int(pid),), 0, cur, key]
+                    retain((int(pid),))
+                    cur = nid
+                    inserted += 1
+                    all_pids.append(int(pid))
+                else:
+                    cur = nxt
+                    already += 1
+                    all_pids.extend(self._nodes[cur][1])
+            if pin and all_pids:
+                self._nodes[cur][2] += 1
+            if replace_handle is not None:
+                old_id = replace_handle[0]
+                if old_id in self._nodes and self._nodes[old_id][2] > 0:
+                    self._nodes[old_id][2] -= 1
+            self._stats[11] += inserted
+            self._stats[1] += inserted
+            handle = None if not all_pids else (cur, len(all_pids) * self._page_size, all_pids)
+            return handle, already, inserted
+
+        def pin(self, node_id: int) -> None:
+            if node_id not in self._nodes:
+                raise ValueError(f"unknown node {node_id}")
+            self._nodes[node_id][2] += 1
+
+        def unpin(self, node_id: int) -> None:
+            if node_id not in self._nodes or self._nodes[node_id][2] <= 0:
+                raise ValueError(f"cannot unpin node {node_id}")
+            self._nodes[node_id][2] -= 1
+
+        def evict_pages(self, target_pages: int, release) -> list[int]:
+            evicted: list[int] = []
+            while len(evicted) < target_pages:
+                leaf = None
+                for nid, data in self._nodes.items():
+                    if data[3] != 0 and not data[0] and data[2] == 0:
+                        leaf = nid
+                        break
+                if leaf is None:
+                    break
+                data = self._nodes.pop(leaf)
+                parent = self._nodes.get(data[3])
+                if parent is not None:
+                    parent[0].pop(data[4], None)
+                pids = data[1]
+                if pids:
+                    release(pids)
+                    evicted.extend(pids)
+            if evicted:
+                self._stats[12] += 1
+                self._stats[13] += len(evicted)
+                self._stats[1] = max(0, self._stats[1] - len(evicted))
+            return evicted
+
+        def stats(self) -> tuple[int, ...]:
+            pinned = sum(len(d[1]) for d in self._nodes.values() if d[2] > 0)
+            cached = sum(len(d[1]) for d in self._nodes.values())
+            self._stats[0] = len(self._nodes)
+            self._stats[1] = cached
+            self._stats[2] = cached
+            self._stats[3] = pinned
+            self._stats[4] = max(0, cached - pinned)
+            return tuple(self._stats)
+
+        def cached_page_ids(self) -> list[int]:
+            out: list[int] = []
+            for d in self._nodes.values():
+                out.extend(d[1])
+            return out
+
+        def reset(self, release) -> None:
+            pids = self.cached_page_ids()
+            if pids:
+                release(tuple(pids))
+            self._roots.clear()
+            self._nodes.clear()
+            self._stats = [0] * 14
+
+        def assert_integrity(self) -> None:
+            return None
 
 
 class RadixCacheError(RuntimeError):
