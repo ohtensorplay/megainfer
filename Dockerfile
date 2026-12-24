@@ -30,12 +30,11 @@ ARG PYTHON_VERSION
 ARG RUST_VERSION
 # TensorPlay is served from its PEP 503 index, not public PyPI. Override to a
 # mirror via build-arg if needed; TENSORPLAY_SPEC can pin a specific wheel.
-# Note: 1.3.0.dev* / 1.3.0a0 are pre-releases, so `>=1.3` would exclude them.
 ARG PIP_INDEX_URL
 ARG PIP_EXTRA_INDEX_URL=https://download.tensorplay.cn/simple
 # Match the CUDA 13 base: the index also publishes +cpu and +maca variants of
 # the same version, and uv would otherwise pick an incompatible one.
-ARG TENSORPLAY_SPEC="tensorplay==1.3.0.dev20261124+cu130"
+ARG TENSORPLAY_SPEC="tensorplay==1.3.0+cu130"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_INDEX_URL=${PIP_INDEX_URL} \
