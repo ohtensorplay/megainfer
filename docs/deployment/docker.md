@@ -27,12 +27,11 @@ docker build -t megainfer:local .
 ```
 
 Override `PIP_EXTRA_INDEX_URL` only when using a mirror. Use `TENSORPLAY_SPEC`
-to pin a specific wheel (note that 1.3.0.dev* / 1.3.0a0 are pre-releases, so
-the default constraint is `>=1.3.0.dev0,<2` and the build passes `--pre`):
+to pin a specific wheel (the default pins the CUDA 13 stable wheel):
 
 ```bash
 docker build \
-  --build-arg TENSORPLAY_SPEC="tensorplay==1.3.0.dev20261124+cu130" \
+  --build-arg TENSORPLAY_SPEC="tensorplay==1.3.0+cu130" \
   -t megainfer:local .
 ```
 
@@ -41,13 +40,12 @@ Supported build arguments:
 | Argument | Default | Description |
 | --- | --- | --- |
 | `CUDA_VERSION` | `13.0.0` | CUDA toolkit version of the base image (matches the `+cu130` wheel) |
-| `TENSORPLAY_SPEC` | `tensorplay==1.3.0.dev20261124+cu130` | CUDA 13 TensorPlay wheel; override both args together for another CUDA version |
+| `TENSORPLAY_SPEC` | `tensorplay==1.3.0+cu130` | CUDA 13 TensorPlay wheel; override both args together for another CUDA version |
 | `UBUNTU_VERSION` | `24.04` | Ubuntu release of the base image |
 | `PYTHON_VERSION` | `3.12` | Python interpreter installed from apt |
 | `RUST_VERSION` | `1.94.0` | Rust toolchain used by maturin |
 | `PIP_INDEX_URL` | _(unset)_ | Primary PyPI mirror (also exported to uv) |
 | `PIP_EXTRA_INDEX_URL` | `https://download.tensorplay.cn/simple` | PEP 503 index serving TensorPlay wheels |
-| `TENSORPLAY_SPEC` | `tensorplay>=1.3.0.dev0,<2` | TensorPlay requirement installed before the project |
 
 To verify only the Dockerfile syntax (no GPU or index access needed):
 
