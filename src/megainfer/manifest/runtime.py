@@ -142,6 +142,17 @@ class _CPUPLEShardedTable:
         self._ordered_shards = ordered
         self._shard_starts = np.asarray(starts, dtype=np.int64)
         self._shard_ends = np.asarray(ends, dtype=np.int64)
+        self._shard_starts_list: list[int] = starts
+        self._shard_ends_list: list[int] = ends
+        self._uniform_shard_rows: int = (
+            int(ordered[0][0].shape[0])
+            if ordered
+            and all(int(a.shape[0]) == int(ordered[0][0].shape[0]) for a, _ in ordered[:-1])
+            else 0
+        )
+        self._lut_scaled: np.ndarray = (_FP8_E4M3_LUT * np.float32(self.weight_scale)).astype(
+            np.float32, copy=False
+        )
         self._total_rows = cur
 
     def prefault(self) -> None:
@@ -159,11 +170,26 @@ class _CPUPLEShardedTable:
         assert self._ordered_shards is not None
         assert self._shard_starts is not None and self._shard_ends is not None
         flat = np.asarray(row_indices, dtype=np.int64).reshape(-1)
-        out = np.empty((flat.shape[0], self._row_dim), dtype=np.float32)
+        n_rows = int(flat.shape[0])
+        out = np.empty((n_rows, self._row_dim), dtype=np.float32)
+        lut = self._lut_scaled
         if len(self._ordered_shards) == 1:
             arr, is_fp8 = self._ordered_shards[0]
             raw = arr[flat]
-            out[:] = _FP8_E4M3_LUT[raw] * self.weight_scale if is_fp8 else raw
+            out[:] = lut[raw] if is_fp8 else raw
+            return out
+        # Fast O(1) per-row decode path for small decode batches (avoids searchsorted/unique overhead).
+        if n_rows <= 64 and self._uniform_shard_rows > 0:
+            s_rows = self._uniform_shard_rows
+            shards = self._ordered_shards
+            n_shards = len(shards)
+            for k, r_val in enumerate(flat.tolist()):
+                s_idx = r_val // s_rows
+                if s_idx >= n_shards:
+                    s_idx = n_shards - 1
+                arr, is_fp8 = shards[s_idx]
+                raw = arr[r_val - s_idx * s_rows]
+                out[k] = lut[raw] if is_fp8 else raw
             return out
         shard_ids = np.searchsorted(self._shard_ends, flat, side="right")
         for s_idx in np.unique(shard_ids):
@@ -171,7 +197,7 @@ class _CPUPLEShardedTable:
             arr, is_fp8 = self._ordered_shards[int(s_idx)]
             local_rows = flat[mask] - self._shard_starts[int(s_idx)]
             raw = arr[local_rows]
-            out[mask] = _FP8_E4M3_LUT[raw] * self.weight_scale if is_fp8 else raw
+            out[mask] = lut[raw] if is_fp8 else raw
         return out
 
 
@@ -1115,6 +1141,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         self._qsa_k_arenas: dict[int, tensorplay.Tensor] = {}
         self._hc_packed_weights: dict[str, tensorplay.Tensor] = {}
         self._gdn_packed_weights: dict[str, tensorplay.Tensor] = {}
+        self._moe_shared_packed_weights: dict[str, tensorplay.Tensor] = {}
         self._vocab_parallel_lm_head: bool = (
             self.tp_size > 1
             and not manifest.metadata.tie_word_embeddings
@@ -1122,8 +1149,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             and callable(getattr(self.collective, "all_gather", None))
         )
         self._decode_cuda_graph_enabled: bool = False
-        self._decode_graph_buckets: dict[tuple[int, int, int], _BreakableDecodeGraph] = {}
+        self._decode_graph_buckets: dict[tuple[int, int, int, bool], _BreakableDecodeGraph] = {}
         self._in_graph_capture: bool = False
+        self._in_sparse_qsa_capture: bool = False
         for decl in manifest.weights:
             if decl.transform == "alias":
                 continue
@@ -1194,6 +1222,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
     def _relower_programs(self) -> None:
         self._hc_packed_weights.clear()
         self._gdn_packed_weights.clear()
+        self._moe_shared_packed_weights.clear()
         self._decode_graph_buckets.clear()
         self._programs = {
             prog.name: self._lower_program(prog) for prog in self.manifest.programs
@@ -1208,7 +1237,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         self._readout_heads = {h.name: h for h in self.manifest.readout_heads}
 
     def _refresh_hc_packed_weights(self) -> None:
-        """Refresh packed HC/GDN buffers in place after weight loads."""
+        """Refresh packed HC/GDN/MoE-shared buffers in place after weight loads."""
         with tensorplay.no_grad():
             for key, packed in self._hc_packed_weights.items():
                 w_down_name, w_inj_name = key.split("|", 1)
@@ -1224,6 +1253,16 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 q_rows = int(w_qkvz.shape[0])
                 packed[:q_rows].copy_(w_qkvz)
                 packed[q_rows:].copy_(w_ba)
+            for key, packed in self._moe_shared_packed_weights.items():
+                r_name, gu_name, sg_name = key.split("|", 2)
+                w_r = self._weight_map[r_name]
+                w_gu = self._weight_map[gu_name]
+                w_sg = self._weight_map[sg_name]
+                n0 = int(w_r.shape[0])
+                n1 = n0 + int(w_gu.shape[0])
+                packed[:n0].copy_(w_r)
+                packed[n0:n1].copy_(w_gu)
+                packed[n1:].copy_(w_sg)
 
     def enable_decode_cuda_graph(self, enabled: bool = True) -> None:
         """Enable or disable automatic Breakable CUDA Graph capture/replay on decode."""
@@ -2144,19 +2183,304 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             target_names=tuple(loaded_targets),
         )
 
+    def _try_fuse_hc_combine_mix(
+        self,
+        c0: ProgramCall,
+        c1: ProgramCall,
+        slot_index: dict[str, int],
+    ) -> _LaunchStep | None:
+        """Peephole fusion: ``hc_combine(s, b, inj) -> s`` + ``hc_mix(s) -> (m[, inj2])``."""
+        if (
+            not (self.kernel_policy.use_triton and self.device.type == "cuda")
+            or c0.op != "hc_combine"
+            or c1.op != "hc_mix"
+            or len(c0.outputs) != 1
+            or len(c1.inputs) != 1
+            or c0.outputs[0] != c1.inputs[0]
+        ):
+            return None
+        from megainfer.kernels.hyper_connection import (
+            hc_combine_and_norm_fused,
+            hc_gated_stream_mean,
+            hc_silu_up_gated_mean_fused,
+        )
+
+        attrs1 = c1.attr_dict()
+        hc_c = int(attrs1["hc_count"])
+        hc_eps = float(attrs1.get("eps", self.manifest.metadata.rms_norm_eps))
+        hc_off = bool(attrs1.get("offset", True))
+        bw = tuple(self._weight_map[n] for n in c1.weights)
+        w_norm, w_down, w_up = bw[0], bw[1], bw[2]
+        w_inject = bw[3] if len(bw) > 3 else None
+        inv_hc = 1.0 / float(hc_c)
+        linear_fn = self.kernel_bindings.core.linear
+        lowrank_dim = int(w_down.shape[0])
+        can_fuse_up = (
+            lowrank_dim > 0
+            and (lowrank_dim & (lowrank_dim - 1)) == 0
+            and lowrank_dim <= 512
+        )
+        in_slots = tuple(slot_index[n] for n in c0.inputs)
+        out_slots = (slot_index[c0.outputs[0]],) + tuple(slot_index[n] for n in c1.outputs)
+        if w_inject is not None:
+            pack_key = f"{c1.weights[1]}|{c1.weights[3]}"
+            w_di = self._hc_packed_weights.get(pack_key)
+            if w_di is None:
+                w_di = tensorplay.cat((w_down, w_inject), dim=0).contiguous()
+                self._hc_packed_weights[pack_key] = w_di
+
+            def _fused_hc_cm_inj(
+                batch: ExecutionBatch,
+                cache: PagedKVCache,
+                streams: tensorplay.Tensor,
+                block_out: tensorplay.Tensor,
+                prev_inj: tensorplay.Tensor,
+                _hc=hc_c,
+                _eps=hc_eps,
+                _off=hc_off,
+                _wn=w_norm,
+                _wdi=w_di,
+                _lr=lowrank_dim,
+                _wu=w_up,
+                _ihc=inv_hc,
+                _lf=linear_fn,
+                _cn=hc_combine_and_norm_fused,
+                _gm=hc_gated_stream_mean,
+                _fu=hc_silu_up_gated_mean_fused,
+                _cfu=can_fuse_up,
+            ) -> tuple[tensorplay.Tensor, tensorplay.Tensor, tensorplay.Tensor]:
+                new_streams, xn = _cn(streams, block_out, prev_inj, _wn, _eps, offset=_off)
+                di = _lf(xn, _wdi)
+                if _cfu and batch.all_decode:
+                    mixed = _fu(xn, di, _wu, hc=_hc, lowrank=_lr)
+                else:
+                    lo = F.silu(di[:, :_lr] * _ihc)
+                    gate = _lf(lo, _wu)
+                    mixed = _gm(xn, gate, _hc)
+                return new_streams, mixed, di[:, _lr:]
+
+            return _LaunchStep(fn=_fused_hc_cm_inj, in_slots=in_slots, out_slots=out_slots)
+
+        def _fused_hc_cm_noinj(
+            batch: ExecutionBatch,
+            cache: PagedKVCache,
+            streams: tensorplay.Tensor,
+            block_out: tensorplay.Tensor,
+            prev_inj: tensorplay.Tensor,
+            _hc=hc_c,
+            _eps=hc_eps,
+            _off=hc_off,
+            _wn=w_norm,
+            _wd=w_down,
+            _lr=lowrank_dim,
+            _wu=w_up,
+            _ihc=inv_hc,
+            _lf=linear_fn,
+            _cn=hc_combine_and_norm_fused,
+            _gm=hc_gated_stream_mean,
+            _fu=hc_silu_up_gated_mean_fused,
+            _cfu=can_fuse_up,
+        ) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
+            new_streams, xn = _cn(streams, block_out, prev_inj, _wn, _eps, offset=_off)
+            d_out = _lf(xn, _wd)
+            if _cfu and batch.all_decode:
+                mixed = _fu(xn, d_out, _wu, hc=_hc, lowrank=_lr)
+            else:
+                lo = F.silu(d_out * _ihc)
+                gate = _lf(lo, _wu)
+                mixed = _gm(xn, gate, _hc)
+            return new_streams, mixed
+
+        return _LaunchStep(fn=_fused_hc_cm_noinj, in_slots=in_slots, out_slots=out_slots)
+
+    def _try_fuse_fp8_moe_shared(
+        self,
+        calls: Sequence[ProgramCall],
+        idx: int,
+        slot_index: dict[str, int],
+    ) -> _LaunchStep | None:
+        """Peephole fusion: FP8 ``moe_ffn`` + gated ``shared_expert`` -> 1 packed GEMM + fused add."""
+        if not (self.kernel_policy.use_triton and self.device.type == "cuda"):
+            return None
+        if idx + 6 >= len(calls):
+            return None
+        c0, c1, c2, c3, c4, c5, c6 = calls[idx : idx + 7]
+        if (
+            c0.op != "moe_ffn"
+            or c1.op != "linear"
+            or c2.op != "silu_mul"
+            or c3.op != "linear"
+            or c4.op != "linear"
+            or c5.op != "sigmoid_mul"
+            or c6.op != "residual_add"
+        ):
+            return None
+        x_name = c0.inputs[0]
+        if c1.inputs != (x_name,) or c4.inputs != (x_name,):
+            return None
+        if (
+            len(c1.weights) != 1
+            or len(c3.weights) != 1
+            or len(c4.weights) != 1
+            or self._int4_linear_for(c1.weights[0]) is not None
+            or self._int4_linear_for(c3.weights[0]) is not None
+            or self._int4_linear_for(c4.weights[0]) is not None
+        ):
+            return None
+        if (
+            c2.inputs != c1.outputs
+            or c3.inputs != c2.outputs
+            or c5.inputs != (c4.outputs[0], c3.outputs[0])
+            or c6.inputs != (c0.outputs[0], c5.outputs[0])
+            or c6.outputs != c0.outputs
+            or float(c6.attr_dict().get("scale", 1.0)) != 1.0
+        ):
+            return None
+        attrs0 = c0.attr_dict()
+        if (
+            bool(attrs0.get("has_score_bias", False))
+            or bool(attrs0.get("has_router_bias", False))
+            or bool(attrs0.get("has_expert_bias", False))
+            or float(attrs0.get("swiglu_limit", 0.0)) != 0.0
+            or str(attrs0.get("scoring_func", "softmax")).lower() != "softmax"
+            or len(c0.weights) != 3
+        ):
+            return None
+        gu_fp8 = self._fp8_moe_weights.get(c0.weights[1])
+        dn_fp8 = self._fp8_moe_weights.get(c0.weights[2])
+        if gu_fp8 is None or dn_fp8 is None:
+            return None
+        dev_idx = (
+            int(self.device.index)
+            if self.device.index is not None and self.device.index >= 0
+            else int(tensorplay.cuda.current_device())
+        )
+        props = tensorplay.cuda.get_device_properties(dev_idx)
+        if (int(props.major), int(props.minor)) < (8, 9):
+            return None
+        do_tp_moe = self.tp_size > 1 and not bool(attrs0.get("defer_tp_reduce", False))
+        do_tp_sh = (
+            self.tp_size > 1
+            and _tp_shard_kind(c3.weights[0]) == "row_dim1"
+            and not bool(c3.attr_dict().get("defer_tp_reduce", False))
+        )
+        if do_tp_moe != do_tp_sh:
+            return None
+
+        from megainfer.kernels.hyper_connection import fused_sigmoid_mul_add
+        from megainfer.kernels.moe_grouped_fp8 import routed_moe_grouped_fp8
+
+        w_r = self._weight_map[c0.weights[0]]
+        w_sgu = self._weight_map[c1.weights[0]]
+        w_sdn = self._weight_map[c3.weights[0]]
+        w_sg = self._weight_map[c4.weights[0]]
+        if not (w_r.dtype == w_sgu.dtype == w_sg.dtype):
+            return None
+        pack_key = f"{c0.weights[0]}|{c1.weights[0]}|{c4.weights[0]}"
+        w_packed = self._moe_shared_packed_weights.get(pack_key)
+        if w_packed is None:
+            w_packed = tensorplay.cat((w_r, w_sgu, w_sg), dim=0).contiguous()
+            self._moe_shared_packed_weights[pack_key] = w_packed
+
+        n_r = int(w_r.shape[0])
+        n_sgu = int(w_sgu.shape[0])
+        n_sg = int(w_sg.shape[0])
+        top_k = int(attrs0["top_k"])
+        norm_topk = bool(attrs0.get("norm_topk_prob", False))
+        route_scale = float(attrs0.get("routed_scaling_factor", 1.0))
+        moe_kernels = self.kernel_bindings.moe
+        core = self.kernel_bindings.core
+        linear_fn = core.linear
+        silu_fn = core.silu_and_mul
+        reduce_fn = self._all_reduce
+
+        def _run_fused_fp8_moe_shared(
+            batch: ExecutionBatch,
+            cache: PagedKVCache,
+            x: tensorplay.Tensor,
+            _wp=w_packed,
+            _nr=n_r,
+            _nsgu=n_sgu,
+            _nsg=n_sg,
+            _wsdn=w_sdn,
+            _gu=gu_fp8,
+            _dn=dn_fp8,
+            _tk=top_k,
+            _nt=norm_topk,
+            _rs=route_scale,
+            _mk=moe_kernels,
+            _lf=linear_fn,
+            _sm=silu_fn,
+            _fp8=routed_moe_grouped_fp8,
+            _fsma=fused_sigmoid_mul_add,
+            _red=do_tp_moe,
+            _rf=reduce_fn,
+        ) -> tensorplay.Tensor:
+            proj = _lf(x, _wp)
+            router_logits, shared_gu, shared_gate = proj.split((_nr, _nsgu, _nsg), dim=-1)
+            if _tk == 1:
+                topk_weights, topk_ids = _mk.top1(router_logits, normalize=_nt)
+            else:
+                topk_weights, topk_ids = _mk.topk(router_logits, _tk, normalize=_nt)
+            moe_out = _fp8(
+                x,
+                _gu.weight,
+                _gu.scale_inv,
+                _dn.weight,
+                _dn.scale_inv,
+                topk_ids,
+                topk_weights,
+                expert_offset=_gu.expert_offset,
+            )
+            if _rs != 1.0:
+                moe_out = moe_out * _rs
+            shared_down = _lf(_sm(shared_gu), _wsdn)
+            out = _fsma(moe_out, shared_gate, shared_down)
+            if _red:
+                _rf(out)
+            return out
+
+        return _LaunchStep(
+            fn=_run_fused_fp8_moe_shared,
+            in_slots=(slot_index[x_name],),
+            out_slots=(slot_index[c6.outputs[0]],),
+        )
+
     def _lower_program(self, program: ProgramDecl) -> _LoweredProgram:
         slot_index = {
             buf.name: idx for idx, buf in enumerate(self.manifest.buffers)
         }
         steps_list: list[_LaunchStep] = []
         call_to_last_step: dict[int, int] = {}
-        for call_idx, call in enumerate(program.calls):
-            lowered = self._lower_call(call, slot_index)
+        calls = program.calls
+        call_idx = 0
+        while call_idx < len(calls):
+            fused_moe = self._try_fuse_fp8_moe_shared(calls, call_idx, slot_index)
+            if fused_moe is not None:
+                steps_list.append(fused_moe)
+                last_s = len(steps_list) - 1
+                for j in range(call_idx, call_idx + 7):
+                    call_to_last_step[j] = last_s
+                call_idx += 7
+                continue
+            if call_idx + 1 < len(calls):
+                fused_hc = self._try_fuse_hc_combine_mix(
+                    calls[call_idx], calls[call_idx + 1], slot_index
+                )
+                if fused_hc is not None:
+                    steps_list.append(fused_hc)
+                    last_s = len(steps_list) - 1
+                    call_to_last_step[call_idx] = last_s
+                    call_to_last_step[call_idx + 1] = last_s
+                    call_idx += 2
+                    continue
+            lowered = self._lower_call(calls[call_idx], slot_index)
             if isinstance(lowered, tuple):
                 steps_list.extend(lowered)
             else:
                 steps_list.append(lowered)
             call_to_last_step[call_idx] = len(steps_list) - 1
+            call_idx += 1
         steps = tuple(steps_list)
         hidden_slot = slot_index.get("hidden", -1)
         aux_tap_by_step: dict[int, tuple[int, ...]] = {}
@@ -3066,10 +3390,10 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 qsa_cache = self._qsa_k_cache.setdefault(layer_idx, {})
                 idx_k_w = idx_qk_w[idx_n_heads * idx_head_dim :]
                 use_triton_qsa = self.kernel_policy.use_triton and self.device.type == "cuda"
-                qsa_arena_cap = idx_budget + idx_ratio + 64
+                qsa_arena_cap = max(4096, idx_budget + idx_ratio + 64)
                 if use_triton_qsa and layer_idx not in self._qsa_k_arenas:
                     self._qsa_k_arenas[layer_idx] = tensorplay.zeros(
-                        (64, qsa_arena_cap, idx_kv_heads * idx_head_dim),
+                        (16, qsa_arena_cap, idx_kv_heads * idx_head_dim),
                         dtype=self.dtype,
                         device=self.device,
                     )
@@ -3139,8 +3463,11 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         and _qa is not None
                         and _qw is not None
                         and (
-                            _self._in_graph_capture
-                            or max(batch.context_lengths) + 1 <= _ib + _ir - 1
+                            (_self._in_graph_capture and not _self._in_sparse_qsa_capture)
+                            or (
+                                not _self._in_graph_capture
+                                and max(batch.context_lengths) + 1 <= _ib + _ir - 1
+                            )
                         )
                     ):
                         k_idx_raw = F.linear(normed, _ikw)
@@ -3159,6 +3486,107 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                             batch.page_size,
                         )
                         return out.reshape(query.shape[0], -1)
+
+                    # CUDA-Graph-safe GPU sparse QSA decode path (zero .item(), zero loops):
+                    # handles S > budget + ratio - 1 (e.g. S=2048..4096) inside Unbroken CUDA Graph!
+                    page_sz_qsa = int(k_cache.shape[1])
+                    cap_len = ((int(batch.block_tables.shape[1]) * page_sz_qsa + _ir - 1) // _ir) * _ir
+                    if (
+                        batch.all_decode
+                        and _qa is not None
+                        and _qw is not None
+                        and cap_len <= int(_qa.shape[1])
+                        and (
+                            _self._in_sparse_qsa_capture
+                            or max(batch.context_lengths) + 1 > _ib + _ir - 1
+                        )
+                    ):
+                        b_sz = int(query.shape[0])
+                        n_blks = cap_len // _ir
+                        qk_idx = F.linear(normed, _iqkw)
+                        q_idx_raw, k_idx_raw = qk_idx.split(
+                            (_inh * _ihd, _ikvh * _ihd), dim=-1
+                        )
+                        slots_t = (
+                            batch.gdn_state_indices[:, 0]
+                            if batch.gdn_state_indices is not None
+                            else batch.block_tables[:, 0]
+                        )
+                        _qw(k_idx_raw, slots_t, batch.positions, batch.token_active, _qa)
+                        k_all = _qa.index_select(0, slots_t.long())[:, :cap_len, :].float()
+                        seq_lens = batch.sequence_lengths.to(tensorplay.int64).unsqueeze(1)
+                        pos_grid = tensorplay.arange(cap_len, device=query.device).unsqueeze(0)
+                        valid_pos = (pos_grid < seq_lens).unsqueeze(-1).float()
+                        k_blk = (k_all * valid_pos).view(b_sz, n_blks, _ir, _ihd).mean(dim=2)
+                        eff_ikn = _iknw.float() + 1.0 if _ioff else _iknw.float()
+                        eff_iqn = _iqnw.float() + 1.0 if _ioff else _iqnw.float()
+                        k_blk = (
+                            k_blk
+                            * tensorplay.rsqrt(k_blk.square().mean(dim=-1, keepdim=True) + _ie)
+                            * eff_ikn
+                        )
+                        blk_pos = tensorplay.arange(n_blks, device=query.device) * _ir
+                        if idx_rot_half > 0:
+                            cos_b = rotary.cos.index_select(0, blk_pos.long())[:, :idx_rot_half].unsqueeze(0)
+                            sin_b = rotary.sin.index_select(0, blk_pos.long())[:, :idx_rot_half].unsqueeze(0)
+                            k1, k2 = k_blk[..., :idx_rot_half], k_blk[..., idx_rot_half : 2 * idx_rot_half]
+                            k_rot = tensorplay.cat((k1 * cos_b - k2 * sin_b, k2 * cos_b + k1 * sin_b), dim=-1)
+                            if 2 * idx_rot_half < _ihd:
+                                k_blk = tensorplay.cat((k_rot, k_blk[..., 2 * idx_rot_half :]), dim=-1)
+                            else:
+                                k_blk = k_rot
+                        q_i = q_idx_raw.view(b_sz, _inh, _ihd).float()
+                        q_i = (
+                            q_i
+                            * tensorplay.rsqrt(q_i.square().mean(dim=-1, keepdim=True) + _ie)
+                            * eff_iqn
+                        )
+                        q_i = _apply_idx_rope(q_i, batch.positions)
+                        blk_scores = F.relu(tensorplay.einsum("bhd,bnd->bhn", q_i, k_blk)).sum(dim=1)
+                        blk_valid = blk_pos.unsqueeze(0) < seq_lens
+                        blk_scores = tensorplay.where(
+                            blk_valid, blk_scores, tensorplay.full_like(blk_scores, -1e9)
+                        )
+                        n_keep_blks = min(n_blks, (_ib + _ir - 1) // _ir)
+                        _, top_blks = tensorplay.topk(blk_scores, n_keep_blks, dim=-1)
+                        tok_pos = (
+                            top_blks.unsqueeze(-1) * _ir
+                            + tensorplay.arange(_ir, device=query.device)
+                        ).reshape(b_sz, -1)
+                        tok_valid = tok_pos < seq_lens
+                        safe_pos = tensorplay.where(
+                            tok_valid, tok_pos, tensorplay.zeros_like(tok_pos)
+                        )
+                        log_pages = safe_pos // page_sz_qsa
+                        page_offs = safe_pos % page_sz_qsa
+                        phys_pages = batch.block_tables.to(tensorplay.int64).gather(1, log_pages)
+                        phys_slots = (phys_pages * page_sz_qsa + page_offs).reshape(-1)
+                        num_kv_h = int(k_cache.shape[2])
+                        hd_kv = int(k_cache.shape[3])
+                        num_q_h = int(query.shape[1])
+                        k_sel = (
+                            k_cache.reshape(-1, num_kv_h, hd_kv)
+                            .index_select(0, phys_slots)
+                            .view(b_sz, -1, num_kv_h, hd_kv)
+                        )
+                        v_sel = (
+                            v_cache.reshape(-1, num_kv_h, hd_kv)
+                            .index_select(0, phys_slots)
+                            .view(b_sz, -1, num_kv_h, hd_kv)
+                        )
+                        reps = num_q_h // num_kv_h
+                        if reps > 1:
+                            k_sel = k_sel.repeat_interleave(reps, dim=2)
+                            v_sel = v_sel.repeat_interleave(reps, dim=2)
+                        q_4d = query.unsqueeze(2)
+                        attn_s = F.scaled_dot_product_attention(
+                            q_4d,
+                            k_sel.transpose(1, 2),
+                            v_sel.transpose(1, 2),
+                            attn_mask=tok_valid.view(b_sz, 1, 1, -1),
+                            scale=_sc,
+                        )
+                        return attn_s.reshape(b_sz, -1)
 
                     max_total = max(
                         (ctx_l + q_l for q_l, ctx_l in zip(batch.query_lengths, batch.context_lengths)),
@@ -4732,6 +5160,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         self,
         batch: ExecutionBatch,
         cache: PagedKVCache,
+        *,
+        sparse_qsa: bool = False,
     ) -> _BreakableDecodeGraph:
         """Capture ``_decode_program`` into 1+ CUDA Graphs split only at host breaks."""
         program = self._decode_program
@@ -4801,6 +5231,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         slots[idx] = val
 
         self._in_graph_capture = True
+        self._in_sparse_qsa_capture = bool(sparse_qsa)
         try:
             # 2 eager warmup passes on capture_stream so Triton JIT & NCCL comms settle.
             with tensorplay.cuda.stream(capture_stream), tensorplay.inference_mode():
@@ -4856,6 +5287,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             current_stream.wait_stream(capture_stream)
         finally:
             self._in_graph_capture = False
+            self._in_sparse_qsa_capture = False
 
         return _BreakableDecodeGraph(
             batch_size=bs,
@@ -4875,25 +5307,51 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         self,
         batch: ExecutionBatch,
         cache: PagedKVCache,
+        *,
+        sparse_qsa: bool = False,
     ) -> tensorplay.Tensor:
         bs = int(batch.input_ids.shape[0])
         max_blocks = int(batch.block_tables.shape[1])
-        key = (bs, max_blocks, id(cache))
+        key = (bs, max_blocks, id(cache), bool(sparse_qsa))
         bucket = self._decode_graph_buckets.get(key)
         if bucket is None:
-            bucket = self._capture_breakable_decode_graph(batch, cache)
+            bucket = self._capture_breakable_decode_graph(
+                batch, cache, sparse_qsa=sparse_qsa
+            )
             self._decode_graph_buckets[key] = bucket
 
         with tensorplay.inference_mode():
             sb = bucket.static_batch
-            sb.input_ids.copy_(batch.input_ids)
-            sb.positions.copy_(batch.positions)
-            sb.slot_mapping.copy_(batch.slot_mapping)
-            sb.block_tables.copy_(batch.block_tables)
-            sb.sequence_lengths.copy_(batch.sequence_lengths)
-            sb.token_active.copy_(batch.token_active)
-            if sb.gdn_state_indices is not None and batch.gdn_state_indices is not None:
-                sb.gdn_state_indices.copy_(batch.gdn_state_indices)
+            if self.kernel_policy.use_triton and self.device.type == "cuda":
+                from megainfer.kernels.decode_relay import relay_decode_batch
+
+                relay_decode_batch(
+                    batch.input_ids,
+                    batch.positions,
+                    batch.slot_mapping,
+                    batch.block_tables,
+                    batch.sequence_lengths,
+                    batch.token_active,
+                    sb.input_ids,
+                    sb.positions,
+                    sb.slot_mapping,
+                    sb.block_tables,
+                    sb.sequence_lengths,
+                    sb.token_active,
+                    batch.gdn_state_indices,
+                    None,
+                    sb.gdn_state_indices,
+                    None,
+                )
+            else:
+                sb.input_ids.copy_(batch.input_ids)
+                sb.positions.copy_(batch.positions)
+                sb.slot_mapping.copy_(batch.slot_mapping)
+                sb.block_tables.copy_(batch.block_tables)
+                sb.sequence_lengths.copy_(batch.sequence_lengths)
+                sb.token_active.copy_(batch.token_active)
+                if sb.gdn_state_indices is not None and batch.gdn_state_indices is not None:
+                    sb.gdn_state_indices.copy_(batch.gdn_state_indices)
 
             # Run hoisted root-input host lookups (e.g., CPU PLE) before Graph 0
             # so the entire model executes as ONE unbroken GPU CUDA Graph!
@@ -5126,15 +5584,19 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             and self.manifest.metadata.is_causal
             and not program.aux_tap_by_step
             and self._mtp_hidden_buffer is None
-            and (
-                self.manifest.metadata.indexer_budget <= 0
-                or max(batch.context_lengths, default=0) + 1
-                <= self.manifest.metadata.indexer_budget
-                + max(1, self.manifest.metadata.indexer_compress_ratio)
-                - 1
-            )
         ):
-            return self._run_breakable_decode_graph(batch, cache)
+            idx_b = self.manifest.metadata.indexer_budget
+            idx_r = max(1, self.manifest.metadata.indexer_compress_ratio)
+            max_seq = max(batch.context_lengths, default=0) + 1
+            is_sparse_qsa = idx_b > 0 and max_seq > (idx_b + idx_r - 1)
+            qsa_cap = max(4096, idx_b + idx_r + 64)
+            if not is_sparse_qsa or (
+                int(batch.block_tables.shape[1]) * batch.page_size <= qsa_cap
+                and int(batch.input_ids.shape[0]) <= 16
+            ):
+                return self._run_breakable_decode_graph(
+                    batch, cache, sparse_qsa=is_sparse_qsa
+                )
         slots: list[Any] = [None] * program.num_slots
         slots[program.input_slot] = batch.input_ids
         if not program.aux_tap_by_step:

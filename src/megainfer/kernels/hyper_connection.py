@@ -389,7 +389,145 @@ def hc_silu_up_gated_mean_fused(
     return out
 
 
+@triton.jit
+def _hc_combine_and_norm_kernel(
+    streams_ptr,
+    block_out_ptr,
+    inject_ptr,
+    w_norm_ptr,
+    out_streams_ptr,
+    out_xn_ptr,
+    hc: tl.constexpr,
+    H: tl.constexpr,
+    INV_HC: tl.constexpr,
+    eps: tl.constexpr,
+    OFFSET: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Fused ``hc_combine`` + next ``hc_grouped_rms_norm`` in a single pass.
+
+    Eliminates one full read+write of ``[B, hc, H]`` streams and 80 kernel
+    launches per token on 40-layer HC models.
+    """
+    row = tl.program_id(0)  # t * hc + c
+    t = row // hc
+    c = row % hc
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+    inj = tl.load(inject_ptr + row).to(tl.float32)
+    inj_w = 2.0 * tl.sigmoid(inj * INV_HC)
+    s = tl.load(streams_ptr + row * H + offs, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(block_out_ptr + t * H + offs, mask=mask, other=0.0).to(tl.float32)
+    combined = s + b * inj_w
+    tl.store(
+        out_streams_ptr + row * H + offs,
+        combined.to(out_streams_ptr.dtype.element_ty),
+        mask=mask,
+    )
+    w = tl.load(w_norm_ptr + c * H + offs, mask=mask, other=0.0).to(tl.float32)
+    if OFFSET:
+        w = w + 1.0
+    # Match BF16 round-trip semantics of separate hc_combine -> hc_grouped_rms_norm
+    c_rt = combined.to(out_streams_ptr.dtype.element_ty).to(tl.float32)
+    inv_rms = tl.rsqrt(tl.sum(c_rt * c_rt, axis=0) / H + eps)
+    xn = c_rt * inv_rms * w
+    tl.store(
+        out_xn_ptr + row * H + offs,
+        xn.to(out_xn_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def hc_combine_and_norm_fused(
+    streams: tensorplay.Tensor,
+    block_out: tensorplay.Tensor,
+    inject: tensorplay.Tensor,
+    w_norm: tensorplay.Tensor,
+    eps: float,
+    *,
+    offset: bool = True,
+) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
+    """Fused ``hc_combine`` + ``hc_grouped_rms_norm`` returning ``(new_streams, xn)``."""
+    t_len, hc, h_dim = int(streams.shape[0]), int(streams.shape[1]), int(streams.shape[2])
+    s_c = streams.contiguous()
+    b_c = block_out.contiguous()
+    i_c = inject.contiguous()
+    w_c = w_norm.contiguous()
+    out_streams = tensorplay.empty_like(s_c)
+    out_xn = tensorplay.empty((t_len, hc * h_dim), dtype=s_c.dtype, device=s_c.device)
+    block_h = triton.next_power_of_2(h_dim)
+    _hc_combine_and_norm_kernel[(t_len * hc,)](
+        s_c,
+        b_c,
+        i_c,
+        w_c,
+        out_streams,
+        out_xn,
+        hc=hc,
+        H=h_dim,
+        INV_HC=1.0 / float(hc),
+        eps=eps,
+        OFFSET=offset,
+        BLOCK_H=block_h,
+        num_warps=4 if block_h <= 1024 else 8,
+    )
+    return out_streams, out_xn
+
+
+@triton.jit
+def _fused_sigmoid_mul_add_kernel(
+    base_ptr,
+    gate_ptr,
+    x_ptr,
+    out_ptr,
+    H: tl.constexpr,
+    GATE_SCALAR: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Fused ``base + sigmoid(gate) * x`` in one pass."""
+    t = tl.program_id(0)
+    hb = tl.program_id(1)
+    offs = hb * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = offs < H
+    b = tl.load(base_ptr + t * H + offs, mask=mask, other=0.0).to(tl.float32)
+    xv = tl.load(x_ptr + t * H + offs, mask=mask, other=0.0).to(tl.float32)
+    if GATE_SCALAR:
+        g = tl.load(gate_ptr + t).to(tl.float32)
+    else:
+        g = tl.load(gate_ptr + t * H + offs, mask=mask, other=0.0).to(tl.float32)
+    y = b + tl.sigmoid(g) * xv
+    tl.store(out_ptr + t * H + offs, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def fused_sigmoid_mul_add(
+    base: tensorplay.Tensor,
+    gate: tensorplay.Tensor,
+    x: tensorplay.Tensor,
+) -> tensorplay.Tensor:
+    """Compute ``base + sigmoid(gate) * x`` in a single Triton kernel."""
+    t_len, h_dim = int(base.shape[0]), int(base.shape[1])
+    b_c = base.contiguous()
+    g_c = gate.contiguous()
+    x_c = x.contiguous()
+    out = tensorplay.empty_like(b_c)
+    gate_scalar = int(g_c.shape[-1]) == 1
+    block_h = min(512, triton.next_power_of_2(h_dim))
+    _fused_sigmoid_mul_add_kernel[(t_len, triton.cdiv(h_dim, block_h))](
+        b_c,
+        g_c,
+        x_c,
+        out,
+        H=h_dim,
+        GATE_SCALAR=gate_scalar,
+        BLOCK_H=block_h,
+        num_warps=4,
+    )
+    return out
+
+
 __all__ = [
+    "fused_sigmoid_mul_add",
+    "hc_combine_and_norm_fused",
     "hc_combine_fused",
     "hc_gated_stream_mean",
     "hc_grouped_rms_norm",

@@ -280,7 +280,12 @@ def packed_recurrent_decode(
         device=mixed_qkv.device,
     )
     block_k = triton.next_power_of_2(key_dim)
-    block_v = 32 if value_dim >= 32 else triton.next_power_of_2(value_dim)
+    # Use BV=16 on small-batch decode (B<=4) to double SM occupancy on wide GPUs
+    # (128 CTAs vs 64 CTAs on 170-SM Blackwell) and halve per-CTA register pressure.
+    if batch <= 4 and value_dim >= 16:
+        block_v = 16
+    else:
+        block_v = 32 if value_dim >= 32 else triton.next_power_of_2(value_dim)
     _packed_recurrent_decode_kernel[
         (triton.cdiv(value_dim, block_v), batch * value_heads)
     ](
@@ -401,7 +406,7 @@ def gated_rms_norm(
         eps=eps,
         BLOCK=block,
         USE_SIGMOID=use_sigmoid,
-        num_warps=4,
+        num_warps=2 if block <= 128 else 4,
     )
     return output
 
