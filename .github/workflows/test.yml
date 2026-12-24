@@ -49,20 +49,15 @@ jobs:
           python -m pip install --upgrade pip
           spec="$TENSORPLAY_SPEC"
           if [ -z "$spec" ]; then
-            spec="$(python - <<'EOF'
-          import os, re, urllib.request
-          index = os.environ["PIP_EXTRA_INDEX_URL"].rstrip("/") + "/tensorplay/"
-          try:
-              html = urllib.request.urlopen(index, timeout=30).read().decode("utf-8", "ignore")
-              vers = sorted(set(re.findall(r"tensorplay-(1\.\d+\.0\.dev\d+)\+cpu-cp312-cp312-manylinux", html.replace("%2B", "+"))))
-              print(f"tensorplay=={vers[-1]}+cpu" if vers else "tensorplay==1.3.0")
-          except Exception:
-              print("tensorplay==1.3.0")
-          EOF
-          )"
+            spec="$(curl -fsSL "${PIP_EXTRA_INDEX_URL%/}/tensorplay/" 2>/dev/null | python -c 'import re,sys; html=sys.stdin.read().replace("%2B","+"); vers=sorted(set(re.findall(r"tensorplay-(1\.\d+\.0\.dev\d+)\+cpu-cp312-cp312-manylinux", html))); print(f"tensorplay=={vers[-1]}+cpu" if vers else "")' || true)"
           fi
-          echo "Installing TensorPlay spec: $spec"
-          python -m pip install --pre "$spec"
+          if [ -n "$spec" ]; then
+            echo "Installing TensorPlay spec: $spec"
+            python -m pip install --pre "$spec"
+          else
+            echo "Installing TensorPlay fallback: tensorplay==1.3.0 (PyPI CPU)"
+            env -u PIP_EXTRA_INDEX_URL python -m pip install "tensorplay==1.3.0"
+          fi
           python -m pip install -e ./tensorplay-observability
           python -m pip install -e "./megainfer[test]"
       - name: pytest
