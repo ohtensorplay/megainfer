@@ -35,7 +35,7 @@
 
 ## About MegaInfer
 
-MegaInfer is the LLM inference and serving engine of the **[TensorPlay](https://github.com/bluemoon-o2/TensorPlay) ecosystem**, targeting mainstream models such as Qwen3 / Qwen3.5 and designed for low-latency, high-throughput online serving.
+MegaInfer is the LLM inference and serving engine of the **[TensorPlay](https://github.com/bluemoon-o2/TensorPlay) ecosystem**, built around a Manifest-First, Day-0 architecture for Qwen4-style next-gen models and mainstream open checkpoints, with low-latency, high-throughput online serving.
 
 If [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) provides the low-level foundation for tensors, operators, and kernels, then MegaInfer is the **inference and serving layer** built on top of it — applying TensorPlay's tensor runtime and kernel system to LLM inference, with a complete set of model capabilities, scheduling strategies, and serving protocols.
 
@@ -79,14 +79,14 @@ MegaInfer's compute kernels and weight loading are all built on TensorPlay — f
 - **Custom operators**: fused RMSNorm, paged attention, grouped tensor-core MoE, and persistent routing, hand-optimized on TensorPlay.
 - **CUDA Graph**: bucket capture/replay during decode to eliminate kernel launch overhead.
 - **Multi-LoRA**: vLLM-style per-request adapters on dense generic causal LMs, with a BGMV batched-GEMV kernel, dynamic registration, and a fixed slot budget ([docs/design/lora.md](docs/design/lora.md)).
-- **Kern-style Manifest packaging & offline evidence locks**: pure-stdlib SSOT search contracts in `megainfer.contracts.search` (`SearchSpaceSpec`, `VerificationGate`, `HardwareTarget`, plus `EvidenceLedger` / `OptimizationEvidenceLock` from `tensorplay-observability`), offline black-box kernel verification and SHA-256 pinning via `megainfer.manifest.search_lock`, and CLI subcommands `python -m megainfer.pack pin-kernel` / `verify-lock` — keeping production cold-start and request hot paths 100% deterministic with zero online search.
 - **Optional Stax prefill lowering**: `--compile-backend stax` probes SwiGLU dense-MLP prefill regions at exact token buckets, sharing one artifact across equal-shaped layers and admitting a bucket only when native lowering, numerics, shape, speed and CUDA Graph capture all pass under startup and device-memory budgets; attention projections and vision-tower MLPs are opt-in via `--compile-regions`. On the current TensorPlay build Stax is break-even against the fused hand-written kernels, so the default gate rejects every region and decode keeps the hand-written kernels (see [`docs/design/compile-backend.md`](docs/design/compile-backend.md)).
 
-### Broad Model Support
-- Covers **Qwen3 / Qwen3.5** (Dense / MoE), **Gemma 4** (text / MoE / MTP / multimodal, native), **Qwen3-VL**, Llama, Mistral, Mixtral, Qwen2, Yi, DeepSeek, Phi3, InternLM, Granite, ERNIE, **MiniCPM4 / MiniCPM5**, **LFM3**, and more (`docs/models/gemma4.md`).
-- Native support for **Qwen2.5-Omni** multimodal Thinker and the **Inkling-2** recurrent architecture.
-- **Next-gen Embodied AI SSOT & dual-system runtime**: GPU-free contracts in `megainfer.contracts.embodied` (`VLAGeometry`, `WorldModelGeometry`, `LocomotionPolicyGeometry`, SHA-256 locked `EmbodimentNormStats`, `RUAToolProfile`, `TypedRobotJobSpec`), pure-TensorPlay differentiable modules (`ActionFlowExpert` with Real-Time Chunking pseudoinverse guidance, `UniversalVLAModel`, `UniversalWorldModel`, `AsymmetricActorCritic`), and `DualSystemPolicyRuntime` with `MGEM` binary framing plus staleness and safety-epoch guards.
-- **Next-gen CUA 2.0 (Computer-Use Agent) SSOT & session runtime**: GPU-free contracts in `megainfer.contracts.cua` (`ScreenGeometry`, SHA-256 locked `CoordinateSpaceSpec` unifying `normalized_1000` / `smart_resized_pixels` / `native_pixels`, hybrid GUI+API/code `CUAAction`, multi-dialect `parse_cua_actions` for UI-TARS / Anthropic / OpenAI / `cua-bench`, fail-closed `CUASafetyPolicy`, and `CUADeploymentParityBundle`), plus `megainfer.runtime.cua` (`VisualContextWindow` with sliding screenshot budget & SHA-256 frame deduplication, `CUARuntimeSession`, and `MGCU` binary framing).
+### Day-0 Model Support (Manifest-First)
+- **Checkpoint-driven Day-0 compiler**: compiles Hugging Face / ModelScope `config.json` plus safetensors weight headers into a verified `manifest.json`. The path covers 80%+ mainstream open-source LLM and VLM text backbones without a hardcoded `model_type` whitelist.
+- **Config-driven next-generation primitives**: Hyper-Connections multi-stream residuals, PLE / Engram per-layer n-gram embeddings with CPU-offloaded FP8 shards, QSA block-pooled sparse attention (indexer, partial RoPE, QK-Norm, interleaved Q-gate), GatedDeltaNet with sigmoid output gate, and native FP8 128×128 block-quantized MoE with EP/TP sharding — including TP=1 vs TP=2 numerical parity on a never-registered `model_type`.
+- **Beyond text**: Day-0 multimodal processors for image / video / audio / Omni inputs, diffusion and Avatar runtimes, block-diffusion speculative drafts (DSpark, DFlash / DFlash-2), MTP / EAGLE draft predictors, and W4A16 INT4 (AWQ / compressed-tensors) plus Marlin dense and SwiGLU / GeGLU MoE kernels.
+- **Embodied AI & CUA 2.0**: dual-system embodied runtime with VLA, world-model and locomotion policy contracts; CUA session runtime with visual context window, multi-dialect action parsing, fail-closed safety policy, and deployment parity checks.
+- **Verification first**: manifests and digests are verified at cold start; unsupported hardware, dtypes or shapes fall back before execution, and the request hot path performs zero online search.
 
 ### Complete Serving Protocols
 - **OpenAI Chat Completions**: ready-to-use streaming inference endpoint.
@@ -198,78 +198,29 @@ Set `"stream": true` to receive Server-Sent Events. Model and runtime informatio
 
 ## 📊 Performance
 
-### Native MegaInfer vs. official vLLM 0.25
+### Qwen4-35B-A3B kernels on 2× RTX 5090
 
-Test configuration:
+Measured on 2026-12-24 on 2× NVIDIA RTX 5090 (Blackwell, 32 GiB each, PCIe) using the exact Qwen4-35B-A3B config: 40 layers (30× GatedDeltaNet 16K/32V + 10× QSA GQA 16Q/2KV, head_dim 256), 256 experts top-8, hidden 2048, BF16. Baseline: PyTorch 2.6 on the same hardware.
 
-- Hardware: 1 × RTX 3090 (BF16)
-- Model: OXR-1.0 (vision-language)
-- Input: fixed image + prompt
-- Baseline: official vLLM 0.25
-- Workload: decode throughput and end-to-end latency across output lengths 16 / 32 / 64 / 128; time to first token; aggregate throughput across 1 / 2 / 4 / 8 concurrent requests
+**256-expert top-8 MoE latency (ms)**
 
-![OXR-1.0 serving: native MegaInfer vs official vLLM 0.25](docs/benchmarks/oxr_vllm_comparison.png)
+| Batch tokens (T) | MegaInfer | PyTorch | Speedup |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.1209 | 0.6837 | 5.66× |
+| 16 | 0.4517 | 4.2914 | 9.50× |
+| 128 | 1.0377 | 10.0358 | **9.67×** |
+| 1024 | 1.5638 | 10.2262 | 6.54× |
 
-Full configuration: [`docs/benchmarks/oxr_vllm_comparison.pdf`](docs/benchmarks/oxr_vllm_comparison.pdf).
+**Other Qwen4 kernels and projected decode**
 
-### MegaInfer vs. llama.cpp — same GPU, same GGUF, same launch flags
+| Kernel / metric | Result |
+| --- | --- |
+| GatedDeltaNet decode (16K/32V) | B=1 0.0762 ms · B=16 0.0753 ms · B=64 0.2253 ms |
+| GatedDeltaNet prefill (16K/32V) | S=512 0.7747 ms · S=2048 2.9966 ms |
+| QSA GQA SDPA (16Q/2KV, hd=256), MegaInfer / PyTorch | S=512 0.0457 / 0.0430 ms · S=2048 0.2514 / 0.2480 ms · S=8192 2.7743 / 2.7713 ms |
+| Projected 40-layer core decode | B=1 7.62 ms · 131.2 tok/s; B=16 21.53 ms · 743.3 tok/s |
 
-One interleaved session on a single RTX 3090: llama.cpp is measured once before
-and once after MegaInfer so clock drift is bracketed, and every point is the median
-of 5 measured trials on a warmed clock. Same 484-token prompt, 96 greedy output
-tokens, `--parallel 4` / `--max-num-seqs 4`.
-
-![MegaInfer vs llama.cpp on one RTX 3090](docs/benchmarks/llamacpp_comparison.png)
-
-**Throughput — tok/s (higher is better)**
-
-| scenario | c=1 | c=2 | c=4 |
-| --- | --- | --- | --- |
-| cold start (no cache) | 45.1 → **53.1** (+17.8%) | 67.4 → **70.1** (+4.0%) | 85.9 → **95.2** (+10.9%) |
-| shared prefix (cached) | 52.9 → **59.6** (+12.6%) | 83.3 → **88.3** (+6.0%) | 119.7 → **134.4** (+12.3%) |
-
-**Latency — seconds (lower is better)**
-
-| metric | scenario | c=1 | c=2 | c=4 |
-| --- | --- | --- | --- | --- |
-| TTFT, median | cold | 0.479 → **0.325** (−32%) | 0.875 → **0.684** (−22%) | 1.668 → **1.321** (−21%) |
-| TTFT, median | shared prefix | 0.171 → **0.125** (−27%) | 0.261 → **0.157** (−40%) | 0.412 → **0.340** (−18%) |
-| E2E, p95 | cold | 2.13 → **1.81** (−15%) | 2.86 → **2.76** (−4%) | 4.56 → **4.05** (−11%) |
-| E2E, p95 | shared prefix | 1.82 → **1.62** (−11%) | 2.41 → **2.34** (−3%) | 3.31 → **2.88** (−13%) |
-
-All 18 points favour MegaInfer. The narrowest is cold c=2: both prompts are 484
-tokens, so the 512-token step budget admits one prompt per prefill step and the
-two prefills cannot be co-scheduled — llama.cpp is in the same position, and the
-remaining gap is per-step overhead rather than caching.
-
-![Prefix-hit path](docs/benchmarks/llamacpp_prefix_hit.png)
-
-On a purely cached prompt (warm request is 4 tokens, not a 484-token prefill) the
-server sustains 60.7 / 88.6 / 134.6 tok/s at c = 1 / 2 / 4 with TTFT p95 of
-0.108 / 0.234 / 0.353 s, reusing 100% of the available pages.
-
-<details>
-<summary><b>Test setup &amp; notes</b></summary>
-
-- Model: Inkling-2-Mini (int4 MoE, 128 experts, top-8, 24 layers × 2 passes) on
-  1 × RTX 3090. llama.cpp: `-c 4096 --parallel 4 --flash-attn on`, greedy
-  (`temperature 0`, `ignore_eos`). MegaInfer: `--dtype bfloat16 --max-model-len 4096
-  --max-cache-tokens 4096 --max-num-seqs 4 --max-num-batched-tokens 512
-  --prefill-chunk-size 512 --mixed-prefill-chunk-size 512 --cuda-graph-batches 1,2,4
-  --replica-mode process`. Cold MegaInfer points come from a server started with
-  `--no-prefix-cache`, never from a cache-capable server that happens to miss.
-- Prompt reuse is measured, not assumed: llama.cpp reports 96.9% of prompt tokens
-  cached (`timings.cache_n`); MegaInfer reports 95.9% (464/484) from its engine
-  counters — the 1-point difference is page granularity, since MegaInfer publishes
-  only complete 16-token pages while llama.cpp can reuse a partial final page.
-- Greedy output is token-identical between a full prefill and a cache hit: the
-  restored short-convolution state reproduces the same tokens (`parity
-  miss==hit`), not merely a similar distribution.
-- Numbers are one measured session on one GPU; they describe these flags and this
-  workload, not a universal claim. The chart is rendered directly from the run's
-  JSON artifacts, and the harness is kept alongside them.
-
-</details>
+The MoE and QSA rows compare MegaInfer against PyTorch 2.6 on the same GPUs; the 40-layer decode row is a projection for the core decode path, not an end-to-end server benchmark. Raw records and reproduction scripts are kept in the Mega Qwen4 benchmark set (2× RTX 5090, 2026-12-24).
 
 ---
 

@@ -1,4 +1,4 @@
-"""CLI to compile and verify Kern-style self-contained MegaInfer model packages.
+"""CLI to compile and verify self-contained MegaInfer model packages.
 
 Examples::
 
@@ -27,7 +27,7 @@ from megainfer.manifest import (
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Build and verify Kern-style MegaInfer model packages."
+        description="Build and verify self-contained MegaInfer model packages."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
