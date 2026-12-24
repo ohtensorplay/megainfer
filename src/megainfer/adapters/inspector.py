@@ -6,9 +6,8 @@ no PyTorch, no ``transformers``, and no tensor allocation) to report:
 * whether MegaInfer natively supports a checkpoint today;
 * its resolved :class:`~megainfer.contracts.model.ModelSpec` geometry, TP degrees,
   LoRA eligibility, KV footprint, and weight-key coverage;
-* for unsupported ``model_type`` checkpoints, whether the checkpoint fits the
-  declarative :mod:`megainfer.contracts.families` generic path (emitting a ready
-  1-line ``GenericFamilySpec`` candidate) or requires a custom adapter.
+* for incomplete or unsupported checkpoints, whether providing ``.safetensors``
+  shards or running ``megainfer pack`` enables Day-0 Manifest compilation.
 """
 
 from __future__ import annotations
@@ -21,10 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from megainfer.adapters.registry import load_model_spec
-from megainfer.contracts.families import (
-    GENERIC_ADAPTER_MODEL_TYPES,
-    infer_generic_model_type,
-)
+from megainfer.contracts.geometry import unwrap_text_config
 from megainfer.contracts.model import (
     AttentionKind,
     FeedForwardKind,
@@ -418,8 +414,9 @@ def inspect_checkpoint(model_path: str | Path) -> CheckpointInspection:
             onboarding_hint=None,
         )
 
-    model_type = infer_generic_model_type(payload)
-    architectures = payload.get("architectures", ())
+    unwrapped = unwrap_text_config(payload)
+    model_type = str(payload.get("model_type") or unwrapped.get("model_type") or "")
+    architectures = payload.get("architectures") or unwrapped.get("architectures") or ()
     architecture = (
         str(architectures[0])
         if isinstance(architectures, (list, tuple)) and architectures
@@ -467,10 +464,7 @@ def inspect_checkpoint(model_path: str | Path) -> CheckpointInspection:
     is_generic_dense = (
         is_dense_full_text
         and quant_format is None
-        and (
-            spec.model_type in GENERIC_ADAPTER_MODEL_TYPES
-            or has_standard_dense_layout
-        )
+        and (weights is None or has_standard_dense_layout)
     )
     weight_audit: WeightAudit | None = None
     if is_generic_dense and weights is not None:
@@ -567,14 +561,11 @@ def _classify_unsupported(
         and (weight_audit is None or weight_audit.complete)
     )
     if is_candidate:
-        arch = architecture or f"{model_type.title()}ForCausalLM"
-        qkv_bias_arg = ", qkv_bias=True" if "qkv_bias" in features else ""
         hint = (
-            "Matches GenericCausalLM layout. Add 1 declarative entry to "
-            "src/megainfer/contracts/families.py:\n"
-            f'    GenericFamilySpec({model_type!r}, {arch!r}{qkv_bias_arg})'
+            "Provide .safetensors shards or run `megainfer pack` for Day-0 "
+            "Manifest compilation and header verification."
         )
-        status = "generic_candidate"
+        status = "day0_candidate"
     else:
         reasons = sorted(blocking)
         if quant_format is not None:

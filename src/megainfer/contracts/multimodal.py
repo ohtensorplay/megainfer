@@ -18,12 +18,13 @@ Auto-discovers Vision and Audio encoder + projector geometry from HuggingFace
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from megainfer.contracts.geometry import read_safetensors_shapes
+from megainfer.contracts.geometry import read_safetensors_shapes, unwrap_text_config
 
 _VISION_PREFIX_CANDIDATES: tuple[str, ...] = (
     "vision_tower.vision_model.",
@@ -84,6 +85,7 @@ class VisionTowerGeometry:
     image_size: int
     text_hidden_size: int
     num_channels: int = 3
+    temporal_patch_size: int = 1
     spatial_merge_size: int = 1
     layer_norm_eps: float = 1e-6
     norm_type: str = "layer_norm"  # "layer_norm" | "rms_norm"
@@ -132,6 +134,7 @@ class VisionTowerGeometry:
             self.image_size,
             self.text_hidden_size,
             self.num_channels,
+            self.temporal_patch_size,
             self.spatial_merge_size,
         ) <= 0:
             raise MultimodalConfigError("vision tower dimensions must be positive")
@@ -226,7 +229,17 @@ class VisionTowerGeometry:
             or (hidden * 4 if hidden else 0)
         )
         patch = int(raw.get("patch_size") or 14)
-        image_size = int(raw.get("image_size") or (patch * 16))
+        temporal_patch = max(1, int(raw.get("temporal_patch_size") or 1))
+        raw_image_size = int(raw.get("image_size") or 0)
+        if raw_image_size > 0:
+            image_size = raw_image_size
+        else:
+            n_pos = int(raw.get("num_position_embeddings") or 0)
+            g_pos = int(round(math.sqrt(n_pos))) if n_pos > 0 else 0
+            if g_pos > 0 and g_pos * g_pos == n_pos:
+                image_size = g_pos * patch
+            else:
+                image_size = patch * 16
         channels = int(raw.get("num_channels") or raw.get("in_channels") or 3)
         merge = int(
             raw.get("spatial_merge_size")
@@ -281,6 +294,7 @@ class VisionTowerGeometry:
             image_size=image_size,
             text_hidden_size=text_hidden_size,
             num_channels=channels,
+            temporal_patch_size=temporal_patch,
             spatial_merge_size=max(1, merge),
             layer_norm_eps=eps,
             norm_type=norm_type,
@@ -465,16 +479,15 @@ class MultimodalGeometry:
         if not isinstance(raw, dict):
             return None
 
-        text_cfg = raw.get("text_config")
-        if not isinstance(text_cfg, dict):
-            text_cfg = raw
+        container = _unwrap_multimodal_container(raw)
+        text_cfg = unwrap_text_config(container)
         if text_hidden_size is None:
             text_hidden_size = int(text_cfg.get("hidden_size") or 0)
         if text_hidden_size <= 0:
             return None
 
-        vision_raw = raw.get("vision_config")
-        audio_raw = raw.get("audio_config")
+        vision_raw = container.get("vision_config")
+        audio_raw = container.get("audio_config")
         if not isinstance(vision_raw, dict) and not isinstance(audio_raw, dict):
             return None
 
@@ -485,7 +498,7 @@ class MultimodalGeometry:
             vision_raw.get("hidden_size") or vision_raw.get("embed_dim")
         ):
             vision = VisionTowerGeometry.from_dict(
-                vision_raw, text_hidden_size=text_hidden_size, parent=raw
+                vision_raw, text_hidden_size=text_hidden_size, parent=container
             )
             if shapes:
                 vision = _refine_vision_with_headers(vision, shapes)
@@ -495,7 +508,7 @@ class MultimodalGeometry:
             audio_raw.get("d_model") or audio_raw.get("hidden_size")
         ):
             audio = AudioTowerGeometry.from_dict(
-                audio_raw, text_hidden_size=text_hidden_size, parent=raw
+                audio_raw, text_hidden_size=text_hidden_size, parent=container
             )
             if shapes:
                 audio = _refine_audio_with_headers(audio, shapes)
@@ -504,11 +517,17 @@ class MultimodalGeometry:
             return None
 
         def _opt_int(*keys: str) -> int | None:
-            for k in keys:
-                val = raw.get(k)
-                if isinstance(val, int) and val >= 0:
-                    return val
+            for src in (container, raw):
+                for k in keys:
+                    val = src.get(k)
+                    if isinstance(val, int) and val >= 0:
+                        return val
             return None
+
+        rope_params = text_cfg.get("rope_parameters") or text_cfg.get("rope_scaling") or {}
+        uses_mrope = bool(
+            isinstance(rope_params, Mapping) and rope_params.get("mrope_section")
+        )
 
         return cls(
             vision=vision,
@@ -516,18 +535,59 @@ class MultimodalGeometry:
             image_token_id=_opt_int("image_token_id", "image_token_index"),
             video_token_id=_opt_int("video_token_id", "video_token_index"),
             audio_token_id=_opt_int("audio_token_id", "audio_token_index"),
-            uses_mrope=False,
+            uses_mrope=uses_mrope,
         )
+
+
+def _unwrap_multimodal_container(
+    raw: Mapping[str, Any], *, _depth: int = 0
+) -> Mapping[str, Any]:
+    """Recursively unwrap wrapper configs (e.g. ``backbone_config``) holding vision/audio configs."""
+
+    if (
+        isinstance(raw.get("vision_config"), Mapping)
+        or isinstance(raw.get("audio_config"), Mapping)
+        or _depth >= 6
+    ):
+        return raw
+    for key in ("backbone_config", "backbone", "thinker_config", "model_config"):
+        sub = raw.get(key)
+        if isinstance(sub, Mapping):
+            found = _unwrap_multimodal_container(sub, _depth=_depth + 1)
+            if isinstance(found.get("vision_config"), Mapping) or isinstance(
+                found.get("audio_config"), Mapping
+            ):
+                return found
+    return raw
 
 
 def _detect_prefix(
     shapes: Mapping[str, tuple[int, ...]],
     candidates: tuple[str, ...],
     default: str,
+    *,
+    anchor_tokens: tuple[str, ...] = (),
 ) -> str:
     for prefix in candidates:
         if any(k.startswith(prefix) for k in shapes):
             return prefix
+    if anchor_tokens:
+        matches: list[str] = []
+        for tok in anchor_tokens:
+            for key in shapes:
+                if key.startswith(tok):
+                    matches.append(tok)
+                    break
+                dot_tok = f".{tok}"
+                idx = key.find(dot_tok)
+                if idx != -1:
+                    matches.append(key[: idx + len(dot_tok)])
+                    break
+            if matches:
+                break
+        if matches:
+            matches.sort(key=lambda p: (len(p), p))
+            return matches[0]
     return default
 
 
@@ -535,31 +595,97 @@ def _refine_vision_with_headers(
     vision: VisionTowerGeometry,
     shapes: Mapping[str, tuple[int, ...]],
 ) -> VisionTowerGeometry:
-    vp = _detect_prefix(shapes, _VISION_PREFIX_CANDIDATES, vision.vision_prefix)
-    pp = _detect_prefix(shapes, _VISION_PROJ_CANDIDATES, vision.projector_prefix)
+    vp = _detect_prefix(
+        shapes,
+        _VISION_PREFIX_CANDIDATES,
+        vision.vision_prefix,
+        anchor_tokens=(
+            "vision_tower.vision_model.",
+            "vision_tower.",
+            "vision_model.",
+            "visual.",
+            "vision_encoder.",
+        ),
+    )
+    pp = _detect_prefix(
+        shapes,
+        _VISION_PROJ_CANDIDATES,
+        vision.projector_prefix,
+        anchor_tokens=(
+            "visual.merger.",
+            "multi_modal_projector.",
+            "mm_projector.",
+            "vision_projector.",
+            "embed_vision.",
+        ),
+    )
 
     has_cls = vision.has_class_token or any(
         f"{vp}{k}" in shapes
         for k in ("embeddings.class_embedding", "class_embedding", "cls_token")
     )
     has_post_ln = any(
-        f"{vp}{k}" in shapes
+        k in shapes
         for k in (
-            "post_layernorm.weight",
-            "post_ln.weight",
-            "ln_post.weight",
-            "layernorm.weight",
+            f"{vp}post_layernorm.weight",
+            f"{vp}post_ln.weight",
+            f"{vp}ln_post.weight",
+            f"{vp}layernorm.weight",
+            f"{pp}norm.weight",
         )
     )
     mlp_gated = vision.mlp_gated or any(
         k.startswith(vp) and (".mlp.gate_proj.weight" in k or ".mlp.gate_up_proj.weight" in k)
         for k in shapes
     )
+    # Refine 5D Conv3d / 4D Conv2d patch_embed and pos_embed geometry from headers.
+    temporal_patch = vision.temporal_patch_size
+    num_channels = vision.num_channels
+    patch_size = vision.patch_size
+    image_size = vision.image_size
+    for pk in (
+        f"{vp}patch_embed.proj.weight",
+        f"{vp}embeddings.patch_embedding.weight",
+        f"{vp}patch_embedding.weight",
+    ):
+        if pk in shapes:
+            pshape = shapes[pk]
+            if len(pshape) == 5:
+                # Conv3d [D, C, T_p, P, P]
+                num_channels = int(pshape[1])
+                temporal_patch = int(pshape[2])
+                patch_size = int(pshape[3])
+            elif len(pshape) == 4:
+                # Conv2d [D, C, P, P]
+                num_channels = int(pshape[1])
+                patch_size = int(pshape[2])
+            break
+    for pos_k in (
+        f"{vp}pos_embed.weight",
+        f"{vp}embeddings.position_embedding.weight",
+        f"{vp}position_embedding.weight",
+        f"{vp}pos_embed",
+    ):
+        if pos_k in shapes and len(shapes[pos_k]) == 2:
+            n_pos = int(shapes[pos_k][0]) - (1 if has_cls else 0)
+            g_pos = int(round(math.sqrt(n_pos))) if n_pos > 0 else 0
+            if (
+                g_pos > 0
+                and g_pos * g_pos == n_pos
+                and (g_pos % max(1, vision.spatial_merge_size) == 0)
+            ):
+                image_size = g_pos * patch_size
+            break
+
     # Detect linear vs 2-layer MLP projector from projector keys.
     proj_type = vision.projector_type
     proj_hidden = vision.projector_hidden_size
     if f"{pp}linear_1.weight" in shapes and f"{pp}linear_2.weight" in shapes:
         proj_hidden = int(shapes[f"{pp}linear_1.weight"][0])
+        if proj_type == "linear":
+            proj_type = "mlp_gelu"
+    elif f"{pp}linear_fc1.weight" in shapes and f"{pp}linear_fc2.weight" in shapes:
+        proj_hidden = int(shapes[f"{pp}linear_fc1.weight"][0])
         if proj_type == "linear":
             proj_type = "mlp_gelu"
     elif f"{pp}0.weight" in shapes and f"{pp}2.weight" in shapes:
@@ -576,6 +702,10 @@ def _refine_vision_with_headers(
 
     return replace(
         vision,
+        num_channels=num_channels,
+        temporal_patch_size=temporal_patch,
+        patch_size=patch_size,
+        image_size=image_size,
         vision_prefix=vp,
         projector_prefix=pp,
         has_class_token=has_cls,
@@ -590,8 +720,26 @@ def _refine_audio_with_headers(
     audio: AudioTowerGeometry,
     shapes: Mapping[str, tuple[int, ...]],
 ) -> AudioTowerGeometry:
-    ap = _detect_prefix(shapes, _AUDIO_PREFIX_CANDIDATES, audio.audio_prefix)
-    pp = _detect_prefix(shapes, _AUDIO_PROJ_CANDIDATES, audio.projector_prefix)
+    ap = _detect_prefix(
+        shapes,
+        _AUDIO_PREFIX_CANDIDATES,
+        audio.audio_prefix,
+        anchor_tokens=(
+            "audio_tower.",
+            "audio_encoder.",
+            "audio_model.",
+        ),
+    )
+    pp = _detect_prefix(
+        shapes,
+        _AUDIO_PROJ_CANDIDATES,
+        audio.projector_prefix,
+        anchor_tokens=(
+            "multi_modal_audio_projector.",
+            "audio_projector.",
+            "embed_audio.",
+        ),
+    )
 
     proj_type = audio.projector_type
     proj_hidden = audio.projector_hidden_size

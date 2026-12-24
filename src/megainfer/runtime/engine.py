@@ -17,7 +17,6 @@ import triton
 
 from megainfer.adapters import load_model_spec
 from megainfer.contracts.lora import (
-    GENERIC_LORA_MODEL_TYPES,
     LoRAConfig,
     LoRARequest,
 )
@@ -1118,7 +1117,8 @@ class Engine:
             except Exception as exc:
                 raise EngineError(f"evidence lock verification failed: {exc}") from exc
         self._traits: ModelRuntimeTraits = resolve_model_traits(
-            self.model_spec.model_type
+            self.model_spec.model_type,
+            model_spec=self.model_spec,
         )
         self._full_attention_layers = tuple(
             layer.index

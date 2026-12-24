@@ -12,7 +12,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from megainfer.contracts.geometry import CausalLMGeometry, GeometryError
+from megainfer.contracts.geometry import (
+    CausalLMGeometry,
+    GeometryError,
+    unwrap_text_config,
+)
 from megainfer.contracts.model import (
     AttentionKind,
     FeedForwardKind,
@@ -35,13 +39,21 @@ from megainfer.manifest.verify import manifest_to_model_spec, verify_manifest_pa
 
 def _supported_tp_degrees(geom: CausalLMGeometry) -> tuple[int, ...]:
     degrees: list[int] = [1]
-    if geom.is_mla or "linear_attention" in geom.layer_types:
+    if geom.is_mla:
         return tuple(degrees)
+    has_gdn = "linear_attention" in geom.layer_types and geom.linear_num_value_heads > 0
     for tp in (2, 4, 8):
         if (
             geom.num_attention_heads % tp == 0
             and geom.num_key_value_heads % tp == 0
             and geom.intermediate_size % tp == 0
+            and (
+                not has_gdn
+                or (
+                    geom.linear_num_key_heads % tp == 0
+                    and geom.linear_num_value_heads % tp == 0
+                )
+            )
             and (
                 geom.num_experts == 0
                 or geom.moe_intermediate_size == 0
@@ -218,16 +230,13 @@ def geometry_to_model_spec(
 def model_spec_from_config(payload: Mapping[str, Any]) -> ModelSpec:
     """Build a :class:`ModelSpec` purely from a HuggingFace ``config.json`` dict."""
 
-    text_cfg = (
-        payload["text_config"]
-        if isinstance(payload.get("text_config"), Mapping)
-        else payload
-    )
-    normalized = dict(text_cfg)
-    if "model_type" in payload and "model_type" not in text_cfg:
-        normalized["model_type"] = payload["model_type"]
-    if "model_type" in payload and str(payload["model_type"]) == "inkling2_loop":
-        normalized["model_type"] = "inkling2_loop"
+    normalized = unwrap_text_config(payload)
+    outer_mt = payload.get("model_type")
+    inner_mt = normalized.get("model_type")
+    if isinstance(outer_mt, str) and outer_mt and (
+        not inner_mt or str(inner_mt) == f"{outer_mt}_text"
+    ):
+        normalized["model_type"] = outer_mt
     if "max_position_embeddings" not in normalized and "model_max_length" in normalized:
         normalized["max_position_embeddings"] = normalized["model_max_length"]
     if "sliding_window" not in normalized and "sliding_window_size" in normalized:
@@ -244,7 +253,7 @@ def model_spec_from_config(payload: Mapping[str, Any]) -> ModelSpec:
         geom = CausalLMGeometry.from_hf_config(normalized)
     except GeometryError as exc:
         raise ModelContractError(str(exc)) from exc
-    archs = payload.get("architectures")
+    archs = payload.get("architectures") or normalized.get("architectures")
     arch = (
         str(archs[0])
         if isinstance(archs, list) and archs and isinstance(archs[0], str)
@@ -261,36 +270,6 @@ def model_spec_from_config(payload: Mapping[str, Any]) -> ModelSpec:
             is_varloop=bool(raw_loop.get("is_varloop", False)),
         )
     return geometry_to_model_spec(geom, architecture=arch, loop_spec=loop_spec)
-
-
-def _is_known_config_only_family(payload: Mapping[str, Any]) -> bool:
-    from megainfer.contracts.families import (
-        GENERIC_CONFIG_MODEL_TYPES,
-        infer_generic_model_type,
-    )
-
-    mtype = str(payload.get("model_type") or infer_generic_model_type(payload) or "").lower()
-    if mtype in GENERIC_CONFIG_MODEL_TYPES or mtype in {
-        "qwen3",
-        "qwen3_moe",
-        "qwen3_5",
-        "qwen3_5_moe",
-        "qwen3_vl",
-        "qwen3_vl_moe",
-        "qwen2_5_omni",
-        "gemma4",
-        "gemma4_unified",
-        "gemma4_text",
-        "deepseek_v2",
-        "deepseek_v3",
-        "gpt_oss",
-        "llama4",
-        "llama4_text",
-        "inkling2",
-        "inkling2_loop",
-    }:
-        return True
-    return False
 
 
 def load_model_spec(model_path: str | Path) -> ModelSpec:
@@ -317,11 +296,6 @@ def load_model_spec(model_path: str | Path) -> ModelSpec:
         raise ModelContractError(f"invalid JSON model config: {config_path}") from exc
     if not isinstance(payload, dict):
         raise ModelContractError("model config must be a JSON object")
-    if not _is_known_config_only_family(payload):
-        raise ModelContractError(
-            f"unverified config-only model_type={payload.get('model_type')!r} "
-            "(provide .safetensors for Day-0 manifest compilation)"
-        )
     return model_spec_from_config(payload)
 
 

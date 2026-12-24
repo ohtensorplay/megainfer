@@ -20,14 +20,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from megainfer.contracts.families import (
-    GENERIC_FAMILIES,
-    GENERIC_QKV_BIAS_MODEL_TYPES,
-    infer_generic_model_type,
-)
-
 _GEMMA_FAMILY_TYPES = frozenset({"gemma", "gemma2", "gemma3", "gemma3_text"})
 _GELU_ACTS = frozenset({"gelu", "gelu_pytorch_tanh", "gelu_new", "gelu_fast"})
+_ARCHITECTURE_TO_MODEL_TYPE: dict[str, str] = {
+    "MiniCPMForCausalLM": "minicpm",
+}
+_DEFAULT_QKV_BIAS_TYPES = frozenset({"qwen2", "qwen2_moe", "seed_oss"})
+_DEFAULT_1M_ROPE_TYPES = frozenset({"qwen3", "qwen3_moe", "seed_oss"})
+_DEFAULT_TIED_TYPES = frozenset({"minicpm"})
 _MAX_HEADER_BYTES = 128 * 1024 * 1024
 _CANDIDATE_PREFIXES = (
     "model.",
@@ -1038,9 +1038,17 @@ class CausalLMGeometry:
         if payload.get("use_bidirectional_attention") is True:
             is_causal = False
 
-        inferred = infer_generic_model_type(payload)
-        model_type = inferred or str(payload.get("model_type") or "causal_lm")
-        family = GENERIC_FAMILIES.get(model_type)
+        raw_mt = payload.get("model_type")
+        if isinstance(raw_mt, str) and raw_mt:
+            model_type = raw_mt
+        else:
+            archs = payload.get("architectures", ())
+            inferred = (
+                _ARCHITECTURE_TO_MODEL_TYPE.get(str(archs[0]), "")
+                if isinstance(archs, (list, tuple)) and archs
+                else ""
+            )
+            model_type = inferred or "causal_lm"
 
         hidden_size = positive_int(
             payload, "hidden_size", default=int(payload.get("n_embd") or 0) or None
@@ -1176,7 +1184,7 @@ class CausalLMGeometry:
             or 1.0
         )
 
-        default_qkv_bias = model_type in GENERIC_QKV_BIAS_MODEL_TYPES
+        default_qkv_bias = model_type in _DEFAULT_QKV_BIAS_TYPES
         qkv_bias = bool(
             payload.get(
                 "attention_bias",
@@ -1186,13 +1194,11 @@ class CausalLMGeometry:
         o_proj_bias = bool(payload.get("o_proj_bias", payload.get("o_bias", False)))
         tie_word = (
             True
-            if (family is not None and family.force_tie_word_embeddings)
+            if model_type in _DEFAULT_TIED_TYPES
             else bool(payload.get("tie_word_embeddings", False))
         )
         default_theta = (
-            family.default_rope_theta
-            if family is not None
-            else (1_000_000.0 if model_type in {"qwen3", "qwen3_moe"} else 10_000.0)
+            1_000_000.0 if model_type in _DEFAULT_1M_ROPE_TYPES else 10_000.0
         )
         rope_param_theta = _extract_rope_theta(payload)
         rope_theta = float(

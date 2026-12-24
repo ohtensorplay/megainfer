@@ -113,8 +113,24 @@ def verify_manifest(
             )
 
     # 3. Verify every program's static dataflow (defined-before-use, valid refs).
-    if "prefill" not in program_names or "decode" not in program_names:
-        raise ManifestError("manifest must declare both 'prefill' and 'decode' programs")
+    if manifest.metadata.execution_mode == "causal_lm" and manifest.metadata.is_causal:
+        if "prefill" not in program_names or "decode" not in program_names:
+            raise ManifestError(
+                "manifest must declare both 'prefill' and 'decode' programs"
+            )
+    else:
+        if not (program_names & {"encode", "prefill", "forward"}):
+            raise ManifestError(
+                "non-causal / readout manifest must declare at least one of "
+                "'encode', 'prefill', or 'forward' programs"
+            )
+
+    _unique_names((h.name for h in manifest.readout_heads), "readout_head")
+    for head in manifest.readout_heads:
+        if head.program not in program_names:
+            raise ManifestError(
+                f"readout head {head.name!r} references unknown program {head.program!r}"
+            )
 
     for program in manifest.programs:
         defined: set[str] = set(program.inputs)
@@ -296,7 +312,8 @@ def manifest_to_model_spec(manifest: ModelPackageManifest) -> ModelSpec:
         )
     layers = tuple(layers_list)
     state_list: list[StateComponentSpec] = []
-    if full_indices:
+    has_kv_state = any(s.name == "kv_cache" for s in manifest.states)
+    if full_indices and has_kv_state:
         state_list.append(
             StateComponentSpec(
                 kind=StateKind.PAGED_KV,

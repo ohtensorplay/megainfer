@@ -101,10 +101,6 @@ from megainfer.contracts.physics import (
     PhysicsVerificationBundle,
     PhysicsWorldModelGeometry,
 )
-from megainfer.contracts.qwen4 import (
-    Qwen4ConfigError,
-    Qwen4TextConfig,
-)
 from megainfer.contracts.request import (
     EngineEvent,
     InferenceRequest,
@@ -205,8 +201,6 @@ __all__ = [
     "PhysicsVerificationBundle",
     "PhysicsWorldModelGeometry",
     "ProprioSpec",
-    "Qwen4ConfigError",
-    "Qwen4TextConfig",
     "RUAToolProfile",
     "RequestState",
     "RequestStateMachine",

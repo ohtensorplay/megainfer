@@ -64,15 +64,25 @@ def _image_to_patches(image: Image.Image, config: VisionTowerGeometry) -> tp.Ten
     size = config.image_size
     patch = config.patch_size
     grid = size // patch
+    t_patch = max(1, config.temporal_patch_size)
     resized = image.convert("RGB").resize((size, size), resample=Image.Resampling.BICUBIC)
     arr = np.asarray(resized, dtype=np.float32) / 255.0
     mean = np.asarray(config.image_mean, dtype=np.float32).reshape(1, 1, 3)
     std = np.asarray(config.image_std, dtype=np.float32).reshape(1, 1, 3)
     arr = (arr - mean) / std
-    # [H, W, 3] -> [3, H, W] -> [grid_h, grid_w, 3, P, P] -> [grid_h*grid_w, 3*P*P]
+    # [H, W, 3] -> [3, H, W] -> [grid_h*grid_w, 3 * t_patch * P * P]
     chw = np.transpose(arr, (2, 0, 1))
-    patches = chw.reshape(3, grid, patch, grid, patch).transpose(1, 3, 0, 2, 4)
-    patches = np.ascontiguousarray(patches.reshape(grid * grid, 3 * patch * patch))
+    if t_patch > 1:
+        cthw = np.repeat(chw[:, None, :, :], t_patch, axis=1)
+        patches = cthw.reshape(3, t_patch, grid, patch, grid, patch).transpose(
+            2, 4, 0, 1, 3, 5
+        )
+        patches = np.ascontiguousarray(
+            patches.reshape(grid * grid, 3 * t_patch * patch * patch)
+        )
+    else:
+        patches = chw.reshape(3, grid, patch, grid, patch).transpose(1, 3, 0, 2, 4)
+        patches = np.ascontiguousarray(patches.reshape(grid * grid, 3 * patch * patch))
     return tp.from_numpy(patches)
 
 
