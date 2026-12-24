@@ -30,14 +30,14 @@ jobs:
       # not applicable here.
       MEGAINFER_SKIP_SO_FRESHNESS: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: megainfer
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: ohtensorplay/tensorplay-observability
           path: tensorplay-observability
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: ohtensorplay/megatrain
           path: megatrain
@@ -78,10 +78,10 @@ jobs:
       run:
         working-directory: megainfer
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: megainfer
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: ohtensorplay/tensorplay-observability
           path: tensorplay-observability
