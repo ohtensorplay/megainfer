@@ -23,7 +23,7 @@ def _causal_conv_update_kernel(
     offsets = channel_block * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < channels
     state_index = tl.load(state_indices_ptr + sequence).to(tl.int64)
-    active = tl.load(active_ptr + sequence)
+    active = tl.load(active_ptr + sequence).to(tl.int1)
     x = tl.load(
         x_ptr + sequence * x_row_stride + offsets,
         mask=mask & active,
@@ -153,7 +153,7 @@ def _packed_recurrent_decode_kernel(
     sequence = sequence_head // value_heads
     value_head = sequence_head % value_heads
     key_head = value_head // (value_heads // key_heads)
-    active = tl.load(active_ptr + sequence)
+    active = tl.load(active_ptr + sequence).to(tl.int1)
     state_index = tl.load(state_indices_ptr + sequence).to(tl.int64)
 
     key_offsets = tl.arange(0, BK)
