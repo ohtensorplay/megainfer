@@ -32,7 +32,6 @@ from typing import Any
 import tensorplay
 
 from megainfer.contracts.lora import (
-    GENERIC_LORA_MODEL_TYPES,
     LoRAAdapterSpec,
     LoRAConfig,
     LoRALayerWeights,
@@ -281,10 +280,10 @@ class LoRAManager:
             else None
         )
         model_type = str(getattr(model.config, "model_type", ""))
-        if explicit_geometry is None and model_type not in GENERIC_LORA_MODEL_TYPES:
+        if explicit_geometry is None and getattr(getattr(model, "model", None), "layers", None) is None:
             raise LoRAValidationError(
                 f"LoRA is not supported for model_type {model_type!r}; "
-                "the generic causal LM family or a dense manifest package is required"
+                "a dense manifest package exposing lora_target_geometry() is required"
             )
         with self._lock:
             max_rank = self.config.max_lora_rank

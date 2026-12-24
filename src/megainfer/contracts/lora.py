@@ -17,8 +17,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from megainfer.contracts.families import GENERIC_LORA_SUPPORTED_MODEL_TYPES
-
 
 class LoRAContractError(ValueError):
     """Raised when a LoRA request or PEFT adapter config violates the contract."""
@@ -83,11 +81,6 @@ LORA_TARGET_SLICES: dict[str, int] = {
     "gate_up_proj": 2,
     "down_proj": 1,
 }
-
-# Dense generic-causal-LM families whose packed QKV/gate-up geometry is known
-# to the LoRA bank binder.  MoE-only families are excluded: expert LoRA needs a
-# grouped kernel and is not part of this release.
-GENERIC_LORA_MODEL_TYPES: frozenset[str] = GENERIC_LORA_SUPPORTED_MODEL_TYPES
 
 _ALLOWED_RANKS = frozenset({1, 2, 4, 8, 16, 32, 64, 128, 256})
 _LORA_NAME_RE = re.compile(
@@ -373,7 +366,6 @@ def resolve_lora_targets(spec: LoRAAdapterSpec) -> tuple[str, ...]:
 
 
 __all__ = [
-    "GENERIC_LORA_MODEL_TYPES",
     "LORA_ERROR_STATUS",
     "LORA_PACKED_TARGETS",
     "LORA_TARGET_MODULES",

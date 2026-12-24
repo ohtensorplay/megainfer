@@ -6,7 +6,7 @@ import json
 
 import tensorplay as tp
 
-from megainfer.contracts.lora import GENERIC_LORA_MODEL_TYPES, LoRAAdapterSpec
+from megainfer.contracts.lora import LoRAAdapterSpec
 from megainfer.loading.lora import load_lora_adapter
 from megainfer.runtime.lora import LoRABank, LoRAState
 
@@ -86,5 +86,20 @@ def test_multilayer_state_applies_per_layer_bank(tmp_path) -> None:
     assert float((out1 - out0).abs().sum()) > 0
 
 
-def test_minicpm_is_a_supported_lora_family() -> None:
-    assert "minicpm" in GENERIC_LORA_MODEL_TYPES
+def test_lora_eligibility_is_topology_driven_with_zero_whitelist() -> None:
+    from megainfer.adapters.registry import model_spec_from_config
+    from megainfer.models.traits import resolve_model_traits
+
+    spec = model_spec_from_config(
+        {
+            "model_type": "unseen_dense_lora_v9",
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 128,
+        }
+    )
+    assert resolve_model_traits("unseen_dense_lora_v9", model_spec=spec).supports_text_lora is True

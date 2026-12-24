@@ -27,7 +27,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from megainfer.contracts.families import get_generic_family
 from megainfer.contracts.geometry import (
     CausalLMGeometry,
     GeometryError,
@@ -314,14 +313,11 @@ def compile_hf_config_to_manifest(
         raise ManifestError(str(exc)) from exc
     effective_is_causal = geom.is_causal if is_causal is None else bool(is_causal)
 
-    family = get_generic_family(geom.model_type)
     architectures = config.get("architectures") or unwrapped.get("architectures") or ()
     if isinstance(architectures, (list, tuple)) and architectures:
         architecture = str(architectures[0])
-    elif family is not None:
-        architecture = family.architecture
     else:
-        architecture = f"{geom.model_type.title()}ForCausalLM"
+        architecture = f"{geom.model_type.title().replace('_', '')}ForCausalLM"
 
     prefix = geom.weight_prefix
     container = geom.layer_container

@@ -1,15 +1,13 @@
 # Copyright 2026 TensorPlay Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Next-generation model loading entrypoints (pure declarative ManifestModel + BERT embeddings)."""
+"""Pure next-generation model loading entrypoints (declarative ManifestModel only)."""
 
 from __future__ import annotations
 
 import importlib
 
 _LAZY_EXPORTS: dict[str, str] = {
-    "BertEmbeddingConfig": ".bert_embedding",
     "NativeModelError": ".registry",
-    "load_bert_embedding_model": ".bert_embedding",
     "load_native_model": ".registry",
 }
 

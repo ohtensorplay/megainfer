@@ -11,8 +11,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from megainfer.contracts.lora import GENERIC_LORA_MODEL_TYPES
-
 
 @dataclass(frozen=True, slots=True)
 class ModelRuntimeTraits:
@@ -67,10 +65,7 @@ def resolve_model_traits(
             weight_include_prefixes=_OMNI_PREFIXES if is_omni_thinker else (),
             supports_omni_audio_output=is_omni_thinker,
             speculative_graph_kind="hybrid" if has_gdn else "non_hybrid",
-            supports_text_lora=(
-                (not has_moe and not has_gdn)
-                or model_type in GENERIC_LORA_MODEL_TYPES
-            ),
+            supports_text_lora=(not has_moe and not has_gdn),
         )
 
     if is_omni_thinker:
@@ -78,8 +73,6 @@ def resolve_model_traits(
             weight_include_prefixes=_OMNI_PREFIXES,
             supports_omni_audio_output=True,
         )
-    if model_type in GENERIC_LORA_MODEL_TYPES:
-        return ModelRuntimeTraits(supports_text_lora=True)
     return ModelRuntimeTraits()
 
 

@@ -277,7 +277,12 @@ class UniversalVisionTower(nn.Module):
         self.config = config
         self.device = tp.device(device)
         self.dtype = dtype
-        patch_dim = config.num_channels * config.patch_size * config.patch_size
+        patch_dim = (
+            config.num_channels
+            * config.temporal_patch_size
+            * config.patch_size
+            * config.patch_size
+        )
         self.patch_embedding = nn.Linear(
             patch_dim, config.hidden_size, bias=True, device=self.device, dtype=dtype
         )
@@ -599,8 +604,8 @@ class UniversalVisionTower(nn.Module):
             for k in keys:
                 if k in tensors:
                     src = tensors[k]
-                    if reshape_patch and src.ndim == 4:
-                        # Conv2d [D, C, P, P] -> Linear [D, C*P*P] (matching CHW patchify)
+                    if reshape_patch and src.ndim in (4, 5):
+                        # Conv2d [D, C, P, P] or Conv3d [D, C, T_p, P, P] -> Linear [D, C*(T_p)*P*P]
                         src = src.reshape(int(src.shape[0]), -1)
                     elif src.ndim == dst.ndim + 1 and src.shape[0] == 1:
                         src = src.squeeze(0)
@@ -645,6 +650,7 @@ class UniversalVisionTower(nn.Module):
             self.position_embedding.weight,
             f"{vp}embeddings.position_embedding.weight",
             f"{vp}position_embedding.weight",
+            f"{vp}pos_embed.weight",
             f"{vp}pos_embed",
         )
         for i, layer in enumerate(self.layers):
@@ -664,6 +670,7 @@ class UniversalVisionTower(nn.Module):
                 f"{vp}ln_post.weight",
                 f"{vp}layernorm.weight",
                 f"{vp}norm.weight",
+                f"{pp}norm.weight",
             )
             if getattr(self.post_layernorm, "bias", None) is not None:
                 if not _copy(
@@ -673,6 +680,7 @@ class UniversalVisionTower(nn.Module):
                     f"{vp}ln_post.bias",
                     f"{vp}layernorm.bias",
                     f"{vp}norm.bias",
+                    f"{pp}norm.bias",
                 ):
                     with tp.no_grad():
                         self.post_layernorm.bias.zero_()
@@ -998,14 +1006,34 @@ def _load_encoder_block(
                     block.mlp.fc2.bias.zero_()
     else:
         assert block.mlp.fc1 is not None
-        _copy(block.mlp.fc1.weight, f"{lp}mlp.fc1.weight", f"{lp}fc1.weight")
+        _copy(
+            block.mlp.fc1.weight,
+            f"{lp}mlp.fc1.weight",
+            f"{lp}mlp.linear_fc1.weight",
+            f"{lp}fc1.weight",
+        )
         if block.mlp.fc1.bias is not None:
-            if not _copy(block.mlp.fc1.bias, f"{lp}mlp.fc1.bias", f"{lp}fc1.bias"):
+            if not _copy(
+                block.mlp.fc1.bias,
+                f"{lp}mlp.fc1.bias",
+                f"{lp}mlp.linear_fc1.bias",
+                f"{lp}fc1.bias",
+            ):
                 with tp.no_grad():
                     block.mlp.fc1.bias.zero_()
-        _copy(block.mlp.fc2.weight, f"{lp}mlp.fc2.weight", f"{lp}fc2.weight")
+        _copy(
+            block.mlp.fc2.weight,
+            f"{lp}mlp.fc2.weight",
+            f"{lp}mlp.linear_fc2.weight",
+            f"{lp}fc2.weight",
+        )
         if block.mlp.fc2.bias is not None:
-            if not _copy(block.mlp.fc2.bias, f"{lp}mlp.fc2.bias", f"{lp}fc2.bias"):
+            if not _copy(
+                block.mlp.fc2.bias,
+                f"{lp}mlp.fc2.bias",
+                f"{lp}mlp.linear_fc2.bias",
+                f"{lp}fc2.bias",
+            ):
                 with tp.no_grad():
                     block.mlp.fc2.bias.zero_()
 
@@ -1037,6 +1065,7 @@ def _load_projector(
     _copy(
         proj.linear_1.weight,
         f"{pp}linear_1.weight",
+        f"{pp}linear_fc1.weight",
         f"{pp}0.weight",
         f"{pp}mlp.0.weight",
         f"{pp}linear.weight",
@@ -1046,6 +1075,7 @@ def _load_projector(
         if not _copy(
             proj.linear_1.bias,
             f"{pp}linear_1.bias",
+            f"{pp}linear_fc1.bias",
             f"{pp}0.bias",
             f"{pp}mlp.0.bias",
             f"{pp}linear.bias",
@@ -1057,6 +1087,7 @@ def _load_projector(
         _copy(
             proj.linear_2.weight,
             f"{pp}linear_2.weight",
+            f"{pp}linear_fc2.weight",
             f"{pp}2.weight",
             f"{pp}mlp.2.weight",
         )
@@ -1064,6 +1095,7 @@ def _load_projector(
             if not _copy(
                 proj.linear_2.bias,
                 f"{pp}linear_2.bias",
+                f"{pp}linear_fc2.bias",
                 f"{pp}2.bias",
                 f"{pp}mlp.2.bias",
             ):

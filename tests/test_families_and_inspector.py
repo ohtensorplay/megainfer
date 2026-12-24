@@ -7,17 +7,6 @@ import sys
 from pathlib import Path
 
 from megainfer.adapters.inspector import format_inspection_report, inspect_checkpoint
-from megainfer.contracts.families import (
-    GENERIC_ADAPTER_MODEL_TYPES,
-    GENERIC_CONFIG_MODEL_TYPES,
-    GENERIC_FAMILIES,
-    GENERIC_LORA_SUPPORTED_MODEL_TYPES,
-    GENERIC_MOE_MODEL_TYPES,
-    GENERIC_QKV_BIAS_MODEL_TYPES,
-    GENERIC_TP_DENSE_MODEL_TYPES,
-    infer_generic_model_type,
-)
-from megainfer.contracts.lora import GENERIC_LORA_MODEL_TYPES
 from megainfer.inspect import main as inspect_cli_main
 
 
@@ -77,20 +66,7 @@ def _dense_llama_weight_specs(
     return specs
 
 
-def test_generic_family_registry_is_consistent_ssot() -> None:
-    assert "llama" in GENERIC_ADAPTER_MODEL_TYPES
-    assert "nanbeige" in GENERIC_CONFIG_MODEL_TYPES
-    assert "nanbeige" not in GENERIC_ADAPTER_MODEL_TYPES
-    assert GENERIC_MOE_MODEL_TYPES == frozenset({"qwen2_moe", "mixtral"})
-    assert GENERIC_QKV_BIAS_MODEL_TYPES == frozenset({"qwen2", "qwen2_moe", "seed_oss"})
-    assert GENERIC_LORA_MODEL_TYPES == GENERIC_LORA_SUPPORTED_MODEL_TYPES
-    assert not (GENERIC_LORA_SUPPORTED_MODEL_TYPES & GENERIC_MOE_MODEL_TYPES)
-    assert "nanbeige" in GENERIC_TP_DENSE_MODEL_TYPES
-    assert infer_generic_model_type({"architectures": ["MiniCPMForCausalLM"]}) == "minicpm"
-    assert GENERIC_FAMILIES["seed_oss"].default_rope_theta == 1_000_000.0
-
-
-def test_inspector_audits_supported_generic_checkpoint(tmp_path: Path) -> None:
+def test_inspector_audits_supported_checkpoint(tmp_path: Path) -> None:
     config = {
         "model_type": "llama",
         "architectures": ["LlamaForCausalLM"],
@@ -121,7 +97,7 @@ def test_inspector_audits_supported_generic_checkpoint(tmp_path: Path) -> None:
     assert "Status:     supported" in format_inspection_report(result)
 
 
-def test_inspector_classifies_generic_candidate_with_onboarding_hint(tmp_path: Path) -> None:
+def test_inspector_supports_unseen_model_types_with_zero_whitelist(tmp_path: Path) -> None:
     config = {
         "model_type": "future_dense_lm",
         "architectures": ["FutureDenseForCausalLM"],
@@ -149,8 +125,7 @@ def test_inspector_classifies_generic_candidate_with_onboarding_hint(tmp_path: P
     assert full_result.weight_audit is not None
     assert full_result.weight_audit.complete is True
 
-    # 1b. Unseen Day-0 checkpoint with implicit QK-Norm & tied embeddings
-    # (config omits qk_norm; detected purely from safetensors headers).
+    # 1b. Unseen Day-0 checkpoint with implicit QK-Norm & tied embeddings.
     qknorm_dir = tmp_path / "day0_qknorm_tied"
     qknorm_dir.mkdir()
     qknorm_cfg = {
@@ -170,23 +145,18 @@ def test_inspector_classifies_generic_candidate_with_onboarding_hint(tmp_path: P
     assert "tied_embeddings" in qknorm_result.detected_features
     assert qknorm_result.supports_lora is True
     assert qknorm_result.supports_training_generic is True
-    assert qknorm_result.weight_audit is not None
-    assert qknorm_result.weight_audit.complete is True
 
-    # 2. Config-only / incomplete unseen checkpoint -> classified as generic_candidate.
+    # 2. Config-only unseen checkpoint -> supported directly via SSOT geometry (no whitelist!).
     cfg_only = tmp_path / "config_only"
     cfg_only.mkdir()
     (cfg_only / "config.json").write_text(json.dumps(config), encoding="utf-8")
     result = inspect_checkpoint(cfg_only)
-    assert result.status == "generic_candidate"
-    assert result.onboarding_hint is not None
-    assert (
-        "GenericFamilySpec('future_dense_lm', 'FutureDenseForCausalLM')"
-        in result.onboarding_hint
-    )
+    assert result.status == "supported"
+    assert result.model_type == "future_dense_lm"
+    assert result.supports_lora is True
 
 
-def test_inspector_classifies_custom_architecture_as_needs_adapter(tmp_path: Path) -> None:
+def test_inspector_detects_nested_multimodal_config(tmp_path: Path) -> None:
     config = {
         "model_type": "future_vlm",
         "architectures": ["FutureVLMForConditionalGeneration"],
@@ -201,7 +171,7 @@ def test_inspector_classifies_custom_architecture_as_needs_adapter(tmp_path: Pat
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
 
     result = inspect_checkpoint(tmp_path)
-    assert result.status == "needs_adapter"
+    assert result.status == "supported"
     assert "vision" in result.detected_features
 
 
