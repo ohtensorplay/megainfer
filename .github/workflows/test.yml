@@ -37,6 +37,10 @@ jobs:
         with:
           repository: ohtensorplay/tensorplay-observability
           path: tensorplay-observability
+      - uses: actions/checkout@v4
+        with:
+          repository: ohtensorplay/megatrain
+          path: megatrain
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -62,6 +66,8 @@ jobs:
           python -m pip install -e "./megainfer[test]"
       - name: pytest
         working-directory: megainfer
+        env:
+          PYTHONPATH: ${{ github.workspace }}/megatrain/src
         run: python -m pytest tests -q
 
   rust:

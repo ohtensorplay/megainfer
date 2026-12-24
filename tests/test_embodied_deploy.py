@@ -33,6 +33,8 @@ from megainfer.runtime.embodied_export import (
 
 def test_go2_locomotion_actor_onnx_export_ort_parity_and_tamper_gate(tmp_path: Path) -> None:
     """Export Go2 12-DoF AsymmetricActorCritic (with frozen obs norm) -> ONNX -> ORT parity."""
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
     geom = LocomotionPolicyGeometry(
         actor_obs_dim=45,
         critic_obs_dim=96,
@@ -88,6 +90,8 @@ def test_go2_locomotion_actor_onnx_export_ort_parity_and_tamper_gate(tmp_path: P
 
 def test_action_conditioned_jepa_1nfe_onnx_export_and_ort_parity(tmp_path: Path) -> None:
     """Export 1-NFE Action-Conditioned JEPA latent world model -> ONNX -> ORT parity."""
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
     jepa_cfg = JEPAGeometry(
         latent_dim=16,
         action_dim=4,
