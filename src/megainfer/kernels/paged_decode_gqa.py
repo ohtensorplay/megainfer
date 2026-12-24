@@ -111,7 +111,7 @@ def _gqa_decode_kernel(
         scores = tl.where(token_mask[None, :], scores, -float("inf"))
         block_max = tl.max(scores, axis=1)
         new_max = tl.maximum(running_max, block_max)
-        new_max = tl.where(new_max > -float("inf") / 2, new_max, 0.0)
+        new_max = tl.where(new_max != -float("inf"), new_max, 0.0)
         correction = tl.exp(running_max - new_max)
         probabilities = tl.exp(scores - new_max[:, None])
         values = tl.load(
@@ -224,7 +224,7 @@ def _gqa_direct_decode_kernel(
         scores = tl.where(token_mask[None, :], scores, -float("inf"))
         block_max = tl.max(scores, axis=1)
         new_max = tl.maximum(running_max, block_max)
-        new_max = tl.where(new_max > -float("inf") / 2, new_max, 0.0)
+        new_max = tl.where(new_max != -float("inf"), new_max, 0.0)
         correction = tl.exp(running_max - new_max)
         probabilities = tl.exp(scores - new_max[:, None])
         values = tl.load(

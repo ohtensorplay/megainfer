@@ -36,24 +36,48 @@ _OMNI_PREFIXES = (
     "thinker.audio_tower.",
 )
 
-_TRAITS_BY_MODEL_TYPE: dict[str, ModelRuntimeTraits] = {
-    "qwen2_5_omni": ModelRuntimeTraits(
-        weight_include_prefixes=_OMNI_PREFIXES,
-        supports_omni_audio_output=True,
-    ),
-    "qwen3": ModelRuntimeTraits(speculative_graph_kind="non_hybrid", supports_text_lora=True),
-    "qwen3_moe": ModelRuntimeTraits(speculative_graph_kind="non_hybrid"),
-    "qwen3_5": ModelRuntimeTraits(speculative_graph_kind="hybrid"),
-    "qwen3_5_moe": ModelRuntimeTraits(speculative_graph_kind="hybrid"),
-}
 
+def resolve_model_traits(
+    model_type: str,
+    *,
+    model_spec: Any = None,
+) -> ModelRuntimeTraits:
+    """Derive runtime traits from ``model_spec`` topology (zero family hardcoding).
 
-def resolve_model_traits(model_type: str) -> ModelRuntimeTraits:
-    """Return runtime traits for ``model_type`` (safe default for manifests)."""
+    When ``model_spec`` is provided, ``speculative_graph_kind`` and
+    ``supports_text_lora`` are derived directly from the declared layer graph
+    (hybrid GDN vs non-hybrid full attention, dense vs MoE). Falls back to
+    safe defaults when called with ``model_type`` alone.
+    """
 
-    explicit = _TRAITS_BY_MODEL_TYPE.get(model_type)
-    if explicit is not None:
-        return explicit
+    is_omni_thinker = model_type == "qwen2_5_omni"
+    if model_spec is not None and getattr(model_spec, "layers", None):
+        from megainfer.contracts.model import AttentionKind, FeedForwardKind
+
+        layers = model_spec.layers
+        has_gdn = any(
+            getattr(layer, "attention", None) is AttentionKind.GATED_DELTA_NET
+            for layer in layers
+        )
+        has_moe = any(
+            getattr(layer, "feed_forward", None) is FeedForwardKind.MOE
+            for layer in layers
+        )
+        return ModelRuntimeTraits(
+            weight_include_prefixes=_OMNI_PREFIXES if is_omni_thinker else (),
+            supports_omni_audio_output=is_omni_thinker,
+            speculative_graph_kind="hybrid" if has_gdn else "non_hybrid",
+            supports_text_lora=(
+                (not has_moe and not has_gdn)
+                or model_type in GENERIC_LORA_MODEL_TYPES
+            ),
+        )
+
+    if is_omni_thinker:
+        return ModelRuntimeTraits(
+            weight_include_prefixes=_OMNI_PREFIXES,
+            supports_omni_audio_output=True,
+        )
     if model_type in GENERIC_LORA_MODEL_TYPES:
         return ModelRuntimeTraits(supports_text_lora=True)
     return ModelRuntimeTraits()

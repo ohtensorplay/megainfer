@@ -11,11 +11,13 @@ executes natively inside MegaInfer's ``Engine`` or standalone via
 from __future__ import annotations
 
 import importlib.util
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
 import tensorplay
 import tensorplay.nn.functional as F
 from tensorplay import nn
@@ -62,6 +64,175 @@ class _Int4MoEWeights:
     num_experts: int
     out_features: int
     in_features: int
+
+
+@dataclass(slots=True)
+class _FP8MoEWeights:
+    """Resident native FP8 E4M3 block-128x128 MoE expert stack (optionally EP-sharded)."""
+
+    weight: tensorplay.Tensor  # [E_local, N, K] float8_e4m3fn
+    scale_inv: tensorplay.Tensor  # [E_local, ceil(N/128), ceil(K/128)] float32
+    num_experts_total: int
+    expert_offset: int
+    block_n: int = 128
+    block_k: int = 128
+
+
+def _build_fp8_e4m3_lut() -> np.ndarray:
+    """Exact 256-entry IEEE FP8 E4M3FN -> float32 decode table."""
+
+    lut = np.zeros(256, dtype=np.float32)
+    for b in range(256):
+        sign = -1.0 if (b & 0x80) else 1.0
+        exp = (b >> 3) & 0xF
+        mant = b & 0x7
+        if exp == 0xF and mant == 0x7:
+            lut[b] = 0.0
+        elif exp == 0:
+            lut[b] = sign * (2.0**-6) * (mant / 8.0)
+        else:
+            lut[b] = sign * (2.0 ** (exp - 7)) * (1.0 + mant / 8.0)
+    return lut
+
+
+_FP8_E4M3_LUT: np.ndarray = _build_fp8_e4m3_lut()
+
+
+class _CPUPLEShardedTable:
+    """CPU-resident sharded N-gram embedding table (0 bytes GPU VRAM, zero-copy mmap)."""
+
+    def __init__(self) -> None:
+        self.shards: dict[int, tuple[np.ndarray, bool, Any]] = {}
+        self.weight_scale: float = 1.0
+        self.layer_multipliers: np.ndarray | None = None
+        self.ngram_heads_offsets: np.ndarray | None = None
+        self.ngram_heads_vocab_sizes: np.ndarray | None = None
+        self._ordered_shards: list[tuple[np.ndarray, bool]] | None = None
+        self._shard_starts: np.ndarray | None = None
+        self._shard_ends: np.ndarray | None = None
+        self._row_dim: int = 0
+        self._total_rows: int = 0
+
+    def add_shard(self, shard_idx: int, tensor: tensorplay.Tensor) -> None:
+        cpu_t = tensor if tensor.device.type == "cpu" else tensor.to(device="cpu")
+        if "float8" in str(cpu_t.dtype).lower():
+            u8_t = cpu_t.contiguous().view(tensorplay.uint8)
+            self.shards[shard_idx] = (u8_t.numpy(), True, u8_t)
+        else:
+            f32_t = cpu_t.float().contiguous()
+            self.shards[shard_idx] = (f32_t.numpy(), False, f32_t)
+        self._ordered_shards = None
+
+    def _finalize(self) -> None:
+        if self._ordered_shards is not None:
+            return
+        if not self.shards:
+            raise ManifestError("PLE N-gram embedding shards were not loaded")
+        ordered: list[tuple[np.ndarray, bool]] = []
+        starts: list[int] = []
+        ends: list[int] = []
+        cur = 0
+        for idx in sorted(self.shards):
+            arr, is_fp8, _ref = self.shards[idx]
+            ordered.append((arr, is_fp8))
+            starts.append(cur)
+            cur += int(arr.shape[0])
+            ends.append(cur)
+            self._row_dim = int(arr.shape[1])
+        self._ordered_shards = ordered
+        self._shard_starts = np.asarray(starts, dtype=np.int64)
+        self._shard_ends = np.asarray(ends, dtype=np.int64)
+        self._total_rows = cur
+
+    def prefault(self) -> None:
+        """Sequentially touch 1 byte per 4KB page so OS page cache is warm."""
+
+        self._finalize()
+        assert self._ordered_shards is not None
+        for arr, _is_fp8 in self._ordered_shards:
+            flat = arr.reshape(-1)
+            if flat.size > 0:
+                _ = int(flat[::4096].sum())
+
+    def lookup(self, row_indices: np.ndarray) -> np.ndarray:
+        self._finalize()
+        assert self._ordered_shards is not None
+        assert self._shard_starts is not None and self._shard_ends is not None
+        flat = np.asarray(row_indices, dtype=np.int64).reshape(-1)
+        out = np.empty((flat.shape[0], self._row_dim), dtype=np.float32)
+        if len(self._ordered_shards) == 1:
+            arr, is_fp8 = self._ordered_shards[0]
+            raw = arr[flat]
+            out[:] = _FP8_E4M3_LUT[raw] * self.weight_scale if is_fp8 else raw
+            return out
+        shard_ids = np.searchsorted(self._shard_ends, flat, side="right")
+        for s_idx in np.unique(shard_ids):
+            mask = shard_ids == s_idx
+            arr, is_fp8 = self._ordered_shards[int(s_idx)]
+            local_rows = flat[mask] - self._shard_starts[int(s_idx)]
+            raw = arr[local_rows]
+            out[mask] = _FP8_E4M3_LUT[raw] * self.weight_scale if is_fp8 else raw
+        return out
+
+
+def _portable_fp8_moe_ffn(
+    hidden: tensorplay.Tensor,
+    gate_w: tensorplay.Tensor,
+    gu_fp8: _FP8MoEWeights,
+    dn_fp8: _FP8MoEWeights,
+    *,
+    top_k: int,
+    norm_topk_prob: bool,
+    scoring_func: str = "softmax",
+    score_bias: tensorplay.Tensor | None = None,
+    router_bias: tensorplay.Tensor | None = None,
+) -> tensorplay.Tensor:
+    """Portable FP8 block-128x128 MoE fallback (CPU / non-Triton exact parity)."""
+
+    router_logits = F.linear(hidden, gate_w, router_bias)
+    if scoring_func == "sigmoid" or score_bias is not None:
+        scores = tensorplay.sigmoid(router_logits.float())
+        choice = scores + score_bias.float() if score_bias is not None else scores
+        _, topk_ids = tensorplay.topk(choice, top_k, dim=-1)
+        topk_weights = scores.gather(-1, topk_ids)
+    else:
+        probs = tensorplay.softmax(router_logits.float(), dim=-1)
+        topk_weights, topk_ids = tensorplay.topk(probs, top_k, dim=-1)
+    if norm_topk_prob:
+        topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+    topk_weights = topk_weights.to(hidden.dtype)
+
+    out = tensorplay.zeros_like(hidden)
+    e_local = int(gu_fp8.weight.shape[0])
+    e_off = gu_fp8.expert_offset
+    inter = int(gu_fp8.weight.shape[1]) // 2
+    for local_e in range(e_local):
+        global_e = e_off + local_e
+        matched = topk_ids == global_e
+        if not bool(matched.any().item()):
+            continue
+        positions = tensorplay.nonzero(matched, as_tuple=False)
+        token_rows = positions[:, 0]
+        k_cols = positions[:, 1]
+        x_e = hidden.index_select(0, token_rows)
+        w13 = _dequantize_fp8_blockwise(
+            gu_fp8.weight[local_e],
+            gu_fp8.scale_inv[local_e],
+            device=hidden.device,
+            dtype=hidden.dtype,
+        )
+        w2 = _dequantize_fp8_blockwise(
+            dn_fp8.weight[local_e],
+            dn_fp8.scale_inv[local_e],
+            device=hidden.device,
+            dtype=hidden.dtype,
+        )
+        gu = F.linear(x_e, w13)
+        gate_part, up_part = gu.split((inter, inter), dim=-1)
+        y_e = F.linear(F.silu(gate_part) * up_part, w2)
+        w_e = topk_weights[token_rows, k_cols].unsqueeze(-1)
+        out.index_add_(0, token_rows, y_e * w_e)
+    return out
 
 
 def _dequantize_int4_u8(
@@ -308,17 +479,44 @@ class _LaunchStep:
     fn: Callable[..., Any]
     in_slots: tuple[int, ...]
     out_slots: tuple[int, ...]
+    host_break: bool = False
+
+
+@dataclass(slots=True)
+class _BreakableDecodeGraph:
+    """Captured breakable CUDA Graph bucket for a fixed decode batch geometry."""
+
+    batch_size: int
+    max_blocks: int
+    static_batch: ExecutionBatch
+    graphs: list[Any]
+    break_steps: list[_LaunchStep]
+    break_in_bufs: list[tuple[tensorplay.Tensor, ...]]
+    break_out_bufs: list[tensorplay.Tensor]
+    output_buf: tensorplay.Tensor
+    stream: Any
+    hoisted_steps: list[_LaunchStep]
+    hoisted_out_bufs: list[tensorplay.Tensor]
+
+
+@dataclass(frozen=True, slots=True)
+class _GDNOnlyCache:
+    """Zero-KV-cache state container for hybrid GDN + non-causal full-attention models."""
+
+    gdn: Any
 
 
 @dataclass(frozen=True, slots=True)
 class _LoweredProgram:
-    """Flat, immutable launch list for one execution phase (prefill / decode)."""
+    """Flat, immutable launch list for one execution phase (prefill / decode / encode / head)."""
 
     name: str
     num_slots: int
     input_slot: int
     output_slot: int
     steps: tuple[_LaunchStep, ...]
+    input_slots: tuple[tuple[str, int], ...] = ()
+    output_slots: tuple[tuple[str, int], ...] = ()
     hidden_slot: int = -1
     aux_tap_count: int = 0
     aux_tap_by_step: dict[int, tuple[int, ...]] = None  # type: ignore[assignment]
@@ -348,9 +546,16 @@ def _tp_shard_kind(weight_name: str) -> str:
 
     if weight_name.endswith((".self_attn.qkv.weight", ".self_attn.qkv.bias")):
         return "qkv"
+    if weight_name.endswith(".linear_attn.in_proj_qkvz.weight"):
+        return "gdn_qkvz"
+    if weight_name.endswith(".linear_attn.conv1d.weight"):
+        return "gdn_conv1d"
     if weight_name.endswith(
         (
             ".self_attn.sinks",
+            ".self_attn.q_gate_proj.weight",
+            ".linear_attn.A_log",
+            ".linear_attn.dt_bias",
             ".mlp.fc1.weight",
             ".mlp.fc1.bias",
         )
@@ -358,6 +563,8 @@ def _tp_shard_kind(weight_name: str) -> str:
         return "col_dim0"
     if weight_name.endswith(
         (
+            ".self_attn.kv.weight",
+            ".linear_attn.in_proj_ba.weight",
             ".mlp.gate_up.weight",
             ".mlp.gate_up.bias",
             ".mlp.shared_expert.gate_up.weight",
@@ -367,6 +574,7 @@ def _tp_shard_kind(weight_name: str) -> str:
     if weight_name.endswith(
         (
             ".self_attn.o_proj.weight",
+            ".linear_attn.out_proj.weight",
             ".mlp.down_proj.weight",
             ".mlp.shared_expert.down_proj.weight",
         )
@@ -400,7 +608,7 @@ def _tp_local_shape(
     if tp_size <= 1:
         return shape
     kind = _tp_shard_kind(weight_name)
-    if kind in {"qkv", "col_dim0", "gate_up_dim0"}:
+    if kind in {"qkv", "col_dim0", "gate_up_dim0", "gdn_qkvz", "gdn_conv1d"}:
         return (_tp_div(shape[0], tp_size, weight_name), *shape[1:])
     if kind == "row_dim1":
         return (shape[0], _tp_div(shape[1], tp_size, weight_name), *shape[2:])
@@ -424,6 +632,29 @@ def _tp_slice_axis(
     return tensor.narrow(axis, start, local).contiguous()
 
 
+def _tp_shard_gdn_qkv(
+    tensor: tensorplay.Tensor,
+    *,
+    tp_size: int,
+    tp_rank: int,
+    meta: ManifestMetadata,
+    what: str,
+) -> tensorplay.Tensor:
+    """Shard a GDN ``[2*K_w + V_w, ...]`` tensor by slicing Q, K, and V independently."""
+
+    k_w = meta.linear_num_key_heads * meta.linear_key_head_dim
+    v_w = meta.linear_num_value_heads * meta.linear_value_head_dim
+    q, k, v = tensor.split((k_w, k_w, v_w), dim=0)
+    return tensorplay.cat(
+        (
+            _tp_slice_axis(q, 0, tp_size, tp_rank, f"{what}.q"),
+            _tp_slice_axis(k, 0, tp_size, tp_rank, f"{what}.k"),
+            _tp_slice_axis(v, 0, tp_size, tp_rank, f"{what}.v"),
+        ),
+        dim=0,
+    )
+
+
 def _tp_shard_full_tensor(
     weight_name: str,
     tensor: tensorplay.Tensor,
@@ -443,6 +674,23 @@ def _tp_shard_full_tensor(
         return _tp_slice_axis(tensor, 0, tp_size, tp_rank, weight_name)
     if kind == "row_dim1":
         return _tp_slice_axis(tensor, 1, tp_size, tp_rank, weight_name)
+    if kind == "gdn_conv1d":
+        return _tp_shard_gdn_qkv(
+            tensor, tp_size=tp_size, tp_rank=tp_rank, meta=meta, what=weight_name
+        )
+    if kind == "gdn_qkvz":
+        k_w = meta.linear_num_key_heads * meta.linear_key_head_dim
+        v_w = meta.linear_num_value_heads * meta.linear_value_head_dim
+        q, k, v, z = tensor.split((k_w, k_w, v_w, v_w), dim=0)
+        return tensorplay.cat(
+            (
+                _tp_slice_axis(q, 0, tp_size, tp_rank, f"{weight_name}.q"),
+                _tp_slice_axis(k, 0, tp_size, tp_rank, f"{weight_name}.k"),
+                _tp_slice_axis(v, 0, tp_size, tp_rank, f"{weight_name}.v"),
+                _tp_slice_axis(z, 0, tp_size, tp_rank, f"{weight_name}.z"),
+            ),
+            dim=0,
+        )
     if kind == "qkv":
         q_w = meta.num_attention_heads * meta.head_dim
         kv_w = meta.num_key_value_heads * meta.head_dim
@@ -555,8 +803,9 @@ def _mixed_attention_portable(
     scale: float,
     sliding_window: int = 0,
     sinks: tensorplay.Tensor | None = None,
+    is_causal: bool = True,
 ) -> tensorplay.Tensor:
-    """Portable TensorPlay paged SDPA with optional sliding window & GPT-OSS sinks."""
+    """Portable TensorPlay paged SDPA with causal/non-causal, sliding window & GPT-OSS sinks."""
 
     outputs: list[tensorplay.Tensor] = []
     num_kv_heads = key_cache.shape[2]
@@ -583,22 +832,33 @@ def _mixed_attention_portable(
             v_pages = v_pages.repeat_interleave(repeats, dim=1)
         k_seq = k_pages.transpose(0, 1).unsqueeze(0)  # [1, H, KV, D]
         v_seq = v_pages.transpose(0, 1).unsqueeze(0)
-        q_pos = tensorplay.arange(
-            context_len, total_len, device=query.device
-        ).unsqueeze(1)
-        kv_pos = tensorplay.arange(total_len, device=query.device).unsqueeze(0)
-        mask = kv_pos <= q_pos
-        if sliding_window > 0:
-            mask = mask & (kv_pos > (q_pos - sliding_window))
+        mask: tensorplay.Tensor | None
+        if is_causal:
+            q_pos = tensorplay.arange(
+                context_len, total_len, device=query.device
+            ).unsqueeze(1)
+            kv_pos = tensorplay.arange(total_len, device=query.device).unsqueeze(0)
+            mask = kv_pos <= q_pos
+            if sliding_window > 0:
+                mask = mask & (kv_pos > (q_pos - sliding_window))
+        elif sliding_window > 0:
+            q_pos = tensorplay.arange(
+                context_len, total_len, device=query.device
+            ).unsqueeze(1)
+            kv_pos = tensorplay.arange(total_len, device=query.device).unsqueeze(0)
+            mask = (kv_pos - q_pos).abs() < sliding_window
+        else:
+            mask = None
         if sinks is not None:
             # GPT-OSS attention sinks: append per-head sink logit before softmax,
             # then drop the sink column before multiplying V.
             scores = (q_seq.float() @ k_seq.float().transpose(-2, -1)) * scale
-            scores = tensorplay.where(
-                mask.unsqueeze(0).unsqueeze(0),
-                scores,
-                tensorplay.full_like(scores, -1e9),
-            )
+            if mask is not None:
+                scores = tensorplay.where(
+                    mask.unsqueeze(0).unsqueeze(0),
+                    scores,
+                    tensorplay.full_like(scores, -1e9),
+                )
             sink_col = (
                 sinks.float()
                 .view(1, num_query_heads, 1, 1)
@@ -608,6 +868,14 @@ def _mixed_attention_portable(
                 tensorplay.cat((scores, sink_col), dim=-1), dim=-1
             )[..., :-1]
             attn = (probs.to(v_seq.dtype) @ v_seq)
+        elif mask is None:
+            attn = F.scaled_dot_product_attention(
+                q_seq,
+                k_seq,
+                v_seq,
+                is_causal=False,
+                scale=scale,
+            )
         else:
             attn = F.scaled_dot_product_attention(
                 q_seq,
@@ -757,6 +1025,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         tp_rank: int = 0,
         collective: CollectiveGroup | None = None,
         int4_targets: frozenset[str] = frozenset(),
+        fp8_moe_targets: frozenset[str] = frozenset(),
     ) -> None:
         super().__init__()
         if tp_size <= 0 or not (0 <= tp_rank < tp_size):
@@ -766,17 +1035,23 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         if tp_size > 1:
             _tp_div(manifest.metadata.num_attention_heads, tp_size, "num_attention_heads")
             _tp_div(manifest.metadata.num_key_value_heads, tp_size, "num_key_value_heads")
+            if manifest.metadata.linear_num_value_heads > 0:
+                _tp_div(
+                    manifest.metadata.linear_num_key_heads,
+                    tp_size,
+                    "linear_num_key_heads",
+                )
+                _tp_div(
+                    manifest.metadata.linear_num_value_heads,
+                    tp_size,
+                    "linear_num_value_heads",
+                )
             for prog in manifest.programs:
                 for call in prog.calls:
-                    if call.op in {"mla_attention", "gated_delta_net", "short_conv1d"}:
+                    if call.op in {"mla_attention", "short_conv1d"}:
                         raise ManifestError(
                             f"TP>1 is not supported for manifest op {call.op!r} yet"
                         )
-            for decl in manifest.weights:
-                if decl.name.endswith((".self_attn.q_gate_proj.weight", ".self_attn.kv.weight")):
-                    raise ManifestError(
-                        f"TP>1 is not supported for split gated-attention weight {decl.name!r} yet"
-                    )
         self.manifest = manifest
         self.package_root = package_root
         self.device = tensorplay.device(device)
@@ -788,6 +1063,13 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         self.num_kv_cache_layers = (
             manifest.metadata.num_layers * max(1, manifest.metadata.num_loops)
         )
+        if manifest.metadata.linear_num_value_heads > 0:
+            self.cache_gdn_num_key_heads = (
+                manifest.metadata.linear_num_key_heads // self.tp_size
+            )
+            self.cache_gdn_num_value_heads = (
+                manifest.metadata.linear_num_value_heads // self.tp_size
+            )
         self._all_reduce = bind_all_reduce(self.collective)
         self.kernel_policy = kernel_policy or KernelPolicy(
             use_triton=self.device.type == "cuda"
@@ -814,12 +1096,34 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         )
 
         # Allocate declared weights (sharded per TP rank when tp_size > 1).
-        # Weights known to be INT4-packed skip dense FP16/BF16 allocation so
-        # quantized checkpoints never spike VRAM during model construction.
+        # Weights known to be INT4-packed or native FP8-MoE skip dense BF16
+        # allocation so quantized checkpoints never spike VRAM during init.
         self._weight_map: dict[str, nn.Parameter] = {}
         self._weight_params = nn.ParameterDict()
         self._int4_linears = nn.ModuleDict()
         self._int4_moe_weights: dict[str, _Int4MoEWeights] = {}
+        self._fp8_moe_weights: dict[str, _FP8MoEWeights] = {}
+        self._ple_tables: dict[int, _CPUPLEShardedTable] = {
+            lid - 1: _CPUPLEShardedTable()
+            for lid in manifest.metadata.ple_layer_ids
+            if 1 <= lid <= manifest.metadata.num_layers
+        }
+        self._ple_runtime_state: dict[int, dict[int, tuple[list[int], tensorplay.Tensor]]] = {}
+        self._ple_prev_tokens: dict[int, dict[int, list[int]]] = {}
+        self._ple_conv_arenas: dict[int, tensorplay.Tensor] = {}
+        self._qsa_k_cache: dict[int, dict[int, tensorplay.Tensor]] = {}
+        self._qsa_k_arenas: dict[int, tensorplay.Tensor] = {}
+        self._hc_packed_weights: dict[str, tensorplay.Tensor] = {}
+        self._gdn_packed_weights: dict[str, tensorplay.Tensor] = {}
+        self._vocab_parallel_lm_head: bool = (
+            self.tp_size > 1
+            and not manifest.metadata.tie_word_embeddings
+            and (manifest.metadata.vocab_size % self.tp_size == 0)
+            and callable(getattr(self.collective, "all_gather", None))
+        )
+        self._decode_cuda_graph_enabled: bool = False
+        self._decode_graph_buckets: dict[tuple[int, int, int], _BreakableDecodeGraph] = {}
+        self._in_graph_capture: bool = False
         for decl in manifest.weights:
             if decl.transform == "alias":
                 continue
@@ -833,11 +1137,33 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 )
                 else self.dtype
             )
-            local_shape = (
-                (0,)
-                if decl.name in int4_targets
-                else _tp_local_shape(decl.name, decl.shape, self.tp_size)
-            )
+            if decl.name in fp8_moe_targets and len(decl.shape) == 3:
+                num_e, n_out, k_in = decl.shape
+                e_local = _tp_div(num_e, self.tp_size, decl.name)
+                self._fp8_moe_weights[decl.name] = _FP8MoEWeights(
+                    weight=tensorplay.empty(
+                        (e_local, n_out, k_in),
+                        dtype=tensorplay.float8_e4m3fn,
+                        device=self.device,
+                    ),
+                    scale_inv=tensorplay.empty(
+                        (e_local, (n_out + 127) // 128, (k_in + 127) // 128),
+                        dtype=tensorplay.float32,
+                        device=self.device,
+                    ),
+                    num_experts_total=num_e,
+                    expert_offset=self.tp_rank * e_local,
+                )
+                local_shape: tuple[int, ...] = (0,)
+            elif decl.name in int4_targets:
+                local_shape = (0,)
+            elif decl.name == "lm_head.weight" and self._vocab_parallel_lm_head:
+                local_shape = (
+                    _tp_div(decl.shape[0], self.tp_size, decl.name),
+                    *decl.shape[1:],
+                )
+            else:
+                local_shape = _tp_local_shape(decl.name, decl.shape, self.tp_size)
             param = allocated_parameter(
                 local_shape, device=self.device, dtype=param_dtype
             )
@@ -866,11 +1192,44 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         self._relower_programs()
 
     def _relower_programs(self) -> None:
+        self._hc_packed_weights.clear()
+        self._gdn_packed_weights.clear()
+        self._decode_graph_buckets.clear()
         self._programs = {
             prog.name: self._lower_program(prog) for prog in self.manifest.programs
         }
-        self._prefill_program = self._programs["prefill"]
-        self._decode_program = self._programs["decode"]
+        self._prefill_program = (
+            self._programs.get("prefill")
+            or self._programs.get("encode")
+            or next(iter(self._programs.values()))
+        )
+        self._decode_program = self._programs.get("decode") or self._prefill_program
+        self._encode_program = self._programs.get("encode") or self._prefill_program
+        self._readout_heads = {h.name: h for h in self.manifest.readout_heads}
+
+    def _refresh_hc_packed_weights(self) -> None:
+        """Refresh packed HC/GDN buffers in place after weight loads."""
+        with tensorplay.no_grad():
+            for key, packed in self._hc_packed_weights.items():
+                w_down_name, w_inj_name = key.split("|", 1)
+                w_down = self._weight_map[w_down_name]
+                w_inj = self._weight_map[w_inj_name]
+                lr = int(w_down.shape[0])
+                packed[:lr].copy_(w_down)
+                packed[lr:].copy_(w_inj)
+            for key, packed in self._gdn_packed_weights.items():
+                qkvz_name, ba_name = key.split("|", 1)
+                w_qkvz = self._weight_map[qkvz_name]
+                w_ba = self._weight_map[ba_name]
+                q_rows = int(w_qkvz.shape[0])
+                packed[:q_rows].copy_(w_qkvz)
+                packed[q_rows:].copy_(w_ba)
+
+    def enable_decode_cuda_graph(self, enabled: bool = True) -> None:
+        """Enable or disable automatic Breakable CUDA Graph capture/replay on decode."""
+        self._decode_cuda_graph_enabled = bool(enabled) and (self.device.type == "cuda")
+        if not self._decode_cuda_graph_enabled:
+            self._decode_graph_buckets.clear()
 
     @classmethod
     def from_pretrained(
@@ -886,6 +1245,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         tp_size: int = 1,
         tp_rank: int = 0,
         collective: CollectiveGroup | None = None,
+        load_multimodal: bool = True,
     ) -> tuple[ManifestModel, WeightLoadReport]:
         root = Path(model_path)
         pkg_root = root if root.is_dir() else root.parent
@@ -902,6 +1262,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             tp_size=tp_size,
             tp_rank=tp_rank,
             collective=collective,
+            load_multimodal=load_multimodal,
             _already_verified=True,
         )
 
@@ -920,6 +1281,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         tp_size: int = 1,
         tp_rank: int = 0,
         collective: CollectiveGroup | None = None,
+        load_multimodal: bool = True,
         _already_verified: bool = False,
     ) -> tuple[ManifestModel, WeightLoadReport]:
         pkg_root = Path(package_root)
@@ -933,6 +1295,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
 
         raw_shapes = read_safetensors_shapes(pkg_root)
         int4_targets: set[str] = set()
+        fp8_moe_targets: set[str] = set()
         if raw_shapes:
             for decl in manifest.weights:
                 if decl.transform == "alias" or not decl.sources:
@@ -944,6 +1307,17 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     for src in decl.sources
                 ):
                     int4_targets.add(decl.name)
+                elif (
+                    decl.transform in {"stack_experts", "stack_experts_gate_up"}
+                    and len(decl.shape) == 3
+                    and (decl.shape[0] % tp_size == 0)
+                    and (
+                        decl.transform == "stack_experts"
+                        or (decl.shape[1] // 2) % 128 == 0
+                    )
+                    and all(f"{src}_scale_inv" in raw_shapes for src in decl.sources)
+                ):
+                    fp8_moe_targets.add(decl.name)
         model = cls(
             manifest,
             package_root=pkg_root,
@@ -955,12 +1329,16 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             tp_rank=tp_rank,
             collective=collective,
             int4_targets=frozenset(int4_targets),
+            fp8_moe_targets=frozenset(fp8_moe_targets),
         )
         load_report = model.load_weights(pkg_root)
-        model._attach_multimodal_towers(pkg_root)
+        if load_multimodal:
+            model._attach_multimodal_towers(pkg_root)
         if enable_mtp:
             from megainfer.manifest.mtp import ManifestMultiTokenPredictor
 
+            if "lm_head.weight" not in model._weight_map:
+                raise ManifestError("enable_mtp requires a manifest with lm_head.weight")
             model.mtp = ManifestMultiTokenPredictor.from_checkpoint(
                 pkg_root,
                 manifest.metadata,
@@ -1005,15 +1383,20 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             or k.startswith(mm.vision.projector_prefix)
             for k in mm_tensors
         ):
-            vt = UniversalVisionTower(
-                mm.vision,
-                device=self.device,
-                dtype=self.dtype,
-                requires_grad=False,
-            )
-            vt.load_hf_tensors(mm_tensors)
-            self.vision_tower = vt
-            self.config.vision_config = mm.vision
+            try:
+                vt = UniversalVisionTower(
+                    mm.vision,
+                    device=self.device,
+                    dtype=self.dtype,
+                    requires_grad=False,
+                )
+                vt.load_hf_tensors(mm_tensors)
+                self.vision_tower = vt
+                self.config.vision_config = mm.vision
+            except (RuntimeError, ValueError):
+                # Incompatible vision tower layout (e.g. 5D Conv3d ViT) does not
+                # block text-only ManifestModel execution.
+                self.vision_tower = None
 
         if mm.audio is not None and any(
             k.startswith(mm.audio.audio_prefix)
@@ -1107,7 +1490,11 @@ class ManifestModel(MTPTargetMixin, nn.Module):
 
     def configure_moe_workspace(self, max_batched_tokens: int) -> int:
         meta = self.manifest.metadata
-        if not self.kernel_policy.use_triton or meta.num_experts <= 0:
+        if (
+            not self.kernel_policy.use_triton
+            or meta.num_experts <= 0
+            or self._fp8_moe_weights
+        ):
             return 0
         if max_batched_tokens <= 0:
             raise ManifestError("MoE workspace token budget must be positive")
@@ -1217,8 +1604,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             and ".linear_attn.in_proj_qkvz." in decl_name
             and meta.linear_num_value_heads > 0
         ):
-            k_w = meta.linear_num_key_heads * meta.linear_key_head_dim
-            v_w = meta.linear_num_value_heads * meta.linear_value_head_dim
+            k_w = (meta.linear_num_key_heads // self.tp_size) * meta.linear_key_head_dim
+            v_w = (meta.linear_num_value_heads // self.tp_size) * meta.linear_value_head_dim
             conv_w = 2 * k_w + v_w
             if conv_w + v_w == dim0:
                 return ((0, conv_w), (conv_w, dim0))
@@ -1242,6 +1629,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         seen_slices: dict[str, set[int]] = {}
         alias_names: set[str] = set()
         int4_only_targets: set[str] = set()
+        fp8_moe_source_map: dict[str, tuple[str, int, int, int, bool]] = {}
+        fp8_moe_expected: dict[str, int] = {}
+        fp8_moe_seen: dict[str, set[int]] = {}
         # Maps every HF source tensor name to (decl, source_index) so INT4
         # compressed-tensors pairs (weight_packed + weight_scale) work for both
         # pre-detected int4_targets (0-byte placeholder) and dynamic TensorSource.
@@ -1254,6 +1644,26 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 continue
             for idx, src_name in enumerate(decl.sources):
                 int4_source_map[src_name] = (decl, idx)
+            if decl.name in self._fp8_moe_weights:
+                fp8_obj = self._fp8_moe_weights[decl.name]
+                e_start = fp8_obj.expert_offset
+                e_end = e_start + int(fp8_obj.weight.shape[0])
+                fp8_moe_expected[decl.name] = len(decl.sources)
+                fp8_moe_seen[decl.name] = set()
+                for idx, src_name in enumerate(decl.sources):
+                    if decl.transform == "stack_experts":
+                        e_idx, sub_slot = idx, 0
+                    else:
+                        e_idx, sub_slot = idx // 2, idx % 2
+                    is_local = e_start <= e_idx < e_end
+                    fp8_moe_source_map[src_name] = (
+                        decl.name,
+                        idx,
+                        e_idx - e_start,
+                        sub_slot,
+                        is_local,
+                    )
+                continue
             target = self._weight_map[decl.name]
             if target.numel() == 0:
                 int4_only_targets.add(decl.name)
@@ -1469,13 +1879,18 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         v = packed[:, groups + 1].reshape(kv_w, meta.hidden_size)
                         src_t = tensorplay.cat((q, k, v), dim=0)
                     if self.tp_size > 1:
-                        src_t = _tp_shard_full_tensor(
-                            tname,
-                            src_t,
-                            tp_size=self.tp_size,
-                            tp_rank=self.tp_rank,
-                            meta=self.manifest.metadata,
-                        )
+                        if tname == "lm_head.weight" and self._vocab_parallel_lm_head:
+                            src_t = _tp_slice_axis(
+                                src_t, 0, self.tp_size, self.tp_rank, tname
+                            )
+                        else:
+                            src_t = _tp_shard_full_tensor(
+                                tname,
+                                src_t,
+                                tp_size=self.tp_size,
+                                tp_rank=self.tp_rank,
+                                meta=self.manifest.metadata,
+                            )
                     if tuple(src_t.shape) != tuple(target.shape):
                         raise ManifestError(
                             f"weight {tname!r} shape mismatch: "
@@ -1491,7 +1906,21 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     src_slice = tensor.to(device=self.device, dtype=target_view.dtype)
                     if self.tp_size > 1:
                         kind = _tp_shard_kind(tname)
-                        if kind in {"qkv", "gate_up_dim0", "col_dim0", "experts_gate_up_dim1"}:
+                        if kind == "gdn_qkvz" and idx == 0:
+                            src_slice = _tp_shard_gdn_qkv(
+                                src_slice,
+                                tp_size=self.tp_size,
+                                tp_rank=self.tp_rank,
+                                meta=self.manifest.metadata,
+                                what=name,
+                            )
+                        elif kind in {
+                            "qkv",
+                            "gate_up_dim0",
+                            "col_dim0",
+                            "gdn_qkvz",
+                            "experts_gate_up_dim1",
+                        }:
                             src_slice = _tp_slice_axis(
                                 src_slice, 0, self.tp_size, self.tp_rank, name
                             )
@@ -1546,7 +1975,78 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         f"unknown weight source {name!r} for manifest model"
                     )
 
+        def _apply_fp8_moe_pair(
+            base_name: str,
+            fp8_w: tensorplay.Tensor,
+            scale_inv: tensorplay.Tensor,
+        ) -> bool:
+            entry = fp8_moe_source_map.get(base_name)
+            if entry is None:
+                return False
+            tname, idx, local_e, sub_slot, is_local = entry
+            if is_local:
+                fp8_obj = self._fp8_moe_weights[tname]
+                with tensorplay.no_grad():
+                    if tname.endswith(".experts.down.weight"):
+                        fp8_obj.weight[local_e].copy_(
+                            fp8_w.to(device=self.device, dtype=tensorplay.float8_e4m3fn)
+                        )
+                        fp8_obj.scale_inv[local_e].copy_(
+                            scale_inv.to(device=self.device, dtype=tensorplay.float32)
+                        )
+                    else:
+                        inter = int(fp8_obj.weight.shape[1]) // 2
+                        s_inter = int(fp8_obj.scale_inv.shape[1]) // 2
+                        r0 = sub_slot * inter
+                        sr0 = sub_slot * s_inter
+                        fp8_obj.weight[local_e, r0 : r0 + inter].copy_(
+                            fp8_w.to(device=self.device, dtype=tensorplay.float8_e4m3fn)
+                        )
+                        fp8_obj.scale_inv[local_e, sr0 : sr0 + s_inter].copy_(
+                            scale_inv.to(device=self.device, dtype=tensorplay.float32)
+                        )
+            seen = fp8_moe_seen[tname]
+            seen.add(idx)
+            if partial or len(seen) == fp8_moe_expected[tname]:
+                _record_target(tname)
+            return True
+
+        def _consume_ple_cpu(name: str, tensor: tensorplay.Tensor) -> bool:
+            if ".ple.ple_embedding." not in name:
+                return False
+            # Extract layer index from "...layers.{i}.ple.ple_embedding...."
+            before, after = name.split(".ple.ple_embedding.", 1)
+            layer_str = before.rsplit(".", 1)[-1]
+            if not layer_str.isdigit():
+                return False
+            li = int(layer_str)
+            table = self._ple_tables.setdefault(li, _CPUPLEShardedTable())
+            if after == "layer_multipliers":
+                table.layer_multipliers = (
+                    tensor.to(device="cpu").numpy().astype(np.int64, copy=True)
+                )
+            elif after == "ngram_heads_offsets":
+                table.ngram_heads_offsets = (
+                    tensor.to(device="cpu").numpy().astype(np.int64, copy=True)
+                )
+            elif after == "ngram_heads_vocab_sizes":
+                table.ngram_heads_vocab_sizes = (
+                    tensor.to(device="cpu").numpy().astype(np.int64, copy=True)
+                )
+            elif after == "ngram_embedding.weight_scale":
+                table.weight_scale = float(tensor.to(device="cpu").float().item())
+            elif after.startswith("ngram_embedding.shard_") and after.endswith(".weight"):
+                s_idx = int(
+                    after[len("ngram_embedding.shard_") : -len(".weight")]
+                )
+                table.add_shard(s_idx, tensor)
+            elif after == "ngram_embedding.weight":
+                table.add_shard(0, tensor)
+            return True
+
         def _consume(name: str, tensor: tensorplay.Tensor) -> None:
+            if _consume_ple_cpu(name, tensor):
+                return
             if name.endswith(".weight_shape"):
                 return
             if name.endswith(".weight_packed"):
@@ -1567,22 +2067,35 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 return
             if name.endswith("_scale_inv"):
                 base = name[: -len("_scale_inv")]
+                fp8_entry = fp8_moe_source_map.get(base)
+                if fp8_entry is not None and not fp8_entry[4]:
+                    # Non-local EP expert: skip immediately without caching
+                    pending_fp8.pop(base, None)
+                    _apply_fp8_moe_pair(base, tensor, tensor)
+                    return
                 fp8_w = pending_fp8.pop(base, None)
                 if fp8_w is not None:
-                    deq = _dequantize_fp8_blockwise(
-                        fp8_w, tensor, device=self.device, dtype=self.dtype
-                    )
-                    _apply_tensor(base, deq)
+                    if not _apply_fp8_moe_pair(base, fp8_w, tensor):
+                        deq = _dequantize_fp8_blockwise(
+                            fp8_w, tensor, device=self.device, dtype=self.dtype
+                        )
+                        _apply_tensor(base, deq)
                 else:
                     pending_scales[base] = tensor.detach().clone()
                 return
             if "float8" in str(tensor.dtype).lower():
+                fp8_entry = fp8_moe_source_map.get(name)
+                if fp8_entry is not None and not fp8_entry[4]:
+                    # Non-local EP expert: skip immediately without cloning
+                    pending_scales.pop(name, None)
+                    return
                 scale_inv = pending_scales.pop(name, None)
                 if scale_inv is not None:
-                    deq = _dequantize_fp8_blockwise(
-                        tensor, scale_inv, device=self.device, dtype=self.dtype
-                    )
-                    _apply_tensor(name, deq)
+                    if not _apply_fp8_moe_pair(name, tensor, scale_inv):
+                        deq = _dequantize_fp8_blockwise(
+                            tensor, scale_inv, device=self.device, dtype=self.dtype
+                        )
+                        _apply_tensor(name, deq)
                 else:
                     pending_fp8[name] = tensor.detach().clone()
                 return
@@ -1600,12 +2113,15 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         pending_int4_scale.clear()
         if int4_installed:
             self._relower_programs()
+        else:
+            self._refresh_hc_packed_weights()
         if not partial:
             expected_targets = (
                 len(identity_targets)
                 + len(expected_slice_counts)
                 + len(staged_decls)
                 + len(int4_only_targets)
+                + len(fp8_moe_expected)
             )
             if len(loaded_targets) != expected_targets:
                 raise ManifestError(
@@ -1632,7 +2148,16 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         slot_index = {
             buf.name: idx for idx, buf in enumerate(self.manifest.buffers)
         }
-        steps = tuple(self._lower_call(call, slot_index) for call in program.calls)
+        steps_list: list[_LaunchStep] = []
+        call_to_last_step: dict[int, int] = {}
+        for call_idx, call in enumerate(program.calls):
+            lowered = self._lower_call(call, slot_index)
+            if isinstance(lowered, tuple):
+                steps_list.extend(lowered)
+            else:
+                steps_list.append(lowered)
+            call_to_last_step[call_idx] = len(steps_list) - 1
+        steps = tuple(steps_list)
         hidden_slot = slot_index.get("hidden", -1)
         aux_tap_by_step: dict[int, tuple[int, ...]] = {}
         aux_tap_count = 0
@@ -1648,7 +2173,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         if len(parts) >= 2 and parts[1].isdigit():
                             current_layer = int(parts[1])
                 if current_layer >= 0 and "hidden" in call.outputs:
-                    layer_end_step[current_layer] = call_idx
+                    layer_end_step[current_layer] = call_to_last_step[call_idx]
             step_to_taps: dict[int, list[int]] = {}
             for tap_pos, layer_idx in enumerate(aux_layers):
                 step_idx = layer_end_step.get(layer_idx)
@@ -1662,6 +2187,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             input_slot=slot_index[program.inputs[0]],
             output_slot=slot_index[program.outputs[0]],
             steps=steps,
+            input_slots=tuple((name, slot_index[name]) for name in program.inputs),
+            output_slots=tuple((name, slot_index[name]) for name in program.outputs),
             hidden_slot=hidden_slot,
             aux_tap_count=aux_tap_count,
             aux_tap_by_step=aux_tap_by_step,
@@ -1671,7 +2198,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         self,
         call: ProgramCall,
         slot_index: dict[str, int],
-    ) -> _LaunchStep:
+    ) -> _LaunchStep | tuple[_LaunchStep, ...]:
         attrs = call.attr_dict()
         in_slots = tuple(slot_index[name] for name in call.inputs)
         out_slots = tuple(slot_index[name] for name in call.outputs)
@@ -1759,7 +2286,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             linear_fn = core.linear
             lora_binding = self._resolve_lora_linear_target(call.weights[0])
             needs_tp_reduce = (
-                self.tp_size > 1 and _tp_shard_kind(call.weights[0]) == "row_dim1"
+                self.tp_size > 1
+                and _tp_shard_kind(call.weights[0]) == "row_dim1"
+                and not bool(attrs.get("defer_tp_reduce", False))
             )
             reduce_fn = self._all_reduce
             if int4_mod is not None:
@@ -1849,6 +2378,36 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     return out if _b is None else out + _b
 
                 fn = _run_tp_row_linear
+            elif (
+                call.weights[0] == "lm_head.weight"
+                and self._vocab_parallel_lm_head
+                and bias is None
+            ):
+                ag_fn = self.collective.all_gather
+                tp_sz = self.tp_size
+
+                def _run_vocab_parallel_lm_head(
+                    batch: ExecutionBatch,
+                    cache: PagedKVCache,
+                    x: tensorplay.Tensor,
+                    _w=weight,
+                    _lf=linear_fn,
+                    _ag=ag_fn,
+                    _tp=tp_sz,
+                ) -> tensorplay.Tensor:
+                    local_out = _lf(x, _w)  # [B, V_local]
+                    b_sz, v_loc = int(local_out.shape[0]), int(local_out.shape[1])
+                    gathered = tensorplay.empty(
+                        (_tp, b_sz, v_loc),
+                        dtype=local_out.dtype,
+                        device=local_out.device,
+                    )
+                    _ag(gathered, local_out)
+                    if b_sz == 1:
+                        return gathered.reshape(1, _tp * v_loc)
+                    return gathered.transpose(0, 1).reshape(b_sz, _tp * v_loc)
+
+                fn = _run_vocab_parallel_lm_head
             elif bias is None:
                 fn = lambda batch, cache, x, _w=weight, _f=linear_fn: _f(x, _w)
             else:
@@ -1884,43 +2443,113 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 and not qk_l2_norm
                 and temp_scale == 0.0
             ):
-                def _run_qkv_norm(
-                    batch: ExecutionBatch,
-                    cache: PagedKVCache,
-                    *args: tensorplay.Tensor,
-                    _li=layer_idx,
-                    _qw=q_norm_w,
-                    _kw=k_norm_w,
-                    _e=eps,
-                    _nh=num_heads,
-                    _nkv=num_kv_heads,
-                    _rot=rotary,
-                    _fq=fused_qkv,
-                    _off=use_offset,
-                    _si=split_inputs,
-                ) -> tensorplay.Tensor:
-                    qkv = tensorplay.cat(args, dim=-1) if _si else args[0]
-                    kv_arena = cache.kv if hasattr(cache, "kv") else cache
-                    k_cache, v_cache = kv_arena.layer(_li)
-                    eff_qw = _qw + 1.0 if _off else _qw
-                    eff_kw = _kw + 1.0 if _off else _kw
-                    return _fq(
-                        qkv,
-                        eff_qw,
-                        eff_kw,
-                        _e,
-                        batch.positions,
-                        batch.slot_mapping,
-                        _rot.cos,
-                        _rot.sin,
-                        k_cache,
-                        v_cache,
-                        batch.token_active,
-                        num_query_heads=_nh,
-                        num_kv_heads=_nkv,
-                    )
+                if rotary.permutation is None:
+                    def _run_qkv_norm(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        *args: tensorplay.Tensor,
+                        _li=layer_idx,
+                        _qw=q_norm_w,
+                        _kw=k_norm_w,
+                        _e=eps,
+                        _nh=num_heads,
+                        _nkv=num_kv_heads,
+                        _rot=rotary,
+                        _fq=fused_qkv,
+                        _off=use_offset,
+                        _si=split_inputs,
+                    ) -> tensorplay.Tensor:
+                        qkv = tensorplay.cat(args, dim=-1) if _si else args[0]
+                        kv_arena = cache.kv if hasattr(cache, "kv") else cache
+                        k_cache, v_cache = kv_arena.layer(_li)
+                        eff_qw = _qw + 1.0 if _off else _qw
+                        eff_kw = _kw + 1.0 if _off else _kw
+                        return _fq(
+                            qkv,
+                            eff_qw,
+                            eff_kw,
+                            _e,
+                            batch.positions,
+                            batch.slot_mapping,
+                            _rot.cos,
+                            _rot.sin,
+                            k_cache,
+                            v_cache,
+                            batch.token_active,
+                            num_query_heads=_nh,
+                            num_kv_heads=_nkv,
+                        )
 
-                fn = _run_qkv_norm
+                    fn = _run_qkv_norm
+                else:
+                    use_triton_norm = self.kernel_policy.use_triton
+                    triton_norm = core.rms_norm
+
+                    def _run_qkv_norm_partial_rope(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        *args: tensorplay.Tensor,
+                        _li=layer_idx,
+                        _qw=q_width,
+                        _kvw=kv_width,
+                        _nh=num_heads,
+                        _nkv=num_kv_heads,
+                        _hd=head_dim,
+                        _qnw=q_norm_w,
+                        _knw=k_norm_w,
+                        _e=eps,
+                        _rot=rotary,
+                        _rw=rope_write,
+                        _off=use_offset,
+                        _si=split_inputs,
+                        _ut=use_triton_norm,
+                        _tn=triton_norm,
+                    ) -> tensorplay.Tensor:
+                        kv_arena = cache.kv if hasattr(cache, "kv") else cache
+                        k_cache, v_cache = kv_arena.layer(_li)
+                        if _si:
+                            q_raw, kv_raw = args
+                            k_raw, v_raw = kv_raw.split((_kvw, _kvw), dim=-1)
+                        else:
+                            q_raw, k_raw, v_raw = args[0].split(
+                                (_qw, _kvw, _kvw), dim=-1
+                            )
+                        t_len = int(q_raw.shape[0])
+                        eff_qw = _qnw + 1.0 if _off else _qnw
+                        eff_kw = _knw + 1.0 if _off else _knw
+                        if _ut:
+                            q_n = _tn(q_raw.reshape(t_len * _nh, _hd), eff_qw, _e).view(
+                                t_len, _nh, _hd
+                            )
+                            k_n = _tn(
+                                k_raw.reshape(t_len * _nkv, _hd), eff_kw, _e
+                            ).view(t_len, _nkv, _hd)
+                        else:
+                            q_n = F.rms_norm(
+                                q_raw.view(t_len, _nh, _hd), (_hd,), eff_qw, _e
+                            )
+                            k_n = F.rms_norm(
+                                k_raw.view(t_len, _nkv, _hd), (_hd,), eff_kw, _e
+                            )
+                        perm = _rot.permutation
+                        assert perm is not None
+                        q_p = q_n.index_select(-1, perm).contiguous()
+                        k_p = k_n.index_select(-1, perm).contiguous()
+                        v_3d = v_raw.view(t_len, _nkv, _hd).contiguous()
+                        return _rw(
+                            q_p,
+                            k_p,
+                            v_3d,
+                            batch.positions,
+                            batch.slot_mapping,
+                            _rot.cos,
+                            _rot.sin,
+                            k_cache,
+                            v_cache,
+                            batch.token_active,
+                        )
+
+                    fn = _run_qkv_norm_partial_rope
             else:
                 def _run_qkv(
                     batch: ExecutionBatch,
@@ -2151,15 +2780,34 @@ class ManifestModel(MTPTargetMixin, nn.Module):
 
             fn = _run_mla
         elif call.op == "split_half":
-            def _run_split_half(
-                batch: ExecutionBatch,
-                cache: PagedKVCache,
-                x: tensorplay.Tensor,
-            ) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
-                half = int(x.shape[-1]) // 2
-                return x.split((half, half), dim=-1)
+            interleaved = bool(attrs.get("interleaved", False))
+            if interleaved:
+                hd = int(attrs["head_dim"])
 
-            fn = _run_split_half
+                def _run_split_half_interleaved(
+                    batch: ExecutionBatch,
+                    cache: PagedKVCache,
+                    x: tensorplay.Tensor,
+                    _hd=hd,
+                ) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
+                    t_len = int(x.shape[0])
+                    v = x.view(t_len, -1, 2, _hd)
+                    return (
+                        v[:, :, 0, :].reshape(t_len, -1).contiguous(),
+                        v[:, :, 1, :].reshape(t_len, -1).contiguous(),
+                    )
+
+                fn = _run_split_half_interleaved
+            else:
+                def _run_split_half(
+                    batch: ExecutionBatch,
+                    cache: PagedKVCache,
+                    x: tensorplay.Tensor,
+                ) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
+                    half = int(x.shape[-1]) // 2
+                    return x.split((half, half), dim=-1)
+
+                fn = _run_split_half
         elif call.op == "slice_last":
             num_heads = int(attrs["num_heads"])
             head_dim = int(attrs["head_dim"])
@@ -2179,68 +2827,515 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 fn = lambda batch, cache, x: F.gelu(x, approximate="none")
             elif kind == "relu":
                 fn = lambda batch, cache, x: F.relu(x)
+            elif kind == "tanh":
+                fn = lambda batch, cache, x: tensorplay.tanh(x)
+            elif kind == "sigmoid":
+                fn = lambda batch, cache, x: tensorplay.sigmoid(x)
             else:
                 fn = lambda batch, cache, x: F.silu(x)
+        elif call.op == "dense_attention":
+            num_heads = _tp_div(int(attrs["num_heads"]), self.tp_size, "num_heads")
+            num_kv_heads = _tp_div(
+                int(attrs["num_kv_heads"]), self.tp_size, "num_kv_heads"
+            )
+            head_dim = int(attrs["head_dim"])
+            q_width = num_heads * head_dim
+            kv_width = num_kv_heads * head_dim
+            repeats = num_heads // num_kv_heads
+            eps = float(attrs.get("eps", self.manifest.metadata.rms_norm_eps))
+            use_offset = bool(attrs.get("offset", False))
+            use_rope = bool(attrs.get("use_rope", True))
+            qk_l2_norm = bool(attrs.get("qk_l2_norm", False))
+            temp_scale = float(attrs.get("attn_temp_scale", 0.0))
+            temp_floor = float(attrs.get("attn_temp_floor", 8192.0))
+            sliding_window = int(attrs.get("sliding_window", 0))
+            is_causal = bool(attrs.get("is_causal", self.manifest.metadata.is_causal))
+            has_qk_norm = bool(attrs.get("has_qk_norm", False))
+            has_sinks = bool(attrs.get("has_sinks", False))
+            w_idx = 0
+            q_norm_w = bound_weights[w_idx] if has_qk_norm else None
+            k_norm_w = bound_weights[w_idx + 1] if has_qk_norm else None
+            if has_qk_norm:
+                w_idx += 2
+            sinks_w = bound_weights[w_idx] if has_sinks else None
+            scale = (
+                self.manifest.metadata.attention_multiplier
+                or (head_dim**-0.5)
+            )
+            rotary = self.rotary
+            split_inputs = len(call.inputs) == 2
+
+            def _run_dense_attn(
+                batch: ExecutionBatch,
+                cache: Any,
+                *args: tensorplay.Tensor,
+                _qw=q_width,
+                _kvw=kv_width,
+                _nh=num_heads,
+                _nkv=num_kv_heads,
+                _hd=head_dim,
+                _rep=repeats,
+                _qnw=q_norm_w,
+                _knw=k_norm_w,
+                _sk=sinks_w,
+                _e=eps,
+                _off=use_offset,
+                _ur=use_rope,
+                _l2=qk_l2_norm,
+                _ts=temp_scale,
+                _tf=temp_floor,
+                _sw=sliding_window,
+                _ic=is_causal,
+                _sc=scale,
+                _rot=rotary,
+                _si=split_inputs,
+            ) -> tensorplay.Tensor:
+                del cache
+                if _si:
+                    q_raw, kv_raw = args
+                    k_raw, v_raw = kv_raw.split((_kvw, _kvw), dim=-1)
+                else:
+                    q_raw, k_raw, v_raw = args[0].split((_qw, _kvw, _kvw), dim=-1)
+                t_len = int(q_raw.shape[0])
+                q = q_raw.view(t_len, _nh, _hd)
+                k = k_raw.view(t_len, _nkv, _hd)
+                v = v_raw.view(t_len, _nkv, _hd)
+                if _qnw is not None and _knw is not None:
+                    eff_qw = _qnw + 1.0 if _off else _qnw
+                    eff_kw = _knw + 1.0 if _off else _knw
+                    q = F.rms_norm(q, (_hd,), eff_qw, _e)
+                    k = F.rms_norm(k, (_hd,), eff_kw, _e)
+                elif _l2:
+                    q = (
+                        q.float()
+                        * tensorplay.rsqrt(q.float().square().mean(dim=-1, keepdim=True) + _e)
+                    ).to(q.dtype)
+                    k = (
+                        k.float()
+                        * tensorplay.rsqrt(k.float().square().mean(dim=-1, keepdim=True) + _e)
+                    ).to(k.dtype)
+                if _ur:
+                    q = _rot.apply(
+                        q.transpose(0, 1).unsqueeze(0), batch.positions.long()
+                    ).squeeze(0).transpose(0, 1)
+                    k = _rot.apply(
+                        k.transpose(0, 1).unsqueeze(0), batch.positions.long()
+                    ).squeeze(0).transpose(0, 1)
+                if _ts != 0.0:
+                    pos_f = batch.positions.float()
+                    factor = tensorplay.log(tensorplay.floor(pos_f / _tf) + 1.0) * _ts + 1.0
+                    q = (q.float() * factor.view(t_len, 1, 1)).to(q.dtype)
+
+                outputs: list[tensorplay.Tensor] = []
+                for idx_seq, query_len in enumerate(batch.query_lengths):
+                    start = batch.query_start_loc[idx_seq]
+                    end = start + query_len
+                    q_seq = q[start:end].transpose(0, 1).unsqueeze(0)
+                    k_part = k[start:end]
+                    v_part = v[start:end]
+                    if _rep > 1:
+                        k_part = k_part.repeat_interleave(_rep, dim=1)
+                        v_part = v_part.repeat_interleave(_rep, dim=1)
+                    k_seq = k_part.transpose(0, 1).unsqueeze(0)
+                    v_seq = v_part.transpose(0, 1).unsqueeze(0)
+                    mask: tensorplay.Tensor | None = None
+                    if _ic:
+                        pos_idx = tensorplay.arange(query_len, device=q.device)
+                        mask = pos_idx.unsqueeze(0) <= pos_idx.unsqueeze(1)
+                        if _sw > 0:
+                            mask = mask & (pos_idx.unsqueeze(0) > (pos_idx.unsqueeze(1) - _sw))
+                    elif _sw > 0:
+                        pos_idx = tensorplay.arange(query_len, device=q.device)
+                        mask = (pos_idx.unsqueeze(0) - pos_idx.unsqueeze(1)).abs() < _sw
+                    if _sk is not None:
+                        scores = (q_seq.float() @ k_seq.float().transpose(-2, -1)) * _sc
+                        if mask is not None:
+                            scores = tensorplay.where(
+                                mask.unsqueeze(0).unsqueeze(0),
+                                scores,
+                                tensorplay.full_like(scores, -1e9),
+                            )
+                        sink_col = (
+                            _sk.float()
+                            .view(1, _nh, 1, 1)
+                            .expand(1, _nh, query_len, 1)
+                        )
+                        probs = tensorplay.softmax(
+                            tensorplay.cat((scores, sink_col), dim=-1), dim=-1
+                        )[..., :-1]
+                        attn = probs.to(v_seq.dtype) @ v_seq
+                    elif mask is None:
+                        attn = F.scaled_dot_product_attention(
+                            q_seq, k_seq, v_seq, is_causal=False, scale=_sc
+                        )
+                    else:
+                        attn = F.scaled_dot_product_attention(
+                            q_seq, k_seq, v_seq, attn_mask=mask, scale=_sc
+                        )
+                    outputs.append(attn.squeeze(0).transpose(0, 1))
+                return tensorplay.cat(outputs, dim=0).reshape(t_len, _qw)
+
+            fn = _run_dense_attn
         elif call.op == "paged_attention":
             layer_idx = int(attrs["layer_index"])
             head_dim = int(attrs["head_dim"])
             sliding_window = int(attrs.get("sliding_window", 0))
-            sinks_w = bound_weights[0] if bound_weights else None
+            is_causal = bool(attrs.get("is_causal", self.manifest.metadata.is_causal))
+            has_indexer = bool(attrs.get("has_indexer", False))
+            has_sinks = (
+                (len(bound_weights) == 4)
+                if has_indexer
+                else (len(bound_weights) >= 1)
+            )
+            sinks_w = bound_weights[0] if has_sinks else None
+            idx_w_offset = 1 if has_sinks else 0
+            idx_qk_w = bound_weights[idx_w_offset] if has_indexer else None
+            idx_qn_w = bound_weights[idx_w_offset + 1] if has_indexer else None
+            idx_kn_w = bound_weights[idx_w_offset + 2] if has_indexer else None
+            idx_n_heads = int(attrs.get("indexer_n_heads", 0))
+            idx_kv_heads = int(attrs.get("indexer_kv_heads", 1))
+            idx_head_dim = int(attrs.get("indexer_head_dim", 0))
+            idx_budget = int(attrs.get("indexer_budget", 0))
+            idx_ratio = max(1, int(attrs.get("indexer_compress_ratio", 4)))
+            idx_eps = float(attrs.get("eps", self.manifest.metadata.rms_norm_eps))
+            idx_offset = bool(attrs.get("offset", False))
             scale = (
                 self.manifest.metadata.attention_multiplier
                 or (head_dim**-0.5)
             )
             paged_decode = core.paged_decode_attention
             paged_prefill = core.paged_prefill_attention
+            rotary = self.rotary
+            idx_rot_dim = int(
+                round(head_dim * self.manifest.metadata.partial_rotary_factor)
+            )
+            idx_rot_half = min(idx_head_dim // 2, idx_rot_dim // 2)
 
-            def _run_attn(
-                batch: ExecutionBatch,
-                cache: PagedKVCache,
-                query: tensorplay.Tensor,
-                _li=layer_idx,
-                _sc=scale,
-                _sw=sliding_window,
-                _sk=sinks_w,
-                _pd=paged_decode,
-                _pp=paged_prefill,
-            ) -> tensorplay.Tensor:
-                kv_arena = cache.kv if hasattr(cache, "kv") else cache
-                k_cache, v_cache = kv_arena.layer(_li)
-                if _sw > 0 or _sk is not None:
-                    out = _mixed_attention_portable(
-                        query,
-                        k_cache,
-                        v_cache,
-                        batch,
-                        scale=_sc,
-                        sliding_window=_sw,
-                        sinks=_sk,
-                    )
-                elif batch.all_decode:
-                    out = _pd(
-                        query,
-                        k_cache,
-                        v_cache,
-                        batch.block_tables,
-                        batch.sequence_lengths,
-                        batch.page_size,
-                    )
-                elif _pp is not None:
-                    out = _mixed_attention_triton(
-                        query,
-                        k_cache,
-                        v_cache,
-                        batch,
-                        paged_decode=_pd,
-                        paged_prefill=_pp,
-                    )
-                else:
-                    out = _mixed_attention_portable(
-                        query, k_cache, v_cache, batch, scale=_sc
-                    )
-                return out.reshape(query.shape[0], -1)
+            if not has_indexer:
+                def _run_attn(
+                    batch: ExecutionBatch,
+                    cache: PagedKVCache,
+                    query: tensorplay.Tensor,
+                    _li=layer_idx,
+                    _sc=scale,
+                    _sw=sliding_window,
+                    _sk=sinks_w,
+                    _ic=is_causal,
+                    _pd=paged_decode,
+                    _pp=paged_prefill,
+                ) -> tensorplay.Tensor:
+                    kv_arena = cache.kv if hasattr(cache, "kv") else cache
+                    k_cache, v_cache = kv_arena.layer(_li)
+                    if (not _ic) or _sw > 0 or _sk is not None:
+                        out = _mixed_attention_portable(
+                            query,
+                            k_cache,
+                            v_cache,
+                            batch,
+                            scale=_sc,
+                            sliding_window=_sw,
+                            sinks=_sk,
+                            is_causal=_ic,
+                        )
+                    elif batch.all_decode:
+                        out = _pd(
+                            query,
+                            k_cache,
+                            v_cache,
+                            batch.block_tables,
+                            batch.sequence_lengths,
+                            batch.page_size,
+                        )
+                    elif _pp is not None:
+                        out = _mixed_attention_triton(
+                            query,
+                            k_cache,
+                            v_cache,
+                            batch,
+                            paged_decode=_pd,
+                            paged_prefill=_pp,
+                        )
+                    else:
+                        out = _mixed_attention_portable(
+                            query, k_cache, v_cache, batch, scale=_sc
+                        )
+                    return out.reshape(query.shape[0], -1)
 
-            fn = _run_attn
+                fn = _run_attn
+            else:
+                qsa_cache = self._qsa_k_cache.setdefault(layer_idx, {})
+                idx_k_w = idx_qk_w[idx_n_heads * idx_head_dim :]
+                use_triton_qsa = self.kernel_policy.use_triton and self.device.type == "cuda"
+                qsa_arena_cap = idx_budget + idx_ratio + 64
+                if use_triton_qsa and layer_idx not in self._qsa_k_arenas:
+                    self._qsa_k_arenas[layer_idx] = tensorplay.zeros(
+                        (64, qsa_arena_cap, idx_kv_heads * idx_head_dim),
+                        dtype=self.dtype,
+                        device=self.device,
+                    )
+                qsa_arena = self._qsa_k_arenas.get(layer_idx)
+                qsa_write_fn = None
+                if use_triton_qsa:
+                    from megainfer.kernels.hyper_connection import qsa_k_cache_write
+
+                    qsa_write_fn = qsa_k_cache_write
+
+                def _apply_idx_rope(
+                    x: tensorplay.Tensor,
+                    pos: tensorplay.Tensor,
+                    _rot=rotary,
+                    _rh=idx_rot_half,
+                ) -> tensorplay.Tensor:
+                    if _rh <= 0:
+                        return x
+                    cos = _rot.cos.index_select(0, pos.long())[:, :_rh].to(x.dtype)
+                    sin = _rot.sin.index_select(0, pos.long())[:, :_rh].to(x.dtype)
+                    if x.ndim == 3:
+                        cos = cos.unsqueeze(1)
+                        sin = sin.unsqueeze(1)
+                    x1 = x[..., :_rh]
+                    x2 = x[..., _rh : 2 * _rh]
+                    rot_part = tensorplay.cat(
+                        (x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1
+                    )
+                    if 2 * _rh < int(x.shape[-1]):
+                        return tensorplay.cat((rot_part, x[..., 2 * _rh :]), dim=-1)
+                    return rot_part
+
+                def _run_qsa_attn(
+                    batch: ExecutionBatch,
+                    cache: PagedKVCache,
+                    query: tensorplay.Tensor,
+                    normed: tensorplay.Tensor,
+                    _self=self,
+                    _li=layer_idx,
+                    _sc=scale,
+                    _pd=paged_decode,
+                    _pp=paged_prefill,
+                    _iqkw=idx_qk_w,
+                    _ikw=idx_k_w,
+                    _iqnw=idx_qn_w,
+                    _iknw=idx_kn_w,
+                    _inh=idx_n_heads,
+                    _ikvh=idx_kv_heads,
+                    _ihd=idx_head_dim,
+                    _ib=idx_budget,
+                    _ir=idx_ratio,
+                    _ie=idx_eps,
+                    _ioff=idx_offset,
+                    _qc=qsa_cache,
+                    _qa=qsa_arena,
+                    _qw=qsa_write_fn,
+                ) -> tensorplay.Tensor:
+                    assert _iqkw is not None and _iqnw is not None and _iknw is not None
+                    kv_arena = cache.kv if hasattr(cache, "kv") else cache
+                    k_cache, v_cache = kv_arena.layer(_li)
+
+                    # Fast CUDA-Graph-safe decode path: when total_len <= budget + ratio - 1,
+                    # QSA is mathematically identical to dense paged decode; only K-indexer
+                    # history (13x smaller GEMM than Q+K) is written into the static GPU arena.
+                    if (
+                        batch.all_decode
+                        and _qa is not None
+                        and _qw is not None
+                        and (
+                            _self._in_graph_capture
+                            or max(batch.context_lengths) + 1 <= _ib + _ir - 1
+                        )
+                    ):
+                        k_idx_raw = F.linear(normed, _ikw)
+                        slots_t = (
+                            batch.gdn_state_indices[:, 0]
+                            if batch.gdn_state_indices is not None
+                            else batch.block_tables[:, 0]
+                        )
+                        _qw(k_idx_raw, slots_t, batch.positions, batch.token_active, _qa)
+                        out = _pd(
+                            query,
+                            k_cache,
+                            v_cache,
+                            batch.block_tables,
+                            batch.sequence_lengths,
+                            batch.page_size,
+                        )
+                        return out.reshape(query.shape[0], -1)
+
+                    max_total = max(
+                        (ctx_l + q_l for q_l, ctx_l in zip(batch.query_lengths, batch.context_lengths)),
+                        default=0,
+                    )
+                    if max_total <= _ib + _ir - 1:
+                        k_idx_raw = F.linear(normed, _ikw)
+                        q_idx_raw = None
+                    else:
+                        qk_idx = F.linear(normed, _iqkw)
+                        q_idx_raw, k_idx_raw = qk_idx.split(
+                            (_inh * _ihd, _ikvh * _ihd), dim=-1
+                        )
+                    # Maintain per-sequence raw indexer key history (syncing GPU arena if used).
+                    slots_list = (
+                        batch.gdn_state_indices[:, 0].to(device="cpu").tolist()
+                        if batch.gdn_state_indices is not None
+                        else batch.block_tables[:, 0].to(device="cpu").tolist()
+                    )
+                    slots: list[int] = [int(s) for s in slots_list]
+                    for seq_i, (q_len, ctx_len) in enumerate(
+                        zip(batch.query_lengths, batch.context_lengths)
+                    ):
+                        s_pos = batch.query_start_loc[seq_i]
+                        e_pos = s_pos + q_len
+                        slot = slots[seq_i]
+                        k_seg = k_idx_raw[s_pos:e_pos]
+                        if _qa is not None and slot < int(_qa.shape[0]) and ctx_len + q_len <= int(_qa.shape[1]):
+                            _qa[slot, ctx_len : ctx_len + q_len].copy_(k_seg)
+                        if ctx_len == 0 or slot not in _qc:
+                            _qc[slot] = k_seg.detach()
+                        else:
+                            prev = _qc[slot]
+                            if int(prev.shape[0]) < ctx_len and _qa is not None and slot < int(_qa.shape[0]):
+                                prev = _qa[slot, :ctx_len].clone()
+                            _qc[slot] = tensorplay.cat((prev[:ctx_len], k_seg.detach()), dim=0)
+
+                    # When every sequence fits inside indexer_budget + ratio - 1,
+                    # QSA is mathematically identical to dense causal attention.
+                    if max_total <= _ib + _ir - 1:
+                        if batch.all_decode:
+                            out = _pd(
+                                query,
+                                k_cache,
+                                v_cache,
+                                batch.block_tables,
+                                batch.sequence_lengths,
+                                batch.page_size,
+                            )
+                        elif _pp is not None:
+                            out = _mixed_attention_triton(
+                                query,
+                                k_cache,
+                                v_cache,
+                                batch,
+                                paged_decode=_pd,
+                                paged_prefill=_pp,
+                            )
+                        else:
+                            out = _mixed_attention_portable(
+                                query, k_cache, v_cache, batch, scale=_sc
+                            )
+                        return out.reshape(query.shape[0], -1)
+                    assert q_idx_raw is not None
+
+                    # Long-context sparse QSA block-pooled top-k attention.
+                    eff_iqn = _iqnw.float() + 1.0 if _ioff else _iqnw.float()
+                    eff_ikn = _iknw.float() + 1.0 if _ioff else _iknw.float()
+                    num_kv_h = int(k_cache.shape[2])
+                    num_q_h = int(query.shape[1])
+                    repeats = num_q_h // num_kv_h
+                    page_size = int(k_cache.shape[1])
+                    outputs: list[tensorplay.Tensor] = []
+                    for seq_i, (q_len, ctx_len) in enumerate(
+                        zip(batch.query_lengths, batch.context_lengths)
+                    ):
+                        s_pos = batch.query_start_loc[seq_i]
+                        e_pos = s_pos + q_len
+                        total_l = ctx_len + q_len
+                        num_pages = (total_l + page_size - 1) // page_size
+                        page_ids = batch.block_tables[seq_i, :num_pages].to(
+                            tensorplay.long
+                        )
+                        k_pages = k_cache.index_select(0, page_ids).reshape(
+                            num_pages * page_size, num_kv_h, -1
+                        )[:total_l]
+                        v_pages = v_cache.index_select(0, page_ids).reshape(
+                            num_pages * page_size, num_kv_h, -1
+                        )[:total_l]
+                        if repeats > 1:
+                            k_pages = k_pages.repeat_interleave(repeats, dim=1)
+                            v_pages = v_pages.repeat_interleave(repeats, dim=1)
+                        q_seq = query[s_pos:e_pos].transpose(0, 1).unsqueeze(0)
+                        k_seq = k_pages.transpose(0, 1).unsqueeze(0)
+                        v_seq = v_pages.transpose(0, 1).unsqueeze(0)
+                        q_pos = tensorplay.arange(
+                            ctx_len, total_l, device=query.device
+                        )
+                        kv_pos = tensorplay.arange(total_l, device=query.device)
+                        causal = kv_pos.unsqueeze(0) <= q_pos.unsqueeze(1)
+                        if total_l <= _ib + _ir - 1:
+                            attn = F.scaled_dot_product_attention(
+                                q_seq, k_seq, v_seq, attn_mask=causal, scale=_sc
+                            )
+                        else:
+                            k_all = _qc[slots[seq_i]][:total_l].float()
+                            n_blks = (total_l + _ir - 1) // _ir
+                            pad_n = n_blks * _ir - total_l
+                            if pad_n > 0:
+                                k_pad = tensorplay.cat(
+                                    (
+                                        k_all,
+                                        tensorplay.zeros(
+                                            (pad_n, _ihd),
+                                            dtype=tensorplay.float32,
+                                            device=k_all.device,
+                                        ),
+                                    ),
+                                    dim=0,
+                                )
+                            else:
+                                k_pad = k_all
+                            k_blk = k_pad.view(n_blks, _ir, _ihd).mean(dim=1)
+                            k_blk = (
+                                k_blk
+                                * tensorplay.rsqrt(
+                                    k_blk.square().mean(dim=-1, keepdim=True) + _ie
+                                )
+                                * eff_ikn
+                            )
+                            blk_pos = (
+                                tensorplay.arange(n_blks, device=query.device) * _ir
+                            )
+                            k_blk = _apply_idx_rope(k_blk, blk_pos)
+
+                            q_i = q_idx_raw[s_pos:e_pos].view(q_len, _inh, _ihd).float()
+                            q_i = (
+                                q_i
+                                * tensorplay.rsqrt(
+                                    q_i.square().mean(dim=-1, keepdim=True) + _ie
+                                )
+                                * eff_iqn
+                            )
+                            q_i = _apply_idx_rope(q_i, q_pos)
+
+                            # [q_len, _inh, n_blks] -> relu -> sum over heads -> [q_len, n_blks]
+                            blk_scores = F.relu(
+                                tensorplay.einsum("qhd,bd->qhb", q_i, k_blk)
+                            ).sum(dim=1)
+                            tok_scores = blk_scores.repeat_interleave(_ir, dim=1)[
+                                :, :total_l
+                            ]
+                            tok_scores = tensorplay.where(
+                                causal,
+                                tok_scores,
+                                tensorplay.full_like(tok_scores, -1e9),
+                            )
+                            width = min(total_l, _ib + _ir - 1)
+                            _, top_idx = tensorplay.topk(tok_scores, width, dim=-1)
+                            sparse_mask = tensorplay.zeros(
+                                (q_len, total_l),
+                                dtype=tensorplay.bool,
+                                device=query.device,
+                            )
+                            sparse_mask.scatter_(
+                                1,
+                                top_idx,
+                                tensorplay.ones_like(top_idx, dtype=tensorplay.bool),
+                            )
+                            sparse_mask = sparse_mask & causal
+                            attn = F.scaled_dot_product_attention(
+                                q_seq, k_seq, v_seq, attn_mask=sparse_mask, scale=_sc
+                            )
+                        outputs.append(attn.squeeze(0).transpose(0, 1))
+                    return tensorplay.cat(outputs, dim=0).reshape(query.shape[0], -1)
+
+                fn = _run_qsa_attn
         elif call.op == "silu_mul":
             silu_fn = core.silu_and_mul
             fn = lambda batch, cache, gate_up, _f=silu_fn: _f(gate_up)
@@ -2293,6 +3388,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             route_scale = float(attrs.get("routed_scaling_factor", 1.0))
             swiglu_limit = float(attrs.get("swiglu_limit", 0.0))
             swiglu_alpha = float(attrs.get("swiglu_alpha", 1.702))
+            do_tp_reduce = self.tp_size > 1 and not bool(
+                attrs.get("defer_tp_reduce", False)
+            )
             use_portable_moe = (
                 not self.kernel_policy.use_triton
                 or router_bias is not None
@@ -2301,7 +3399,118 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             )
             gu_int4 = self._int4_moe_weights.get(call.weights[1])
             dn_int4 = self._int4_moe_weights.get(call.weights[2])
-            if gu_int4 is not None and dn_int4 is not None:
+            gu_fp8 = self._fp8_moe_weights.get(call.weights[1])
+            dn_fp8 = self._fp8_moe_weights.get(call.weights[2])
+            if gu_fp8 is not None and dn_fp8 is not None:
+                moe_kernels = self.kernel_bindings.moe
+                linear_fn = core.linear
+                supports_triton_fp8 = False
+                if (
+                    self.kernel_policy.use_triton
+                    and self.device.type == "cuda"
+                    and router_bias is None
+                    and gate_up_bias is None
+                    and swiglu_limit == 0.0
+                ):
+                    dev_idx = (
+                        int(self.device.index)
+                        if self.device.index is not None and self.device.index >= 0
+                        else int(tensorplay.cuda.current_device())
+                    )
+                    props = tensorplay.cuda.get_device_properties(dev_idx)
+                    supports_triton_fp8 = (int(props.major), int(props.minor)) >= (8, 9)
+                if supports_triton_fp8:
+                    from megainfer.kernels.moe_grouped_fp8 import (
+                        routed_moe_grouped_fp8,
+                    )
+
+                    def _run_cuda_fp8_moe(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        x: tensorplay.Tensor,
+                        _gw=gate_w,
+                        _gu=gu_fp8,
+                        _dn=dn_fp8,
+                        _sb=score_bias,
+                        _tk=top_k,
+                        _nt=norm_topk,
+                        _sf=scoring_func,
+                        _rs=route_scale,
+                        _mk=moe_kernels,
+                        _lf=linear_fn,
+                        _fp8_fn=routed_moe_grouped_fp8,
+                    ) -> tensorplay.Tensor:
+                        router_logits = _lf(x, _gw)
+                        if _sf == "sigmoid" or _sb is not None:
+                            scores = tensorplay.sigmoid(router_logits.float())
+                            choice = (
+                                scores + _sb.float() if _sb is not None else scores
+                            )
+                            _, topk_ids = tensorplay.topk(choice, _tk, dim=-1)
+                            topk_weights = scores.gather(-1, topk_ids)
+                            if _nt:
+                                topk_weights = topk_weights / (
+                                    topk_weights.sum(dim=-1, keepdim=True) + 1e-20
+                                )
+                            topk_ids = topk_ids.to(tensorplay.int32)
+                            topk_weights = topk_weights.to(tensorplay.float32)
+                        elif _tk == 1:
+                            topk_weights, topk_ids = _mk.top1(
+                                router_logits, normalize=_nt
+                            )
+                        else:
+                            topk_weights, topk_ids = _mk.topk(
+                                router_logits, _tk, normalize=_nt
+                            )
+                        out = _fp8_fn(
+                            x,
+                            _gu.weight,
+                            _gu.scale_inv,
+                            _dn.weight,
+                            _dn.scale_inv,
+                            topk_ids,
+                            topk_weights,
+                            expert_offset=_gu.expert_offset,
+                        )
+                        out = out * _rs if _rs != 1.0 else out
+                        if do_tp_reduce:
+                            self._all_reduce(out)
+                        return out
+
+                    fn = _run_cuda_fp8_moe
+                else:
+                    def _run_portable_fp8_moe(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        x: tensorplay.Tensor,
+                        _gw=gate_w,
+                        _gu=gu_fp8,
+                        _dn=dn_fp8,
+                        _sb=score_bias,
+                        _rb=router_bias,
+                        _tk=top_k,
+                        _nt=norm_topk,
+                        _sf=scoring_func,
+                        _rs=route_scale,
+                    ) -> tensorplay.Tensor:
+                        out = _portable_fp8_moe_ffn(
+                            x,
+                            _gw,
+                            _gu,
+                            _dn,
+                            top_k=_tk,
+                            norm_topk_prob=_nt,
+                            scoring_func=_sf,
+                            score_bias=_sb,
+                            router_bias=_rb,
+                        )
+                        out = out * _rs if _rs != 1.0 else out
+                        if do_tp_reduce:
+                            self._all_reduce(out)
+                        return out
+
+                    fn = _run_portable_fp8_moe
+            elif gu_int4 is not None and dn_int4 is not None:
                 moe_kernels = self.kernel_bindings.moe
                 linear_fn = core.linear
                 use_marlin = (
@@ -2398,7 +3607,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                                 cap_fn=lambda g, u, _gs, _us: F.silu(g) * u,
                             )
                         out = out * _rs if _rs != 1.0 else out
-                        if self.tp_size > 1:
+                        if do_tp_reduce:
                             self._all_reduce(out)
                         return out
 
@@ -2438,7 +3647,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                             swiglu_alpha=_alp,
                         )
                         out = out * _rs if _rs != 1.0 else out
-                        if self.tp_size > 1:
+                        if do_tp_reduce:
                             self._all_reduce(out)
                         return out
 
@@ -2518,7 +3727,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         )
                         out = routed_impl(x, _guw, _dw, topk_ids, topk_weights)
                     out = out * _rs if _rs != 1.0 else out
-                    if self.tp_size > 1:
+                    if do_tp_reduce:
                         self._all_reduce(out)
                     return out
 
@@ -2558,7 +3767,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         swiglu_alpha=_alp,
                     )
                     out = out * _rs if _rs != 1.0 else out
-                    if self.tp_size > 1:
+                    if do_tp_reduce:
                         self._all_reduce(out)
                     return out
 
@@ -2576,18 +3785,29 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             if len(bound_weights) == 7:
                 qkvz_w, ba_w, conv_w, a_log, dt_bias, gdn_norm_w, out_w = bound_weights
                 gdn_li = int(attrs.get("layer_index", 0))
-                n_kh = int(attrs["num_key_heads"])
-                n_vh = int(attrs["num_value_heads"])
+                n_kh = _tp_div(int(attrs["num_key_heads"]), self.tp_size, "num_key_heads")
+                n_vh = _tp_div(
+                    int(attrs["num_value_heads"]), self.tp_size, "num_value_heads"
+                )
                 k_hd = int(attrs["key_head_dim"])
                 v_hd = int(attrs["value_head_dim"])
                 conv_k = int(attrs.get("conv_kernel_dim", 4))
                 gdn_eps = float(attrs.get("eps", self.manifest.metadata.rms_norm_eps))
+                out_gate_type = str(attrs.get("output_gate_type", "silu")).lower()
                 k_width = n_kh * k_hd
                 v_width = n_vh * v_hd
                 conv_width = 2 * k_width + v_width
                 key_repeat = n_vh // n_kh
                 gdn_scale = k_hd**-0.5
                 use_triton_gdn = self.kernel_policy.use_triton
+                needs_tp_reduce = self.tp_size > 1
+                reduce_fn = self._all_reduce
+                gdn_pack_key = f"{call.weights[0]}|{call.weights[1]}"
+                qkvz_rows = int(qkvz_w.shape[0])
+                w_qkvz_ba = self._gdn_packed_weights.get(gdn_pack_key)
+                if w_qkvz_ba is None and qkvz_w.dtype == ba_w.dtype:
+                    w_qkvz_ba = tensorplay.cat((qkvz_w, ba_w), dim=0).contiguous()
+                    self._gdn_packed_weights[gdn_pack_key] = w_qkvz_ba
 
                 def _delta_step_portable(
                     q: tensorplay.Tensor,
@@ -2642,6 +3862,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     _li=gdn_li,
                     _qkvz=qkvz_w,
                     _ba=ba_w,
+                    _qkvz_ba=w_qkvz_ba,
+                    _qr=qkvz_rows,
                     _cw=conv_w,
                     _al=a_log,
                     _db=dt_bias,
@@ -2661,8 +3883,12 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     state_indices = batch.gdn_state_indices
                     if state_indices is None or not hasattr(cache, "gdn"):
                         raise ManifestError("GDN layer requires HybridCache with gdn_state_indices")
-                    qkvz = F.linear(x, _qkvz)
-                    ba = F.linear(x, _ba)
+                    if _qkvz_ba is not None:
+                        qkvz_ba = F.linear(x, _qkvz_ba)
+                        qkvz, ba = qkvz_ba.split((_qr, int(_qkvz_ba.shape[0]) - _qr), dim=-1)
+                    else:
+                        qkvz = F.linear(x, _qkvz)
+                        ba = F.linear(x, _ba)
                     mixed_qkv, z = qkvz.split((_cwid, _vwid), dim=-1)
                     b, a = ba.chunk(2, dim=-1)
                     conv_cache, rec_cache = cache.gdn.layer(_li)
@@ -2773,22 +3999,623 @@ class ManifestModel(MTPTargetMixin, nn.Module):
 
                     if (triton_dec or triton_pre) and _core.gdn_gated_rms_norm is not None:
                         gated = _core.gdn_gated_rms_norm(
-                            gdn_core, z.view(int(x.shape[0]), _nvh, _vhd), _nw, _eps
+                            gdn_core,
+                            z.view(int(x.shape[0]), _nvh, _vhd),
+                            _nw,
+                            _eps,
+                            gate_mode=out_gate_type,
                         ).reshape(int(x.shape[0]), _vwid)
                     else:
                         nf = gdn_core.reshape(-1, _vhd).float()
                         nf = nf * tensorplay.rsqrt(nf.square().mean(dim=-1, keepdim=True) + _eps)
                         nf = nf * _nw.float()
-                        gated = (nf * F.silu(z.reshape(-1, _vhd).float())).to(x.dtype).reshape(
+                        zf = z.reshape(-1, _vhd).float()
+                        z_act = (
+                            tensorplay.sigmoid(zf)
+                            if out_gate_type == "sigmoid"
+                            else F.silu(zf)
+                        )
+                        gated = (nf * z_act).to(x.dtype).reshape(
                             int(x.shape[0]), _vwid
                         )
-                    return F.linear(gated, _ow)
+                    out = F.linear(gated, _ow)
+                    if needs_tp_reduce:
+                        reduce_fn(out)
+                    return out
 
                 fn = _run_gdn
             else:
                 fn = lambda batch, cache, q, k, v, g, b: _portable_gated_delta_net(
                     q, k, v, g, b
                 )
+        elif call.op == "hc_init":
+            hc_c = int(attrs["hc_count"])
+
+            def _run_hc_init(
+                batch: ExecutionBatch,
+                cache: PagedKVCache,
+                x: tensorplay.Tensor,
+                _hc=hc_c,
+            ) -> tensorplay.Tensor:
+                return x.unsqueeze(1).expand(int(x.shape[0]), _hc, int(x.shape[-1])).contiguous()
+
+            fn = _run_hc_init
+        elif call.op == "hc_mix":
+            hc_c = int(attrs["hc_count"])
+            hc_eps = float(attrs.get("eps", self.manifest.metadata.rms_norm_eps))
+            hc_off = bool(attrs.get("offset", True))
+            w_norm, w_down, w_up = bound_weights[0], bound_weights[1], bound_weights[2]
+            w_inject = bound_weights[3] if len(bound_weights) > 3 else None
+            inv_hc = 1.0 / float(hc_c)
+            linear_fn = core.linear
+            if self.kernel_policy.use_triton and self.device.type == "cuda":
+                from megainfer.kernels.hyper_connection import (
+                    hc_gated_stream_mean,
+                    hc_grouped_rms_norm,
+                    hc_silu_up_gated_mean_fused,
+                )
+
+                if w_inject is not None:
+                    pack_key = f"{call.weights[1]}|{call.weights[3]}"
+                    lowrank_dim = int(w_down.shape[0])
+                    can_fuse_up = (
+                        lowrank_dim > 0
+                        and (lowrank_dim & (lowrank_dim - 1)) == 0
+                        and lowrank_dim <= 512
+                    )
+                    w_di = self._hc_packed_weights.get(pack_key)
+                    if w_di is None:
+                        w_di = tensorplay.cat((w_down, w_inject), dim=0).contiguous()
+                        self._hc_packed_weights[pack_key] = w_di
+
+                    def _run_hc_mix_triton_packed(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        streams: tensorplay.Tensor,
+                        _hc=hc_c,
+                        _eps=hc_eps,
+                        _off=hc_off,
+                        _wn=w_norm,
+                        _wdi=w_di,
+                        _lr=lowrank_dim,
+                        _wu=w_up,
+                        _ihc=inv_hc,
+                        _lf=linear_fn,
+                        _gn=hc_grouped_rms_norm,
+                        _gm=hc_gated_stream_mean,
+                        _fu=hc_silu_up_gated_mean_fused,
+                        _cfu=can_fuse_up,
+                    ) -> Any:
+                        xn = _gn(streams, _wn, _eps, offset=_off)
+                        di = _lf(xn, _wdi)
+                        if _cfu and batch.all_decode:
+                            mixed = _fu(xn, di, _wu, hc=_hc, lowrank=_lr)
+                        else:
+                            lo = F.silu(di[:, :_lr] * _ihc)
+                            gate = _lf(lo, _wu)
+                            mixed = _gm(xn, gate, _hc)
+                        return mixed, di[:, _lr:]
+
+                    fn = _run_hc_mix_triton_packed
+                else:
+                    lowrank_dim = int(w_down.shape[0])
+                    can_fuse_up = (
+                        lowrank_dim > 0
+                        and (lowrank_dim & (lowrank_dim - 1)) == 0
+                        and lowrank_dim <= 512
+                    )
+
+                    def _run_hc_mix_triton(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        streams: tensorplay.Tensor,
+                        _hc=hc_c,
+                        _eps=hc_eps,
+                        _off=hc_off,
+                        _wn=w_norm,
+                        _wd=w_down,
+                        _lr=lowrank_dim,
+                        _wu=w_up,
+                        _ihc=inv_hc,
+                        _lf=linear_fn,
+                        _gn=hc_grouped_rms_norm,
+                        _gm=hc_gated_stream_mean,
+                        _fu=hc_silu_up_gated_mean_fused,
+                        _cfu=can_fuse_up,
+                    ) -> Any:
+                        xn = _gn(streams, _wn, _eps, offset=_off)
+                        d_out = _lf(xn, _wd)
+                        if _cfu and batch.all_decode:
+                            return _fu(xn, d_out, _wu, hc=_hc, lowrank=_lr)
+                        lo = F.silu(d_out * _ihc)
+                        gate = _lf(lo, _wu)
+                        return _gm(xn, gate, _hc)
+
+                    fn = _run_hc_mix_triton
+            else:
+                def _run_hc_mix(
+                    batch: ExecutionBatch,
+                    cache: PagedKVCache,
+                    streams: tensorplay.Tensor,
+                    _hc=hc_c,
+                    _eps=hc_eps,
+                    _off=hc_off,
+                    _wn=w_norm,
+                    _wd=w_down,
+                    _wu=w_up,
+                    _wi=w_inject,
+                    _ihc=inv_hc,
+                    _lf=linear_fn,
+                ) -> Any:
+                    t_len, _, h_dim = (
+                        int(streams.shape[0]),
+                        int(streams.shape[1]),
+                        int(streams.shape[2]),
+                    )
+                    xf = streams.float()
+                    inv_rms = tensorplay.rsqrt(
+                        xf.square().mean(dim=-1, keepdim=True) + _eps
+                    )
+                    wn_f = (_wn.float() + 1.0 if _off else _wn.float()).reshape(
+                        1, _hc, h_dim
+                    )
+                    xn_f = xf * inv_rms * wn_f
+                    xn = xn_f.to(streams.dtype).reshape(t_len, _hc * h_dim)
+                    lo = F.silu(_lf(xn, _wd) * _ihc)
+                    gate = _lf(lo, _wu)
+                    mixed = (
+                        (
+                            xn_f.reshape(t_len, _hc * h_dim)
+                            * tensorplay.sigmoid(gate.float())
+                        )
+                        .reshape(t_len, _hc, h_dim)
+                        .mean(dim=1)
+                        .to(streams.dtype)
+                    )
+                    if _wi is not None:
+                        inject = _lf(xn, _wi)
+                        return mixed, inject
+                    return mixed
+
+                fn = _run_hc_mix
+        elif call.op == "hc_combine":
+            hc_c = int(attrs["hc_count"])
+            inv_hc = 1.0 / float(hc_c)
+            if self.kernel_policy.use_triton and self.device.type == "cuda":
+                from megainfer.kernels.hyper_connection import hc_combine_fused
+
+                fn = (
+                    lambda batch, cache, streams, block_out, inject, _cf=hc_combine_fused: _cf(
+                        streams, block_out, inject
+                    )
+                )
+            else:
+                def _run_hc_combine(
+                    batch: ExecutionBatch,
+                    cache: PagedKVCache,
+                    streams: tensorplay.Tensor,
+                    block_out: tensorplay.Tensor,
+                    inject: tensorplay.Tensor,
+                    _ihc=inv_hc,
+                ) -> tensorplay.Tensor:
+                    w = (
+                        (2.0 * tensorplay.sigmoid(inject.float() * _ihc))
+                        .to(streams.dtype)
+                        .unsqueeze(-1)
+                    )
+                    return streams + block_out.unsqueeze(1) * w
+
+                fn = _run_hc_combine
+        elif call.op == "ple_ngram":
+            ple_li = int(attrs["layer_index"])
+            hc_c = int(attrs.get("hc_count", 1))
+            n_gram = int(attrs["ngram_size"])
+            per_gram = int(attrs["heads_per_ngram"])
+            conv_k = int(attrs["conv_kernel_size"])
+            eos_id = int(attrs.get("eos_token_id", 0))
+            ple_eps = float(attrs.get("eps", self.manifest.metadata.rms_norm_eps))
+            ple_off = bool(attrs.get("offset", True))
+            (
+                ple_key_w,
+                ple_val_w,
+                ple_nk_w,
+                ple_nq_w,
+                ple_nc_w,
+                ple_conv_w,
+            ) = bound_weights
+            n_heads = (n_gram - 1) * per_gram
+            n_prev = n_gram - 1
+            dil = n_gram
+            hist_len = (conv_k - 1) * dil
+            ple_table = self._ple_tables.setdefault(ple_li, _CPUPLEShardedTable())
+            ple_states = self._ple_runtime_state.setdefault(ple_li, {})
+            ple_prev = self._ple_prev_tokens.setdefault(ple_li, {})
+            linear_fn = core.linear
+
+            if self.kernel_policy.use_triton and self.device.type == "cuda":
+                from megainfer.kernels.hyper_connection import (
+                    hc_grouped_rms_norm,
+                    ple_dilated_conv_decode,
+                )
+
+                h_dim_meta = int(self.manifest.metadata.hidden_size)
+                hc_dim_meta = hc_c * h_dim_meta
+                if ple_li not in self._ple_conv_arenas:
+                    self._ple_conv_arenas[ple_li] = tensorplay.zeros(
+                        (64, hist_len, hc_dim_meta),
+                        dtype=tensorplay.float32,
+                        device=self.device,
+                    )
+                conv_arena = self._ple_conv_arenas[ple_li]
+                default_slots = tensorplay.arange(
+                    64, dtype=tensorplay.int32, device=self.device
+                )
+                ple_emb_slot = slot_index.setdefault(
+                    f"__ple_emb_{ple_li}", len(slot_index)
+                )
+                ple_hash_cache: dict[str, Any] = {}
+
+                def _ple_cpu_lookup(
+                    batch: ExecutionBatch,
+                    cache: PagedKVCache,
+                    input_ids: tensorplay.Tensor,
+                    _self=self,
+                    _ng=n_gram,
+                    _pg=per_gram,
+                    _nh=n_heads,
+                    _np=n_prev,
+                    _eos=eos_id,
+                    _tbl=ple_table,
+                    _prev=ple_prev,
+                    _hc_meta=ple_hash_cache,
+                    _dev=self.device,
+                    _dt=self.dtype,
+                    _in_w=int(ple_key_w.shape[1]),
+                ) -> tensorplay.Tensor:
+                    t_len = int(input_ids.shape[0])
+                    if _self._in_graph_capture:
+                        return tensorplay.zeros((t_len, _in_w), dtype=_dt, device=_dev)
+                    toks_cpu = (
+                        input_ids.to(device="cpu").numpy().astype(np.int64, copy=False)
+                    )
+                    if "mult" not in _hc_meta:
+                        assert _tbl.layer_multipliers is not None
+                        assert _tbl.ngram_heads_offsets is not None
+                        assert _tbl.ngram_heads_vocab_sizes is not None
+                        _hc_meta["mult"] = [int(v) for v in _tbl.layer_multipliers.tolist()]
+                        _hc_meta["h_off"] = [int(v) for v in _tbl.ngram_heads_offsets.tolist()]
+                        _hc_meta["h_voc"] = [int(v) for v in _tbl.ngram_heads_vocab_sizes.tolist()]
+                    mult = _hc_meta["mult"]
+                    h_off = _hc_meta["h_off"]
+                    h_voc = _hc_meta["h_voc"]
+                    mask64 = 0xFFFFFFFFFFFFFFFF
+
+                    if batch.host_state_slots is not None:
+                        seq_slots = [int(s) for s in batch.host_state_slots]
+                    elif batch.gdn_state_indices is not None:
+                        seq_slots = [
+                            int(s)
+                            for s in batch.gdn_state_indices[:, 0]
+                            .to(device="cpu")
+                            .tolist()
+                        ]
+                    else:
+                        seq_slots = list(range(len(batch.query_lengths)))
+
+                    rows = np.empty(t_len * _nh, dtype=np.int64)
+                    for seq_i, (q_len, ctx_len) in enumerate(
+                        zip(batch.query_lengths, batch.context_lengths)
+                    ):
+                        s_pos = batch.query_start_loc[seq_i]
+                        slot = seq_slots[seq_i]
+                        if ctx_len == 0 or slot not in _prev:
+                            prev_buf: list[int] = []
+                            _prev[slot] = prev_buf
+                        else:
+                            prev_buf = _prev[slot]
+
+                        for loc_t in range(q_len):
+                            tok_idx = s_pos + loc_t
+                            cur_tok = int(toks_cpu[tok_idx])
+                            ctx = [cur_tok]
+                            cut = False
+                            for s in range(1, _ng):
+                                if cut or s > len(prev_buf):
+                                    cut = True
+                                    ctx.append(_eos)
+                                else:
+                                    pt = prev_buf[-s]
+                                    if pt < 0 or pt == _eos:
+                                        cut = True
+                                        ctx.append(_eos)
+                                    else:
+                                        ctx.append(pt)
+                            row_base = tok_idx * _nh
+                            for n in range(2, _ng + 1):
+                                mixed = (ctx[0] * mult[0]) & mask64
+                                for j in range(1, n):
+                                    mixed ^= (ctx[j] * mult[j]) & mask64
+                                base = (n - 2) * _pg
+                                for g in range(_pg):
+                                    hi = base + g
+                                    rows[row_base + hi] = (
+                                        (mixed % h_voc[hi]) + h_off[hi]
+                                    )
+                            prev_buf.append(cur_tok)
+                            if len(prev_buf) > _np:
+                                del prev_buf[:-_np]
+
+                    emb_np = _tbl.lookup(rows).reshape(t_len, -1)
+                    return tensorplay.from_numpy(emb_np).to(device=_dev, dtype=_dt)
+
+                def _ple_gpu_apply(
+                    batch: ExecutionBatch,
+                    cache: PagedKVCache,
+                    emb: tensorplay.Tensor,
+                    streams: tensorplay.Tensor,
+                    _hc=hc_c,
+                    _ck=conv_k,
+                    _dil=dil,
+                    _hist=hist_len,
+                    _eps=ple_eps,
+                    _off=ple_off,
+                    _kw=ple_key_w,
+                    _vw=ple_val_w,
+                    _nk=ple_nk_w,
+                    _nq=ple_nq_w,
+                    _nc=ple_nc_w,
+                    _cw=ple_conv_w,
+                    _arena=conv_arena,
+                    _dslots=default_slots,
+                    _lf=linear_fn,
+                    _gn=hc_grouped_rms_norm,
+                    _conv_dec=ple_dilated_conv_decode,
+                ) -> tensorplay.Tensor:
+                    t_len = int(emb.shape[0])
+                    h_dim = int(streams.shape[-1])
+                    hc_dim = _hc * h_dim
+                    key = _lf(emb, _kw).view(t_len, _hc, h_dim)
+                    val = _lf(emb, _vw)  # [T, H]
+
+                    streams_3d = (
+                        streams if streams.ndim == 3 else streams.unsqueeze(1)
+                    )
+                    key_n = _gn(key, _nk, _eps, offset=_off).view(t_len, _hc, h_dim).float()
+                    qry_n = _gn(streams_3d, _nq, _eps, offset=_off).view(t_len, _hc, h_dim).float()
+                    s_dot = (key_n * qry_n).sum(dim=-1, keepdim=True) * (
+                        1.0 / math.sqrt(float(h_dim))
+                    )
+                    mag = tensorplay.sqrt(tensorplay.clamp(s_dot.abs(), min=1e-6))
+                    gate = tensorplay.sigmoid(tensorplay.sign(s_dot) * mag)
+                    gated = (val.float().unsqueeze(1) * gate).to(streams.dtype)
+                    normed_c = _gn(gated, _nc, _eps, offset=_off).float()  # [T, hc*H]
+
+                    if batch.all_decode:
+                        slots_t = (
+                            batch.gdn_state_indices[:, 0]
+                            if batch.gdn_state_indices is not None
+                            else _dslots[:t_len]
+                        )
+                        conv_out_all = _conv_dec(
+                            normed_c,
+                            _arena,
+                            _cw,
+                            slots_t,
+                            batch.token_active,
+                            conv_k=_ck,
+                            dilation=_dil,
+                        )
+                    else:
+                        w_conv = _cw.reshape(hc_dim, _ck).float()
+                        conv_out_all = tensorplay.empty(
+                            (t_len, hc_dim),
+                            dtype=tensorplay.float32,
+                            device=streams.device,
+                        )
+                        if batch.gdn_state_indices is not None:
+                            seq_slots = [
+                                int(s)
+                                for s in batch.gdn_state_indices[:, 0]
+                                .to(device="cpu")
+                                .tolist()
+                            ]
+                        else:
+                            seq_slots = list(range(len(batch.query_lengths)))
+                        for seq_i, (q_len, ctx_len) in enumerate(
+                            zip(batch.query_lengths, batch.context_lengths)
+                        ):
+                            s_pos = batch.query_start_loc[seq_i]
+                            e_pos = s_pos + q_len
+                            slot = seq_slots[seq_i]
+                            conv_buf = _arena[slot]
+                            if ctx_len == 0:
+                                conv_buf.zero_()
+                            padded = tensorplay.cat(
+                                (conv_buf, normed_c[s_pos:e_pos]), dim=0
+                            )
+                            conv_buf.copy_(padded[-_hist:])
+                            acc: tensorplay.Tensor | None = None
+                            for k_i in range(_ck):
+                                tap_start = _hist - (_ck - 1 - k_i) * _dil
+                                shifted = padded[tap_start : tap_start + q_len]
+                                term = shifted * w_conv[:, k_i].unsqueeze(0)
+                                acc = term if acc is None else (acc + term)
+                            assert acc is not None
+                            conv_out_all[s_pos:e_pos] = F.silu(acc)
+
+                    out_3d = (
+                        streams_3d
+                        + gated
+                        + conv_out_all.to(streams.dtype).view(t_len, _hc, h_dim)
+                    )
+                    return out_3d if streams.ndim == 3 else out_3d.squeeze(1)
+
+                return (
+                    _LaunchStep(
+                        fn=_ple_cpu_lookup,
+                        in_slots=(in_slots[0],),
+                        out_slots=(ple_emb_slot,),
+                        host_break=True,
+                    ),
+                    _LaunchStep(
+                        fn=_ple_gpu_apply,
+                        in_slots=(ple_emb_slot, in_slots[1]),
+                        out_slots=out_slots,
+                        host_break=False,
+                    ),
+                )
+
+            def _run_ple_ngram(
+                batch: ExecutionBatch,
+                cache: PagedKVCache,
+                input_ids: tensorplay.Tensor,
+                streams: tensorplay.Tensor,
+                _hc=hc_c,
+                _ng=n_gram,
+                _pg=per_gram,
+                _nh=n_heads,
+                _np=n_prev,
+                _ck=conv_k,
+                _dil=dil,
+                _hist=hist_len,
+                _eos=eos_id,
+                _eps=ple_eps,
+                _off=ple_off,
+                _kw=ple_key_w,
+                _vw=ple_val_w,
+                _nk=ple_nk_w,
+                _nq=ple_nq_w,
+                _nc=ple_nc_w,
+                _cw=ple_conv_w,
+                _tbl=ple_table,
+                _st=ple_states,
+                _lf=linear_fn,
+            ) -> tensorplay.Tensor:
+                t_len = int(input_ids.shape[0])
+                h_dim = int(streams.shape[-1])
+                hc_dim = _hc * h_dim
+                toks_cpu = input_ids.to(device="cpu").numpy().astype(np.int64, copy=False)
+                assert _tbl.layer_multipliers is not None
+                assert _tbl.ngram_heads_offsets is not None
+                assert _tbl.ngram_heads_vocab_sizes is not None
+                mult = [int(v) for v in _tbl.layer_multipliers.tolist()]
+                h_off = [int(v) for v in _tbl.ngram_heads_offsets.tolist()]
+                h_voc = [int(v) for v in _tbl.ngram_heads_vocab_sizes.tolist()]
+                mask64 = 0xFFFFFFFFFFFFFFFF
+
+                rows = np.empty(t_len * _nh, dtype=np.int64)
+                seq_slots: list[int] = []
+                for seq_i, (q_len, ctx_len) in enumerate(
+                    zip(batch.query_lengths, batch.context_lengths)
+                ):
+                    s_pos = batch.query_start_loc[seq_i]
+                    slot = (
+                        int(batch.gdn_state_indices[seq_i, 0].item())
+                        if batch.gdn_state_indices is not None
+                        else seq_i
+                    )
+                    seq_slots.append(slot)
+                    if ctx_len == 0 or slot not in _st:
+                        prev_buf: list[int] = []
+                        conv_buf = tensorplay.zeros(
+                            (_hist, hc_dim),
+                            dtype=tensorplay.float32,
+                            device=streams.device,
+                        )
+                        _st[slot] = (prev_buf, conv_buf)
+                    else:
+                        prev_buf, conv_buf = _st[slot]
+
+                    for loc_t in range(q_len):
+                        tok_idx = s_pos + loc_t
+                        cur_tok = int(toks_cpu[tok_idx])
+                        ctx = [cur_tok]
+                        cut = False
+                        for s in range(1, _ng):
+                            if cut or s > len(prev_buf):
+                                cut = True
+                                ctx.append(_eos)
+                            else:
+                                pt = prev_buf[-s]
+                                if pt < 0 or pt == _eos:
+                                    cut = True
+                                    ctx.append(_eos)
+                                else:
+                                    ctx.append(pt)
+                        row_base = tok_idx * _nh
+                        for n in range(2, _ng + 1):
+                            mixed = (ctx[0] * mult[0]) & mask64
+                            for j in range(1, n):
+                                mixed ^= (ctx[j] * mult[j]) & mask64
+                            base = (n - 2) * _pg
+                            for g in range(_pg):
+                                hi = base + g
+                                rows[row_base + hi] = (mixed % h_voc[hi]) + h_off[hi]
+                        prev_buf.append(cur_tok)
+                        if len(prev_buf) > _np:
+                            del prev_buf[:-_np]
+
+                emb_np = _tbl.lookup(rows).reshape(t_len, -1)
+                emb = tensorplay.from_numpy(emb_np).to(
+                    device=streams.device, dtype=streams.dtype
+                )
+
+                key = _lf(emb, _kw).view(t_len, _hc, h_dim)
+                val = _lf(emb, _vw)  # [T, H]
+
+                def _gnorm(
+                    x_3d: tensorplay.Tensor,
+                    w: tensorplay.Tensor,
+                ) -> tensorplay.Tensor:
+                    xf = x_3d.float()
+                    inv = tensorplay.rsqrt(
+                        xf.square().mean(dim=-1, keepdim=True) + _eps
+                    )
+                    wf = (w.float() + 1.0 if _off else w.float()).reshape(1, _hc, h_dim)
+                    return xf * inv * wf
+
+                streams_3d = (
+                    streams if streams.ndim == 3 else streams.unsqueeze(1)
+                )
+                key_n = _gnorm(key, _nk)
+                qry_n = _gnorm(streams_3d, _nq)
+                s_dot = (key_n * qry_n).sum(dim=-1, keepdim=True) * (
+                    1.0 / math.sqrt(float(h_dim))
+                )
+                mag = tensorplay.sqrt(tensorplay.clamp(s_dot.abs(), min=1e-6))
+                gate = tensorplay.sigmoid(tensorplay.sign(s_dot) * mag)
+                gated = (val.float().unsqueeze(1) * gate).to(streams.dtype)
+                normed_c = _gnorm(gated, _nc).reshape(t_len, hc_dim)  # float32
+
+                w_conv = _cw.reshape(hc_dim, _ck).float()
+                conv_out_all = tensorplay.empty(
+                    (t_len, hc_dim), dtype=tensorplay.float32, device=streams.device
+                )
+                for seq_i, (q_len, _ctx_len) in enumerate(
+                    zip(batch.query_lengths, batch.context_lengths)
+                ):
+                    s_pos = batch.query_start_loc[seq_i]
+                    e_pos = s_pos + q_len
+                    _pb, conv_buf = _st[seq_slots[seq_i]]
+                    padded = tensorplay.cat((conv_buf, normed_c[s_pos:e_pos]), dim=0)
+                    conv_buf.copy_(padded[-_hist:])
+                    acc: tensorplay.Tensor | None = None
+                    for k_i in range(_ck):
+                        tap_start = _hist - (_ck - 1 - k_i) * _dil
+                        shifted = padded[tap_start : tap_start + q_len]
+                        term = shifted * w_conv[:, k_i].unsqueeze(0)
+                        acc = term if acc is None else (acc + term)
+                    assert acc is not None
+                    conv_out_all[s_pos:e_pos] = F.silu(acc)
+
+                out_3d = (
+                    streams_3d
+                    + gated
+                    + conv_out_all.to(streams.dtype).view(t_len, _hc, h_dim)
+                )
+                return out_3d if streams.ndim == 3 else out_3d.squeeze(1)
+
+            fn = _run_ple_ngram
         elif call.op == "residual_add":
             scale = float(attrs.get("scale", 1.0))
             if scale == 1.0:
@@ -2813,19 +4640,64 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 return hidden.index_select(0, batch.sample_indices)
 
             fn = _run_sample
-        elif call.op == "all_reduce":
-            reduce_fn = self._all_reduce
+        elif call.op == "gather_positions":
+            policy = str(attrs.get("default_policy", "sample")).lower()
 
-            def _run_reduce(
+            def _run_gather(
+                batch: ExecutionBatch,
+                cache: PagedKVCache,
+                hidden: tensorplay.Tensor,
+                _pol=policy,
+            ) -> tensorplay.Tensor:
+                if _pol == "all" or batch is None:
+                    return hidden
+                if _pol == "last":
+                    ends = [end - 1 for end in batch.query_start_loc[1:]]
+                    idx = tensorplay.tensor(ends, dtype=tensorplay.int64, device=hidden.device)
+                    return hidden.index_select(0, idx)
+                if batch.sample_indices is None:
+                    return hidden
+                return hidden.index_select(0, batch.sample_indices)
+
+            fn = _run_gather
+        elif call.op == "reshape_slots":
+            slots = int(attrs["slots"])
+            hdim = int(attrs.get("hidden_size", self.manifest.metadata.hidden_size))
+            out_width = slots * hdim
+
+            def _run_reshape_slots(
                 batch: ExecutionBatch,
                 cache: PagedKVCache,
                 x: tensorplay.Tensor,
-                _rf=reduce_fn,
+                _sl=slots,
+                _ow=out_width,
             ) -> tensorplay.Tensor:
-                _rf(x)
-                return x
+                n_rows = int(x.shape[0])
+                if n_rows == 0 or (n_rows % _sl) != 0:
+                    raise ManifestError(
+                        f"reshape_slots(slots={_sl}) requires row count divisible by {_sl}, got {n_rows}"
+                    )
+                return x.contiguous().reshape(-1, _ow)
 
-            fn = _run_reduce
+            fn = _run_reshape_slots
+        elif call.op == "sigmoid":
+            fn = lambda batch, cache, x: tensorplay.sigmoid(x)
+        elif call.op == "all_reduce":
+            if self.tp_size <= 1:
+                fn = lambda batch, cache, x: x
+            else:
+                reduce_fn = self._all_reduce
+
+                def _run_reduce(
+                    batch: ExecutionBatch,
+                    cache: PagedKVCache,
+                    x: tensorplay.Tensor,
+                    _rf=reduce_fn,
+                ) -> tensorplay.Tensor:
+                    _rf(x)
+                    return x
+
+                fn = _run_reduce
         elif call.op == "custom_kernel":
             kernel_fn = self._custom_kernels[call.kernel]
             fn = lambda batch, cache, *args, _kf=kernel_fn, _a=attrs: _kf(
@@ -2856,12 +4728,413 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         target = mapping.get(suffix)
         return (layer_idx, target) if target is not None else None
 
-    def forward(
+    def _capture_breakable_decode_graph(
+        self,
+        batch: ExecutionBatch,
+        cache: PagedKVCache,
+    ) -> _BreakableDecodeGraph:
+        """Capture ``_decode_program`` into 1+ CUDA Graphs split only at host breaks."""
+        program = self._decode_program
+        bs = int(batch.input_ids.shape[0])
+        max_blocks = int(batch.block_tables.shape[1])
+
+        static_batch = ExecutionBatch(
+            input_ids=tensorplay.zeros((bs,), dtype=batch.input_ids.dtype, device=self.device),
+            positions=tensorplay.zeros((bs,), dtype=batch.positions.dtype, device=self.device),
+            slot_mapping=tensorplay.zeros((bs,), dtype=batch.slot_mapping.dtype, device=self.device),
+            block_tables=tensorplay.zeros(
+                (bs, max_blocks), dtype=batch.block_tables.dtype, device=self.device
+            ),
+            sequence_lengths=tensorplay.ones(
+                (bs,), dtype=batch.sequence_lengths.dtype, device=self.device
+            ),
+            # Inactive during warmup/capture so live KV/GDN/PLE/QSA caches are untouched.
+            token_active=tensorplay.zeros((bs,), dtype=tensorplay.bool, device=self.device),
+            query_start_loc=tuple(range(bs + 1)),
+            query_lengths=(1,) * bs,
+            context_lengths=(0,) * bs,
+            phases=(BatchPhase.DECODE,) * bs,
+            page_size=batch.page_size,
+            sample_indices=tensorplay.arange(bs, dtype=tensorplay.int64, device=self.device),
+            gdn_state_indices=(
+                tensorplay.zeros_like(batch.gdn_state_indices)
+                if batch.gdn_state_indices is not None
+                else None
+            ),
+            validate_contract=False,
+        )
+
+        # Dataflow hoisting: any host_break step whose inputs depend ONLY on the
+        # program root input (e.g., CPU PLE N-gram table lookup on ``input_ids``)
+        # has zero dependency on prior GPU layers, so hoisting it before Graph 0
+        # collapses the entire 40-layer forward pass into ONE unbroken CUDA Graph!
+        hoisted_steps: list[_LaunchStep] = []
+        gpu_segments: list[list[_LaunchStep]] = [[]]
+        break_steps: list[_LaunchStep] = []
+        for step in program.steps:
+            if step.host_break:
+                if all(idx == program.input_slot for idx in step.in_slots):
+                    hoisted_steps.append(step)
+                else:
+                    break_steps.append(step)
+                    gpu_segments.append([])
+            else:
+                gpu_segments[-1].append(step)
+
+        capture_stream = tensorplay.cuda.Stream(device=self.device)
+        current_stream = tensorplay.cuda.current_stream(self.device)
+        capture_stream.wait_stream(current_stream)
+        pool = tensorplay.cuda.graph_pool_handle()
+
+        def _exec_steps(
+            step_list: list[_LaunchStep],
+            slots: list[Any],
+            b_arg: ExecutionBatch,
+        ) -> None:
+            for st in step_list:
+                args = tuple(slots[idx] for idx in st.in_slots)
+                res = st.fn(b_arg, cache, *args)
+                if len(st.out_slots) == 1:
+                    slots[st.out_slots[0]] = res
+                else:
+                    for idx, val in zip(st.out_slots, res, strict=True):
+                        slots[idx] = val
+
+        self._in_graph_capture = True
+        try:
+            # 2 eager warmup passes on capture_stream so Triton JIT & NCCL comms settle.
+            with tensorplay.cuda.stream(capture_stream), tensorplay.inference_mode():
+                for _ in range(2):
+                    w_slots: list[Any] = [None] * program.num_slots
+                    w_slots[program.input_slot] = static_batch.input_ids
+                    for h_step in hoisted_steps:
+                        h_args = tuple(w_slots[i] for i in h_step.in_slots)
+                        w_slots[h_step.out_slots[0]] = h_step.fn(
+                            static_batch, cache, *h_args
+                        )
+                    for seg_idx, seg in enumerate(gpu_segments):
+                        _exec_steps(seg, w_slots, static_batch)
+                        if seg_idx < len(break_steps):
+                            b_step = break_steps[seg_idx]
+                            b_args = tuple(w_slots[i] for i in b_step.in_slots)
+                            w_slots[b_step.out_slots[0]] = b_step.fn(
+                                static_batch, cache, *b_args
+                            )
+            capture_stream.synchronize()
+
+            # Allocate fixed-address bridge buffers for hoisted & host-break outputs.
+            slots: list[Any] = [None] * program.num_slots
+            slots[program.input_slot] = static_batch.input_ids
+            hoisted_out_bufs: list[tensorplay.Tensor] = []
+            for h_step in hoisted_steps:
+                h_in = tuple(slots[i] for i in h_step.in_slots)
+                with tensorplay.cuda.stream(capture_stream), tensorplay.inference_mode():
+                    h_out = h_step.fn(static_batch, cache, *h_in).contiguous()
+                hoisted_out_bufs.append(h_out)
+                slots[h_step.out_slots[0]] = h_out
+
+            graphs: list[Any] = []
+            break_in_bufs: list[tuple[tensorplay.Tensor, ...]] = []
+            break_out_bufs: list[tensorplay.Tensor] = []
+
+            for seg_idx, seg in enumerate(gpu_segments):
+                g = tensorplay.cuda.CUDAGraph()
+                with tensorplay.cuda.graph(
+                    g, pool=pool, stream=capture_stream
+                ), tensorplay.inference_mode():
+                    _exec_steps(seg, slots, static_batch)
+                graphs.append(g)
+                if seg_idx < len(break_steps):
+                    b_step = break_steps[seg_idx]
+                    b_in = tuple(slots[i] for i in b_step.in_slots)
+                    break_in_bufs.append(b_in)
+                    with tensorplay.cuda.stream(capture_stream), tensorplay.inference_mode():
+                        b_out = b_step.fn(static_batch, cache, *b_in).contiguous()
+                    break_out_bufs.append(b_out)
+                    slots[b_step.out_slots[0]] = b_out
+            capture_stream.synchronize()
+            current_stream.wait_stream(capture_stream)
+        finally:
+            self._in_graph_capture = False
+
+        return _BreakableDecodeGraph(
+            batch_size=bs,
+            max_blocks=max_blocks,
+            static_batch=static_batch,
+            graphs=graphs,
+            break_steps=break_steps,
+            break_in_bufs=break_in_bufs,
+            break_out_bufs=break_out_bufs,
+            output_buf=slots[program.output_slot],
+            stream=capture_stream,
+            hoisted_steps=hoisted_steps,
+            hoisted_out_bufs=hoisted_out_bufs,
+        )
+
+    def _run_breakable_decode_graph(
         self,
         batch: ExecutionBatch,
         cache: PagedKVCache,
     ) -> tensorplay.Tensor:
+        bs = int(batch.input_ids.shape[0])
+        max_blocks = int(batch.block_tables.shape[1])
+        key = (bs, max_blocks, id(cache))
+        bucket = self._decode_graph_buckets.get(key)
+        if bucket is None:
+            bucket = self._capture_breakable_decode_graph(batch, cache)
+            self._decode_graph_buckets[key] = bucket
+
+        with tensorplay.inference_mode():
+            sb = bucket.static_batch
+            sb.input_ids.copy_(batch.input_ids)
+            sb.positions.copy_(batch.positions)
+            sb.slot_mapping.copy_(batch.slot_mapping)
+            sb.block_tables.copy_(batch.block_tables)
+            sb.sequence_lengths.copy_(batch.sequence_lengths)
+            sb.token_active.copy_(batch.token_active)
+            if sb.gdn_state_indices is not None and batch.gdn_state_indices is not None:
+                sb.gdn_state_indices.copy_(batch.gdn_state_indices)
+
+            # Run hoisted root-input host lookups (e.g., CPU PLE) before Graph 0
+            # so the entire model executes as ONE unbroken GPU CUDA Graph!
+            for h_idx, h_step in enumerate(bucket.hoisted_steps):
+                h_res = h_step.fn(batch, cache, batch.input_ids)
+                bucket.hoisted_out_bufs[h_idx].copy_(h_res)
+
+            bucket.graphs[0].replay()
+            for b_idx, b_step in enumerate(bucket.break_steps):
+                b_res = b_step.fn(batch, cache, *bucket.break_in_bufs[b_idx])
+                bucket.break_out_bufs[b_idx].copy_(b_res)
+                bucket.graphs[b_idx + 1].replay()
+            return bucket.output_buf
+
+    def allocate_cache(
+        self,
+        *,
+        page_size: int = 16,
+        max_pages: int = 64,
+        max_slots: int = 8,
+    ) -> Any:
+        """Allocate only the state arenas declared in ``manifest.states``.
+
+        Pure non-causal dense-attention models declare no state arenas and
+        return ``None`` (zero KV-cache memory allocated). Hybrid GDN +
+        non-causal models allocate only ``GDNStateCache`` (zero KV-cache).
+        """
+
+        meta = self.manifest.metadata
+        has_kv_state = any(s.name == "kv_cache" for s in self.manifest.states)
+        has_gdn_state = any(s.name == "gdn_state" for s in self.manifest.states)
+        if not has_kv_state and not has_gdn_state:
+            return None
+        if not has_gdn_state:
+            return PagedKVCache(
+                num_layers=self.num_kv_cache_layers,
+                num_pages=max_pages,
+                page_size=page_size,
+                num_kv_heads=self.config.num_key_value_heads,
+                head_dim=self.config.head_dim,
+                dtype=self.dtype,
+                device=self.device,
+            )
+        from megainfer.runtime.hybrid_cache import GDNStateCache, HybridCache
+
+        gdn_layers = tuple(
+            i
+            for i, lt in enumerate(meta.layer_types)
+            if lt == "linear_attention" and meta.linear_num_value_heads > 0
+        )
+        num_loops = max(1, meta.num_loops)
+        all_gdn_layers = tuple(
+            i + loop_idx * meta.num_layers
+            for loop_idx in range(num_loops)
+            for i in gdn_layers
+        )
+        kh = self.cache_gdn_num_key_heads
+        vh = self.cache_gdn_num_value_heads
+        gdn = GDNStateCache(
+            layer_indices=all_gdn_layers,
+            num_slots=max(1, max_slots),
+            conv_width=2 * kh * meta.linear_key_head_dim + vh * meta.linear_value_head_dim,
+            conv_kernel_dim=meta.linear_conv_kernel_dim,
+            num_value_heads=vh,
+            key_head_dim=meta.linear_key_head_dim,
+            value_head_dim=meta.linear_value_head_dim,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        if not has_kv_state:
+            return _GDNOnlyCache(gdn=gdn)
+
+        full_layers = tuple(
+            i + loop_idx * meta.num_layers
+            for loop_idx in range(num_loops)
+            for i in range(meta.num_layers)
+            if i not in set(gdn_layers)
+        )
+        kv = PagedKVCache(
+            num_layers=self.num_kv_cache_layers,
+            num_pages=max_pages,
+            page_size=page_size,
+            num_kv_heads=self.config.num_key_value_heads,
+            head_dim=self.config.head_dim,
+            dtype=self.dtype,
+            device=self.device,
+            layer_indices=full_layers,
+        )
+        return HybridCache(kv=kv, gdn=gdn)
+
+    def _ephemeral_cache_for_batch(self, batch: ExecutionBatch) -> Any:
+        max_block = int(batch.block_tables.max().item()) if batch.block_tables.numel() else 0
+        max_slot = 0
+        if batch.gdn_state_indices is not None and batch.gdn_state_indices.numel():
+            max_slot = int(batch.gdn_state_indices.max().item())
+        return self.allocate_cache(
+            page_size=batch.page_size,
+            max_pages=max(16, max_block + 2),
+            max_slots=max(2, max_slot + 2),
+        )
+
+    def run_program(
+        self,
+        program_name: str,
+        batch: ExecutionBatch | None = None,
+        cache: Any = None,
+        *,
+        inputs: Mapping[str, tensorplay.Tensor] | None = None,
+    ) -> dict[str, tensorplay.Tensor]:
+        """Execute any verified named program and return all declared outputs."""
+
+        program = self._programs.get(program_name)
+        if program is None:
+            raise ManifestError(f"manifest defines no program named {program_name!r}")
+        if cache is None and batch is not None and program_name in {"encode", "prefill", "decode", "forward"}:
+            cache = self._ephemeral_cache_for_batch(batch)
+        slots: list[Any] = [None] * program.num_slots
+        if inputs is not None:
+            for name, idx in program.input_slots:
+                if name in inputs:
+                    slots[idx] = inputs[name]
+                elif name == "input_ids" and batch is not None:
+                    slots[idx] = batch.input_ids
+                else:
+                    raise ManifestError(
+                        f"program {program_name!r} missing required input {name!r}"
+                    )
+        elif batch is not None:
+            slots[program.input_slot] = batch.input_ids
+        else:
+            raise ManifestError(
+                f"program {program_name!r} requires either batch or inputs"
+            )
+        for step in program.steps:
+            args = tuple(slots[idx] for idx in step.in_slots)
+            result = step.fn(batch, cache, *args)
+            if len(step.out_slots) == 1:
+                slots[step.out_slots[0]] = result
+            else:
+                for idx, value in zip(step.out_slots, result, strict=True):
+                    slots[idx] = value
+        return {name: slots[idx] for name, idx in program.output_slots}
+
+    def forward_outputs(
+        self,
+        batch: ExecutionBatch,
+        cache: Any = None,
+        *,
+        heads: Sequence[str] | None = None,
+        head_positions: Mapping[str, tensorplay.Tensor | Sequence[int]] | None = None,
+        return_hidden: bool = False,
+    ) -> dict[str, tensorplay.Tensor]:
+        """Run backbone once and evaluate any combination of declared readout heads.
+
+        Supports per-head marker token positions via ``head_positions`` (keyed by
+        head name or ``"*"`` default) so multi-head decision, grounding, reward,
+        and reranker checkpoints execute with zero redundant backbone passes.
+        """
+
+        if "encode" not in self._programs:
+            logits = self.forward(batch, cache)
+            return {"logits": logits}
+
+        if cache is None:
+            cache = self._ephemeral_cache_for_batch(batch)
+        enc_out = self.run_program("encode", batch, cache)
+        hidden = next(iter(enc_out.values()))
+        outputs: dict[str, tensorplay.Tensor] = {}
+        if return_hidden:
+            outputs["hidden"] = hidden
+
+        if heads is None:
+            selected_heads = tuple(self.manifest.readout_heads)
+        else:
+            selected_heads = tuple(
+                self._readout_heads[name]
+                if name in self._readout_heads
+                else (_ for _ in ()).throw(
+                    ManifestError(f"unknown readout head {name!r}")
+                )
+                for name in heads
+            )
+
+        for head in selected_heads:
+            pos_raw = None
+            if head_positions is not None:
+                if head.name in head_positions:
+                    pos_raw = head_positions[head.name]
+                elif "*" in head_positions:
+                    pos_raw = head_positions["*"]
+            if pos_raw is not None:
+                if isinstance(pos_raw, tensorplay.Tensor):
+                    pos_t = pos_raw.to(device=hidden.device, dtype=tensorplay.int64).reshape(-1)
+                else:
+                    pos_t = tensorplay.tensor(
+                        list(pos_raw), dtype=tensorplay.int64, device=hidden.device
+                    )
+                if pos_t.numel() == 0:
+                    continue
+                head_states = hidden.index_select(0, pos_t)
+            elif batch.sample_indices is not None:
+                head_states = hidden.index_select(0, batch.sample_indices)
+            else:
+                head_states = hidden
+
+            # When heads is None (auto-all), skip multi-slot heads whose slot count
+            # does not divide the default sample row count.
+            if heads is None and (int(head_states.shape[0]) % head.slots) != 0:
+                continue
+
+            head_res = self.run_program(
+                head.program, batch, cache, inputs={"head_in": head_states}
+            )
+            outputs[head.name] = next(iter(head_res.values()))
+
+        return outputs
+
+    def forward(
+        self,
+        batch: ExecutionBatch,
+        cache: PagedKVCache | None = None,
+    ) -> tensorplay.Tensor:
+        if cache is None:
+            cache = self._ephemeral_cache_for_batch(batch)
         program = self._decode_program if batch.all_decode else self._prefill_program
+        if (
+            self._decode_cuda_graph_enabled
+            and batch.all_decode
+            and self.manifest.metadata.execution_mode == "causal_lm"
+            and self.manifest.metadata.is_causal
+            and not program.aux_tap_by_step
+            and self._mtp_hidden_buffer is None
+            and (
+                self.manifest.metadata.indexer_budget <= 0
+                or max(batch.context_lengths, default=0) + 1
+                <= self.manifest.metadata.indexer_budget
+                + max(1, self.manifest.metadata.indexer_compress_ratio)
+                - 1
+            )
+        ):
+            return self._run_breakable_decode_graph(batch, cache)
         slots: list[Any] = [None] * program.num_slots
         slots[program.input_slot] = batch.input_ids
         if not program.aux_tap_by_step:
@@ -2907,18 +5180,15 @@ class ManifestRuntime:
         *,
         page_size: int = 16,
         max_pages: int = 64,
+        max_slots: int = 8,
     ) -> None:
         self.model = model
         self.manifest = model.manifest
         self.page_size = page_size
-        self.cache = PagedKVCache(
-            num_layers=model.num_kv_cache_layers,
-            num_pages=max_pages,
+        self.cache = model.allocate_cache(
             page_size=page_size,
-            num_kv_heads=model.config.num_key_value_heads,
-            head_dim=model.config.head_dim,
-            dtype=model.dtype,
-            device=model.device,
+            max_pages=max_pages,
+            max_slots=max_slots,
         )
 
     @classmethod
@@ -2945,9 +5215,43 @@ class ManifestRuntime:
     def forward(
         self,
         batch: ExecutionBatch,
-        cache: PagedKVCache | None = None,
+        cache: Any = None,
     ) -> tensorplay.Tensor:
         return self.model(batch, cache or self.cache)
+
+    @tensorplay.inference_mode()
+    def forward_outputs(
+        self,
+        batch: ExecutionBatch,
+        cache: Any = None,
+        *,
+        heads: Sequence[str] | None = None,
+        head_positions: Mapping[str, tensorplay.Tensor | Sequence[int]] | None = None,
+        return_hidden: bool = False,
+    ) -> dict[str, tensorplay.Tensor]:
+        return self.model.forward_outputs(
+            batch,
+            cache or self.cache,
+            heads=heads,
+            head_positions=head_positions,
+            return_hidden=return_hidden,
+        )
+
+    @tensorplay.inference_mode()
+    def run_program(
+        self,
+        program_name: str,
+        batch: ExecutionBatch | None = None,
+        cache: Any = None,
+        *,
+        inputs: Mapping[str, tensorplay.Tensor] | None = None,
+    ) -> dict[str, tensorplay.Tensor]:
+        return self.model.run_program(
+            program_name,
+            batch,
+            cache or self.cache,
+            inputs=inputs,
+        )
 
 
 __all__ = ["ManifestModel", "ManifestRuntime"]
