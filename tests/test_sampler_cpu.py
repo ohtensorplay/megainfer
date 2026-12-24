@@ -93,6 +93,8 @@ def test_seeded_sampling_is_deterministic(sampler: Sampler) -> None:
         ((), ()),
         history_counts=((), ()),
     ).tolist()
+    sampler.release("x")
+    sampler.release("y")
     second = sampler.sample(
         logits,
         (params, params),

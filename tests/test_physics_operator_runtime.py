@@ -61,6 +61,8 @@ def test_physics_contracts_roundtrip_and_digest():
 
 
 def test_universal_neural_operator_forward_and_loss():
+    if not hasattr(tp.nn.functional, "physics_attention"):
+        pytest.skip("tensorplay.nn.functional.physics_attention not in installed wheel")
     tp.manual_seed(0)
     geom = NeuralOperatorGeometry(
         coord_dim=3,
@@ -92,6 +94,8 @@ def test_universal_neural_operator_forward_and_loss():
 
 
 def test_physics_grounded_world_model_step():
+    if not hasattr(tp.nn.functional, "physics_attention"):
+        pytest.skip("tensorplay.nn.functional.physics_attention not in installed wheel")
     tp.manual_seed(1)
     wm_cfg = PhysicsWorldModelGeometry(
         operator=NeuralOperatorGeometry(
@@ -123,6 +127,8 @@ def test_physics_grounded_world_model_step():
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_field_stream_codec_and_runtime_verification(dtype: str):
+    if not hasattr(tp.nn.functional, "physics_attention"):
+        pytest.skip("tensorplay.nn.functional.physics_attention not in installed wheel")
     tp.manual_seed(3)
     geom = NeuralOperatorGeometry(
         coord_dim=3,
