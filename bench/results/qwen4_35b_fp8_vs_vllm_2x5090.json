@@ -3,7 +3,7 @@
     "date": "2026-12-24",
     "hardware": "2x NVIDIA GeForce RTX 5090 (Blackwell sm_120, 32 GiB each, PCIe/SHM intra-node, no NVLink P2P)",
     "model": "Qwen/Qwen4-35B-A3B-FP8 (60.16 GB real pretrained checkpoint, 40L = 30x GDN + 10x QSA, 256E top-8 FP8, hc=4, CPU-resident 128-shard PLE)",
-    "parallelism": "TP=2 + EP=2 (128 local FP8 experts/GPU, VocabParallel lm_head, 80 fused NCCL all_reduce/token)"
+    "parallelism": "TP=2 + EP=2 (128 local FP8 experts/GPU, VocabParallel lm_head, 80 fused NCCL 2.30.7 LL all_reduce/token)"
   },
   "day0_and_parity": {
     "megainfer_hardcoded_model_files": 0,
@@ -16,79 +16,77 @@
     "math_prompt_output": "<think>17 * 23 = 391.</think>391<|im_end|>"
   },
   "startup_and_memory": {
-    "megainfer_day0_compile_sec": 0.70,
-    "megainfer_load_sec": 11.30,
-    "megainfer_total_cold_start_sec": 12.00,
+    "megainfer_day0_compile_sec": 0.69,
+    "megainfer_load_sec": 12.20,
+    "megainfer_total_cold_start_sec": 12.89,
     "vllm_0_35_0_cold_start_sec": 342.70,
-    "cold_start_speedup_vs_vllm": 28.56,
-    "megainfer_weight_vram_gib_per_gpu": 20.84,
+    "cold_start_speedup_vs_vllm": 26.59,
+    "megainfer_weight_vram_gib_per_gpu": 20.79,
     "megainfer_ple_vram_gib": 0.0
   },
   "megainfer_optimization_progression_b1_decode": [
     {"stage": "Eager Manifest-First baseline (W8A16 grouped MoE, 120 all_reduce)", "tpot_ms": 40.07, "tok_s": 25.0},
     {"stage": "Unbroken CUDA Graph (hoisted CPU PLE) + 2-kernel FP8 MoE + 80 fused all_reduce + NCCL_PROTO=LL", "tpot_ms": 6.26, "tok_s": 159.7},
-    {"stage": "+ Route-parallel atomic FP8 MoE + hc_silu_up_gated_mean_fused + packed GDN qkvz+ba + VocabParallel lm_head", "tpot_ms": 5.34, "tok_s": 187.3}
+    {"stage": "+ Route-parallel atomic FP8 MoE + hc_silu_up_gated_mean_fused + packed GDN qkvz+ba + VocabParallel lm_head", "tpot_ms": 5.34, "tok_s": 187.3},
+    {"stage": "+ Peephole hc_combine+norm fusion + packed [router+shared_gu+shared_gate] + fused_sigmoid_mul_add + GDN BV=16 + relay_decode_batch + NCCL 2.30.7 LL", "tpot_ms": 4.91, "tok_s": 203.5}
   ],
   "head_to_head_throughput": {
-    "B1_greedy_prompt": {
-      "megainfer_tpot_ms": 5.34,
-      "megainfer_tok_s": 187.3,
-      "vllm_0_35_0_tpot_ms": 5.00,
-      "vllm_0_35_0_tok_s": 199.9,
-      "ratio_vs_vllm": 0.94
-    },
     "B1_S512": {
-      "megainfer_prefill_ms": 79.24,
-      "megainfer_prefill_tok_s": 6461.1,
-      "megainfer_decode_tpot_ms": 5.38,
-      "megainfer_decode_tok_s": 185.9,
+      "megainfer_prefill_ms": 76.39,
+      "megainfer_prefill_tok_s": 6702.4,
+      "megainfer_decode_tpot_ms": 4.91,
+      "megainfer_decode_tok_s": 203.5,
       "vllm_0_35_0_prefill_ms": 32.22,
       "vllm_0_35_0_prefill_tok_s": 15892.0,
       "vllm_0_35_0_decode_tpot_ms": 5.00,
       "vllm_0_35_0_decode_tok_s": 199.9,
-      "decode_ratio_vs_vllm": 0.93
+      "decode_speedup_vs_vllm": 1.02
+    },
+    "B1_S2048": {
+      "megainfer_prefill_ms": 200.93,
+      "megainfer_prefill_tok_s": 10192.5,
+      "megainfer_decode_tpot_ms": 7.24,
+      "megainfer_decode_tok_s": 138.1,
+      "vllm_0_35_0_prefill_ms": 87.68,
+      "vllm_0_35_0_prefill_tok_s": 23357.0,
+      "vllm_0_35_0_decode_tpot_ms": 4.99,
+      "vllm_0_35_0_decode_tok_s": 200.5,
+      "note": "GPU sparse QSA decode captured inside Unbroken CUDA Graph (5.48x faster than 39.65ms eager fallback)"
     },
     "B4_S512": {
-      "megainfer_prefill_ms": 169.65,
-      "megainfer_prefill_tok_s": 12071.7,
-      "megainfer_decode_tpot_ms": 7.01,
-      "megainfer_decode_tok_s": 571.0,
+      "megainfer_prefill_ms": 163.31,
+      "megainfer_prefill_tok_s": 12540.5,
+      "megainfer_decode_tpot_ms": 6.85,
+      "megainfer_decode_tok_s": 584.2,
       "vllm_0_35_0_prefill_ms": 142.62,
       "vllm_0_35_0_prefill_tok_s": 14360.0,
       "vllm_0_35_0_decode_tpot_ms": 58.01,
       "vllm_0_35_0_decode_tok_s": 69.0,
-      "decode_speedup_vs_vllm": 8.28
+      "decode_speedup_vs_vllm": 8.47
     },
     "B8_S512": {
-      "megainfer_prefill_ms": 337.17,
-      "megainfer_prefill_tok_s": 12148.3,
-      "megainfer_decode_tpot_ms": 8.77,
-      "megainfer_decode_tok_s": 912.6,
+      "megainfer_prefill_ms": 317.02,
+      "megainfer_prefill_tok_s": 12920.5,
+      "megainfer_decode_tpot_ms": 8.15,
+      "megainfer_decode_tok_s": 981.4,
       "vllm_0_35_0_prefill_ms": 170.92,
       "vllm_0_35_0_prefill_tok_s": 23964.0,
       "vllm_0_35_0_decode_tpot_ms": 7.18,
       "vllm_0_35_0_decode_tok_s": 1114.0,
-      "decode_ratio_vs_vllm": 0.82
+      "decode_ratio_vs_vllm": 0.88
     },
     "B16_S256": {
-      "megainfer_prefill_ms": 349.91,
-      "megainfer_prefill_tok_s": 11706.0,
-      "megainfer_decode_tpot_ms": 10.75,
-      "megainfer_decode_tok_s": 1488.3,
+      "megainfer_prefill_ms": 334.61,
+      "megainfer_prefill_tok_s": 12241.1,
+      "megainfer_decode_tpot_ms": 10.48,
+      "megainfer_decode_tok_s": 1526.3,
+      "megainfer_w8a8_decode_tpot_ms": 10.13,
+      "megainfer_w8a8_decode_tok_s": 1579.8,
       "vllm_0_35_0_prefill_ms": 173.80,
       "vllm_0_35_0_prefill_tok_s": 23568.0,
       "vllm_0_35_0_decode_tpot_ms": 32.55,
       "vllm_0_35_0_decode_tok_s": 491.5,
-      "decode_speedup_vs_vllm": 3.03
+      "decode_speedup_vs_vllm": 3.11
     }
-  },
-  "component_microprofile_b1_5090_tp2_ms": {
-    "80x_nccl_all_reduce_LL": 1.198,
-    "80x_nccl_all_reduce_auto": 1.799,
-    "40x_fp8_moe_atomic_gemv": 0.513,
-    "80x_hc_silu_up_gated_mean_fused": 0.195,
-    "30x_gdn_linears": 0.506,
-    "40x_shared_expert_and_router": 0.305,
-    "1x_lm_head_vocab_parallel_tp2": 0.302
   }
 }

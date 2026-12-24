@@ -64,6 +64,264 @@ def _moe_fp8_route_scatter_kernel(
 
 
 @triton.jit
+def _quant_rows_fp8_kernel(
+    x_ptr,
+    x_fp8_ptr,
+    x_scale_ptr,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Per-row dynamic FP8 E4M3FN activation quantization for W8A8 TensorCore MoE."""
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+    x = tl.load(x_ptr + row * H + offs, mask=mask, other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(x), axis=0)
+    scale = tl.maximum(amax, 1e-6) / 448.0
+    q = x / scale
+    tl.store(x_scale_ptr + row, scale)
+    tl.store(x_fp8_ptr + row * H + offs, q.to(x_fp8_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _grouped_w8a8_up_fp8_kernel(
+    hidden_fp8_ptr,
+    hidden_scale_ptr,
+    sorted_indices_ptr,
+    gate_up_weight_ptr,
+    gate_up_scale_ptr,
+    sorted_weights_ptr,
+    expert_counts_ptr,
+    inter_fp8_ptr,
+    inter_scale_ptr,
+    num_experts: tl.constexpr,
+    hidden_size: tl.constexpr,
+    intermediate_size: tl.constexpr,
+    scale_n_stride: tl.constexpr,
+    scale_k_stride: tl.constexpr,
+    scale_e_stride: tl.constexpr,
+    TOP_K: tl.constexpr,
+    EXPERT_BLOCK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Native Blackwell W8A8 FP8 TensorCore grouped gate+up + SiLU*up + FP8 requant."""
+    global_row_block = tl.program_id(0)
+    column_block = tl.program_id(1)
+    expert_offsets = tl.arange(0, EXPERT_BLOCK)
+    expert_mask = expert_offsets < num_experts
+    expert_counts = tl.load(expert_counts_ptr + expert_offsets, mask=expert_mask, other=0)
+    expert_blocks = (expert_counts + BLOCK_M - 1) // BLOCK_M
+    block_ends = tl.cumsum(expert_blocks, axis=0)
+    block_starts = block_ends - expert_blocks
+    owns_block = (
+        expert_mask & (global_row_block >= block_starts) & (global_row_block < block_ends)
+    )
+    expert_index = tl.sum(tl.where(owns_block, expert_offsets, 0), axis=0)
+    row_block = global_row_block - tl.sum(tl.where(owns_block, block_starts, 0), axis=0)
+    expert_count = tl.sum(tl.where(owns_block, expert_counts, 0), axis=0)
+    token_ends = tl.cumsum(expert_counts, axis=0)
+    token_starts = token_ends - expert_counts
+    sorted_row_base = tl.sum(tl.where(owns_block, token_starts, 0), axis=0).to(tl.int64)
+    if tl.sum(owns_block.to(tl.int32), axis=0) != 0:
+        expert_idx64 = expert_index.to(tl.int64)
+        row_offsets = row_block * BLOCK_M + tl.arange(0, BLOCK_M)
+        col_start = column_block * BLOCK_N
+        column_offsets = col_start + tl.arange(0, BLOCK_N)
+        row_mask = row_offsets < expert_count
+        column_mask = column_offsets < intermediate_size
+
+        route_indices = tl.load(
+            sorted_indices_ptr + sorted_row_base + row_offsets,
+            mask=row_mask,
+            other=0,
+        )
+        original_indices = route_indices // TOP_K if TOP_K > 1 else route_indices
+        x_scales = tl.load(
+            hidden_scale_ptr + original_indices,
+            mask=row_mask,
+            other=0.0,
+        ).to(tl.float32)
+
+        gate_acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+        up_acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+        expert_base = expert_idx64 * (2 * intermediate_size * hidden_size)
+        scale_expert_base = expert_idx64 * scale_e_stride
+        gate_n_block = col_start // 128
+        up_n_block = (intermediate_size + col_start) // 128
+
+        k_offsets = tl.arange(0, BLOCK_K)
+        k_start = 0
+        while k_start < hidden_size:
+            current_k = k_start + k_offsets
+            k_mask = current_k < hidden_size
+            k_block = k_start // 128
+            xh = tl.load(
+                hidden_fp8_ptr + original_indices[:, None] * hidden_size + current_k[None, :],
+                mask=row_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            w_mask = k_mask[:, None] & column_mask[None, :]
+            gw = tl.load(
+                gate_up_weight_ptr
+                + expert_base
+                + column_offsets[None, :] * hidden_size
+                + current_k[:, None],
+                mask=w_mask,
+                other=0.0,
+            )
+            uw = tl.load(
+                gate_up_weight_ptr
+                + expert_base
+                + (intermediate_size + column_offsets[None, :]) * hidden_size
+                + current_k[:, None],
+                mask=w_mask,
+                other=0.0,
+            )
+            gs = tl.load(
+                gate_up_scale_ptr
+                + scale_expert_base
+                + gate_n_block * scale_n_stride
+                + k_block * scale_k_stride
+            ).to(tl.float32)
+            us = tl.load(
+                gate_up_scale_ptr
+                + scale_expert_base
+                + up_n_block * scale_n_stride
+                + k_block * scale_k_stride
+            ).to(tl.float32)
+            gate_acc += tl.dot(xh, gw) * gs
+            up_acc += tl.dot(xh, uw) * us
+            k_start += BLOCK_K
+
+        gate_acc *= x_scales[:, None]
+        up_acc *= x_scales[:, None]
+        route_weights = tl.load(
+            sorted_weights_ptr + sorted_row_base + row_offsets,
+            mask=row_mask,
+            other=0.0,
+        ).to(tl.float32)
+        activated = gate_acc * tl.sigmoid(gate_acc) * up_acc * route_weights[:, None]
+        # Per-128-block FP8 quantization for W8A8 down GEMM
+        amax = tl.max(tl.abs(activated), axis=1)
+        out_sc = tl.maximum(amax, 1e-6) / 448.0
+        act_q = activated / out_sc[:, None]
+        num_k_blocks = intermediate_size // 128
+        tl.store(
+            inter_scale_ptr + (sorted_row_base + row_offsets) * num_k_blocks + gate_n_block,
+            out_sc,
+            mask=row_mask,
+        )
+        tl.store(
+            inter_fp8_ptr
+            + (sorted_row_base + row_offsets[:, None]) * intermediate_size
+            + column_offsets[None, :],
+            act_q.to(inter_fp8_ptr.dtype.element_ty),
+            mask=row_mask[:, None] & column_mask[None, :],
+        )
+
+
+@triton.jit
+def _grouped_w8a8_down_fp8_kernel(
+    inter_fp8_ptr,
+    inter_scale_ptr,
+    down_weight_ptr,
+    down_scale_ptr,
+    sorted_indices_ptr,
+    expert_counts_ptr,
+    route_output_ptr,
+    num_experts: tl.constexpr,
+    hidden_size: tl.constexpr,
+    intermediate_size: tl.constexpr,
+    scale_n_stride: tl.constexpr,
+    scale_k_stride: tl.constexpr,
+    scale_e_stride: tl.constexpr,
+    EXPERT_BLOCK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Native Blackwell W8A8 FP8 TensorCore grouped down-projection."""
+    global_row_block = tl.program_id(0)
+    column_block = tl.program_id(1)
+    expert_offsets = tl.arange(0, EXPERT_BLOCK)
+    expert_mask = expert_offsets < num_experts
+    expert_counts = tl.load(expert_counts_ptr + expert_offsets, mask=expert_mask, other=0)
+    expert_blocks = (expert_counts + BLOCK_M - 1) // BLOCK_M
+    block_ends = tl.cumsum(expert_blocks, axis=0)
+    block_starts = block_ends - expert_blocks
+    owns_block = (
+        expert_mask & (global_row_block >= block_starts) & (global_row_block < block_ends)
+    )
+    expert_index = tl.sum(tl.where(owns_block, expert_offsets, 0), axis=0)
+    row_block = global_row_block - tl.sum(tl.where(owns_block, block_starts, 0), axis=0)
+    expert_count = tl.sum(tl.where(owns_block, expert_counts, 0), axis=0)
+    token_ends = tl.cumsum(expert_counts, axis=0)
+    token_starts = token_ends - expert_counts
+    sorted_row_base = tl.sum(tl.where(owns_block, token_starts, 0), axis=0).to(tl.int64)
+    if tl.sum(owns_block.to(tl.int32), axis=0) != 0:
+        expert_idx64 = expert_index.to(tl.int64)
+        row_offsets = row_block * BLOCK_M + tl.arange(0, BLOCK_M)
+        col_start = column_block * BLOCK_N
+        column_offsets = col_start + tl.arange(0, BLOCK_N)
+        row_mask = row_offsets < expert_count
+        column_mask = column_offsets < hidden_size
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+        expert_base = expert_idx64 * (hidden_size * intermediate_size)
+        scale_expert_base = expert_idx64 * scale_e_stride
+        n_block = col_start // 128
+        num_k_blocks = intermediate_size // 128
+
+        k_offsets = tl.arange(0, BLOCK_K)
+        k_start = 0
+        while k_start < intermediate_size:
+            current_k = k_start + k_offsets
+            k_mask = current_k < intermediate_size
+            k_block = k_start // 128
+            vals = tl.load(
+                inter_fp8_ptr
+                + (sorted_row_base + row_offsets[:, None]) * intermediate_size
+                + current_k[None, :],
+                mask=row_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            a_sc = tl.load(
+                inter_scale_ptr + (sorted_row_base + row_offsets) * num_k_blocks + k_block,
+                mask=row_mask,
+                other=0.0,
+            ).to(tl.float32)
+            w = tl.load(
+                down_weight_ptr
+                + expert_base
+                + column_offsets[None, :] * intermediate_size
+                + current_k[:, None],
+                mask=k_mask[:, None] & column_mask[None, :],
+                other=0.0,
+            )
+            w_sc = tl.load(
+                down_scale_ptr
+                + scale_expert_base
+                + n_block * scale_n_stride
+                + k_block * scale_k_stride
+            ).to(tl.float32)
+            acc += tl.dot(vals, w) * (a_sc[:, None] * w_sc)
+            k_start += BLOCK_K
+
+        route_indices = tl.load(
+            sorted_indices_ptr + sorted_row_base + row_offsets,
+            mask=row_mask,
+            other=0,
+        )
+        tl.store(
+            route_output_ptr + route_indices[:, None] * hidden_size + column_offsets[None, :],
+            acc.to(route_output_ptr.dtype.element_ty),
+            mask=row_mask[:, None] & column_mask[None, :],
+        )
+
+
+@triton.jit
 def _grouped_moe_up_fp8_kernel(
     hidden_ptr,
     sorted_indices_ptr,
@@ -594,9 +852,9 @@ def routed_moe_grouped_fp8(
     route_count = token_count * top_k
     device = hidden_states.device
 
-    # Fast small-M direct route-parallel FP8 GEMV path (zero sorting/cumsum,
+    # Fast small-M direct route-parallel FP8 GEMV path for B=1..8 (zero sorting/cumsum,
     # 100% coalesced K-major HBM loads, route-parallel atomic down across all SMs).
-    if token_count <= 16 and route_count <= max(64, num_local_experts):
+    if token_count <= 8 and route_count <= max(64, num_local_experts):
         up_bn = 32 if intermediate_size >= 32 else triton.next_power_of_2(intermediate_size)
         down_bn = 32 if hidden_size >= 32 else triton.next_power_of_2(hidden_size)
         intermediate = tensorplay.empty(
@@ -691,11 +949,101 @@ def routed_moe_grouped_fp8(
     # Upper bound on active dynamic row blocks across all local experts
     # (no host sync needed — excess CTAs exit immediately on owns_block == 0).
     max_row_blocks = min(
-        route_count + num_local_experts,
+        route_count,
         num_local_experts * triton.cdiv(token_count, block_m),
+        (route_count // block_m) + num_local_experts,
     )
-    # Tighter bound: each route contributes at most 1 row, each expert at most 1 partial block
-    max_row_blocks = min(max_row_blocks, (route_count // block_m) + num_local_experts)
+
+    # Native Blackwell W8A8 FP8 TensorCore path for B>=8 and prefill when D % 128 == 0:
+    # avoids FP8->BF16 weight dequantization and uses 2x-faster hardware FP8 MMA!
+    if (intermediate_size % 128 == 0) and (hidden_size % 128 == 0):
+        x_fp8 = tensorplay.empty_like(hidden_states, dtype=tensorplay.float8_e4m3fn)
+        x_scale = tensorplay.empty((token_count,), dtype=tensorplay.float32, device=device)
+        _quant_rows_fp8_kernel[(token_count,)](
+            hidden_states,
+            x_fp8,
+            x_scale,
+            H=hidden_size,
+            BLOCK_H=triton.next_power_of_2(hidden_size),
+            num_warps=4 if hidden_size <= 2048 else 8,
+        )
+        inter_fp8 = tensorplay.empty(
+            (route_count, intermediate_size),
+            dtype=tensorplay.float8_e4m3fn,
+            device=device,
+        )
+        inter_scale = tensorplay.empty(
+            (route_count, intermediate_size // 128),
+            dtype=tensorplay.float32,
+            device=device,
+        )
+        _grouped_w8a8_up_fp8_kernel[
+            (max_row_blocks, intermediate_size // 128)
+        ](
+            x_fp8,
+            x_scale,
+            sorted_indices,
+            gate_up_weight,
+            gate_up_scale_inv,
+            sorted_weights,
+            expert_counts,
+            inter_fp8,
+            inter_scale,
+            num_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            scale_n_stride=int(gate_up_scale_inv.stride(1)),
+            scale_k_stride=int(gate_up_scale_inv.stride(2)),
+            scale_e_stride=int(gate_up_scale_inv.stride(0)),
+            TOP_K=top_k,
+            EXPERT_BLOCK=expert_block,
+            BLOCK_M=block_m,
+            BLOCK_N=128,
+            BLOCK_K=128,
+            num_warps=4,
+            num_stages=2,
+        )
+        route_output = tensorplay.zeros(
+            (route_count, hidden_size),
+            dtype=hidden_states.dtype,
+            device=device,
+        )
+        _grouped_w8a8_down_fp8_kernel[
+            (max_row_blocks, hidden_size // 128)
+        ](
+            inter_fp8,
+            inter_scale,
+            down_weight,
+            down_scale_inv,
+            sorted_indices,
+            expert_counts,
+            route_output,
+            num_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            scale_n_stride=int(down_scale_inv.stride(1)),
+            scale_k_stride=int(down_scale_inv.stride(2)),
+            scale_e_stride=int(down_scale_inv.stride(0)),
+            EXPERT_BLOCK=expert_block,
+            BLOCK_M=block_m,
+            BLOCK_N=128,
+            BLOCK_K=128,
+            num_warps=4,
+            num_stages=2,
+        )
+        output = tensorplay.empty_like(hidden_states)
+        reduce_block = min(1024, triton.next_power_of_2(hidden_size))
+        _moe_fp8_topk_reduce_2d_kernel[
+            (token_count, triton.cdiv(hidden_size, reduce_block))
+        ](
+            route_output,
+            output,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            BLOCK_H=reduce_block,
+            num_warps=4,
+        )
+        return output
 
     intermediate = tensorplay.empty(
         (route_count, intermediate_size),
