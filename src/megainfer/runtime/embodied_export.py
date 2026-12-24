@@ -375,12 +375,311 @@ def verify_embodied_bundle_onnx(
     return ok, errs
 
 
+@dataclass(frozen=True, slots=True)
+class TrtExportReport:
+    """Summary returned by :func:`export_embodied_trt_engine`."""
+
+    bundle_dir: Path
+    engine_path: Path
+    engine_meta_path: Path
+    manifest_path: Path
+    parity_path: Path
+    precision: str
+    engine_sha256: str
+    bundle_digest: str
+    trt_verified: bool
+    max_abs_err: float
+
+
+def export_embodied_trt_engine(
+    module: nn.Module,
+    example_inputs: Mapping[str, tp.Tensor],
+    out_dir: str | Path,
+    *,
+    embodiment_id: str,
+    model_type: str,
+    norm_stats: EmbodimentNormStats,
+    safety_envelope: ActionSafetyEnvelope | None = None,
+    control_hz: float = 50.0,
+    precision: str = "fp16",
+    cuda_graph: bool = True,
+    fallback_backend: str = "eager",
+    dynamic_shapes: Mapping[str, tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]] | None = None,
+    num_golden_samples: int = 4,
+    golden_tol: float = 1e-2,
+    verify_trt: bool = True,
+    enforce_safety_on_golden: bool = False,
+) -> TrtExportReport:
+    """Compile and export a TensorPlay embodied module directly to TensorRT AOT.
+
+    Bypasses ONNX entirely via ``tensorplay-tensorrt``: writes
+    ``policy.engine`` + ``policy.engine.json`` + ``parity_bundle.json`` +
+    ``bundle_manifest.json`` and optionally verifies numerical parity with
+    :func:`tensorplay_tensorrt.load_runner`.
+    """
+    try:
+        from tensorplay_tensorrt import load_runner
+    except ImportError as exc:
+        raise EmbodiedExportError(
+            "export_embodied_trt_engine requires tensorplay-tensorrt"
+        ) from exc
+
+    norm_stats.validate()
+    if safety_envelope is not None:
+        safety_envelope.validate()
+    if not example_inputs:
+        raise EmbodiedConfigError("example_inputs must be non-empty")
+
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    engine_base = out_root / "policy.engine"
+    parity_path = out_root / "parity_bundle.json"
+    manifest_path = out_root / "bundle_manifest.json"
+
+    device = "cuda" if tp.cuda.is_available() else "cpu"
+    export_mod = module.eval().to(device)
+    input_names = list(example_inputs.keys())
+    input_tensors = tuple(
+        example_inputs[k].detach().float().to(device) for k in input_names
+    )
+    input_shapes = {k: [int(d) for d in example_inputs[k].shape] for k in input_names}
+
+    # Record eager golden vectors on the target device first.
+    probe_inputs = _make_sample_inputs(example_inputs, num_samples=num_golden_samples)
+    golden_samples: list[GoldenIOSample] = []
+    output_shape: list[int] = []
+    with tp.inference_mode():
+        for idx, inp_map in enumerate(probe_inputs):
+            args = tuple(inp_map[k].to(device) for k in input_names)
+            out_t = export_mod(*args).detach().float().cpu()
+            if idx == 0:
+                output_shape = [int(d) for d in out_t.shape]
+            golden_samples.append(
+                GoldenIOSample(
+                    sample_id=f"golden_{idx}",
+                    inputs={
+                        k: tuple(float(x) for x in inp_map[k].reshape(-1).tolist())
+                        for k in input_names
+                    },
+                    expected_output=tuple(float(x) for x in out_t.reshape(-1).tolist()),
+                    max_abs_tol=float(golden_tol),
+                )
+            )
+
+    from tensorplay.export import export as tp_export
+    from tensorplay_tensorrt.runtime import build_engine
+    from tensorplay_tensorrt.runtime.runner import Runner
+    from tensorplay_tensorrt.settings import CompilationSettings
+
+    # Export with frozen weights so policy.engine is a standalone, single-input
+    # AOT binary ready for edge deployment (zero separate weight files needed).
+    ep = tp_export(export_mod.to("cpu").eval(), *(t.detach().float().cpu() for t in input_tensors))
+    orig_gm = ep.graph_module
+    # Replace lifted parameter/buffer placeholders with contiguous numpy arrays
+    # so tensorplay-tensorrt bakes them directly as TRT constant layers.
+    state = dict(ep.state_dict) if hasattr(ep, "state_dict") else {}
+    from tensorplay.graph import Graph, GraphModule
+
+    sig_inputs = list(getattr(getattr(ep, "graph_signature", None), "inputs_to_parameters", {}).keys())
+    sig_bufs = list(getattr(getattr(ep, "graph_signature", None), "inputs_to_buffers", {}).keys())
+    lifted_map: dict[str, np.ndarray] = {}
+    gs = getattr(ep, "graph_signature", None)
+    if gs is not None:
+        for ph_name, param_name in getattr(gs, "inputs_to_parameters", {}).items():
+            if param_name in state:
+                lifted_map[ph_name] = np.ascontiguousarray(
+                    state[param_name].detach().float().cpu().numpy()
+                )
+        for ph_name, buf_name in getattr(gs, "inputs_to_buffers", {}).items():
+            if buf_name in state:
+                lifted_map[ph_name] = np.ascontiguousarray(
+                    state[buf_name].detach().float().cpu().numpy()
+                )
+
+    def _replace_refs(val: Any, mapping: Mapping[str, Any]) -> Any:
+        if isinstance(val, list):
+            return [_replace_refs(x, mapping) for x in val]
+        if isinstance(val, tuple):
+            return tuple(_replace_refs(x, mapping) for x in val)
+        if hasattr(val, "op") and hasattr(val, "name"):
+            return mapping.get(val.name, val)
+        return val
+
+    # If lifted weights are present, fold them directly into the graph as numpy
+    # constants; otherwise compile the original GraphModule directly.
+    if lifted_map:
+        frozen_g = Graph()
+        env_map: dict[str, Any] = {}
+        user_samples: list[tp.Tensor] = []
+        sample_idx = 0
+        for node in orig_gm.graph.nodes:
+            if node.op == "placeholder":
+                if node.name in lifted_map:
+                    env_map[node.name] = lifted_map[node.name]
+                else:
+                    env_map[node.name] = frozen_g.placeholder(input_names[sample_idx])
+                    user_samples.append(input_tensors[sample_idx])
+                    sample_idx += 1
+            elif node.op == "call_function":
+                args = tuple(_replace_refs(a, env_map) for a in node.args)
+                kwargs = {k: _replace_refs(v, env_map) for k, v in node.kwargs.items()}
+                env_map[node.name] = frozen_g.call_function(node.target, args, kwargs)
+            elif node.op == "call_method":
+                args = tuple(_replace_refs(a, env_map) for a in node.args)
+                kwargs = {k: _replace_refs(v, env_map) for k, v in node.kwargs.items()}
+                env_map[node.name] = frozen_g.call_method(node.target, args, kwargs)
+            elif node.op == "output":
+                frozen_g.output(_replace_refs(node.args[0], env_map))
+        compile_gm = GraphModule({}, frozen_g)
+        compile_inputs = user_samples
+    else:
+        compile_gm = orig_gm
+        compile_inputs = list(input_tensors)
+
+    settings = CompilationSettings(
+        precision=precision,
+        cuda_graph=cuda_graph,
+        fallback_backend=fallback_backend,
+        pass_through_build_failures=True,
+        cache_dir=str(out_root / ".trt_cache"),
+        dynamic_shapes=dict(dynamic_shapes) if dynamic_shapes is not None else None,
+    )
+    plan = build_engine(compile_gm, compile_inputs, settings)
+    runner = Runner(plan, settings)
+    eng_path_str, meta_path_str = runner.save(str(engine_base))
+    eng_path = Path(eng_path_str)
+    meta_path = Path(meta_path_str)
+    eng_sha = _sha256_file(eng_path)
+    param_digest = compute_module_parameter_digest(export_mod)
+
+    bundle = DeploymentParityBundle(
+        model_type=model_type,
+        embodiment_id=embodiment_id,
+        parameter_digest=param_digest,
+        norm_stats=norm_stats,
+        golden_samples=tuple(golden_samples),
+        safety_envelope=safety_envelope,
+        control_hz=float(control_hz),
+    )
+    bundle_digest = bundle.digest()
+    parity_path.write_text(
+        json.dumps(bundle.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    manifest = {
+        "format": "megainfer-embodied-trt-bundle-v1",
+        "embodiment_id": embodiment_id,
+        "model_type": model_type,
+        "control_hz": float(control_hz),
+        "precision": precision,
+        "engine_file": eng_path.name,
+        "engine_meta_file": meta_path.name,
+        "engine_sha256": eng_sha,
+        "parity_file": parity_path.name,
+        "bundle_digest": bundle_digest,
+        "parameter_digest": param_digest,
+        "norm_digest": norm_stats.digest(),
+        "input_names": input_names,
+        "input_shapes": input_shapes,
+        "output_name": "output",
+        "output_shape": output_shape,
+    }
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    trt_verified = False
+    max_err = 0.0
+    if verify_trt:
+        ok, errs, max_err = verify_embodied_bundle_trt(
+            out_root, enforce_safety=enforce_safety_on_golden
+        )
+        if not ok:
+            raise EmbodiedExportError(
+                f"TensorRT parity gate failed for {eng_path}: {'; '.join(errs)}"
+            )
+        trt_verified = True
+
+    return TrtExportReport(
+        bundle_dir=out_root,
+        engine_path=eng_path,
+        engine_meta_path=meta_path,
+        manifest_path=manifest_path,
+        parity_path=parity_path,
+        precision=precision,
+        engine_sha256=eng_sha,
+        bundle_digest=bundle_digest,
+        trt_verified=trt_verified,
+        max_abs_err=max_err,
+    )
+
+
+def verify_embodied_bundle_trt(
+    bundle_dir: str | Path,
+    *,
+    enforce_safety: bool = False,
+) -> tuple[bool, list[str], float]:
+    """Pre-flight integrity & TensorRT AOT numerical parity gate."""
+    try:
+        from tensorplay_tensorrt import load_runner
+    except ImportError:
+        return False, ["tensorplay-tensorrt not installed"], float("inf")
+
+    root = Path(bundle_dir)
+    manifest_path = root / "bundle_manifest.json"
+    if not manifest_path.is_file():
+        return False, ["missing bundle_manifest.json"], float("inf")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    eng_path = root / str(manifest["engine_file"])
+    parity_path = root / str(manifest["parity_file"])
+    if not eng_path.is_file() or not parity_path.is_file():
+        return False, ["missing policy.engine or parity_bundle.json"], float("inf")
+    actual_sha = _sha256_file(eng_path)
+    if actual_sha != str(manifest["engine_sha256"]):
+        return (
+            False,
+            [f"engine_sha256 mismatch: expected {manifest['engine_sha256']}, got {actual_sha}"],
+            float("inf"),
+        )
+    bundle = DeploymentParityBundle.from_dict(
+        json.loads(parity_path.read_text(encoding="utf-8"))
+    )
+    if bundle.digest() != str(manifest["bundle_digest"]):
+        return False, ["manifest bundle_digest mismatch"], float("inf")
+
+    runner = load_runner(str(eng_path))
+    input_shapes = manifest["input_shapes"]
+    observed_max = 0.0
+
+    def _predict(flat_inputs: Mapping[str, Sequence[float]]) -> tuple[float, ...]:
+        args = [
+            tp.from_numpy(
+                np.asarray(flat_inputs[name], dtype=np.float32).reshape(
+                    input_shapes[name]
+                )
+            ).to("cuda")
+            for name in manifest["input_names"]
+        ]
+        out = runner(*args).detach().float().cpu()
+        return tuple(float(x) for x in out.reshape(-1).tolist())
+
+    ok, errs = bundle.verify_parity(_predict, enforce_safety=enforce_safety)
+    if ok:
+        for s in bundle.golden_samples:
+            got = _predict(s.inputs)
+            err = max(abs(a - b) for a, b in zip(got, s.expected_output))
+            observed_max = max(observed_max, err)
+    return ok, errs, observed_max
+
+
 __all__ = [
     "DeployableJEPAStep",
     "DeployableLocomotionActor",
     "EmbodiedExportError",
     "ExportedBundleReport",
+    "TrtExportReport",
     "compute_module_parameter_digest",
     "export_embodied_bundle",
+    "export_embodied_trt_engine",
     "verify_embodied_bundle_onnx",
+    "verify_embodied_bundle_trt",
 ]
