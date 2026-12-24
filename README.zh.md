@@ -35,7 +35,7 @@
 
 ## 关于 MegaInfer
 
-MegaInfer 是 **TensorPlay 生态**中的大模型推理与服务引擎，面向 Qwen3 / Qwen3.5 等主流模型，专为低延迟、高吞吐的线上服务场景设计。
+MegaInfer 是 **TensorPlay 生态**中的大模型推理与服务引擎，以 Manifest-First 与 Day-0 架构为核心，面向 Qwen4 等新一代架构与主流开源模型，专为低延迟、高吞吐的线上服务场景设计。
 
 如果说 [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) 提供了张量、算子与内核的底层基石，那么 MegaInfer 就是建立在这块基石之上的**推理与服务层**：将 TensorPlay 的张量运行时与内核体系用于大模型推理，提供完整的模型能力、调度策略与服务协议。
 
@@ -79,14 +79,14 @@ MegaInfer 的计算内核与权重装载均基于 TensorPlay 构建——从张�
 - **自研算子**：fused RMSNorm、paged attention、grouped tensor-core MoE、持久化路由等关键路径基于 TensorPlay 手写优化。
 - **CUDA Graph**：Decode 阶段 bucket capture/replay，消除内核 launch 开销。
 - **多 LoRA**：在 dense generic causal LM 上支持 vLLM 风格的按请求 adapter，BGMV 批式 GEMV 内核、运行时注册与固定 slot 预算（见 [`docs/design/lora.md`](docs/design/lora.md)）。
-- **Kern 风格 Manifest 打包与离线证据锁**：提供纯标准库 SSOT 搜索契约 `megainfer.contracts.search`（`SearchSpaceSpec`、`VerificationGate`、`HardwareTarget`，复用 `tensorplay-observability` 的 `EvidenceLedger` / `OptimizationEvidenceLock`）、离线黑盒 kernel 验证与 SHA-256 钉锁 `megainfer.manifest.search_lock`，以及 `python -m megainfer.pack pin-kernel` / `verify-lock` CLI——生产冷启动与请求热路径保持 100% 确定性、零在线搜索。
 - **Stax 预填充下沉（可选）**：`--compile-backend stax` 按精确 token bucket 探测 SwiGLU dense-MLP 预填充区域，同形状层共享一份产物，原生 lowering、数值、shape、测速与 CUDA Graph 可捕获全部通过且在启动/显存预算内才启用；attention 投影与视觉塔 MLP 需用 `--compile-regions` 显式开启。当前 TensorPlay 版本上 Stax 与手写融合 kernel 基本持平，默认阈值会拒绝所有区域，decode 保持手写 kernel（见 [`docs/design/compile-backend.md`](docs/design/compile-backend.md)）。
 
-### 广泛模型支持
-- 覆盖 **Qwen3 / Qwen3.5**（Dense / MoE）、**Gemma 4**（文本 / MoE / MTP / 多模态，原生实现）、**Qwen3-VL**、Llama、Mistral、Mixtral、Qwen2、Yi、DeepSeek、Phi3、InternLM、Granite、ERNIE、**MiniCPM4 / MiniCPM5**、**LFM3** 等主流模型（`docs/models/gemma4.md`）。
-- 原生支持 **Qwen2.5-Omni** 多模态 Thinker，以及 **Inkling-2** 循环架构模型。
-- **新一代具身智能 SSOT 与双系统运行时**：提供纯标准库契约 `megainfer.contracts.embodied`（`VLAGeometry`、`WorldModelGeometry`、`LocomotionPolicyGeometry`、`EmbodimentNormStats` SHA-256 摘要锁、`RUAToolProfile`、`TypedRobotJobSpec`）与纯 TensorPlay 可微模块（`ActionFlowExpert` + Real-Time Chunking 伪逆引导、`UniversalVLAModel`、`UniversalWorldModel`、`AsymmetricActorCritic`），以及带 `MGEM` 二进制帧和鲜度/安全纪元保护的 `DualSystemPolicyRuntime`。
-- **新一代 CUA 2.0（Computer-Use Agent）SSOT 与会话运行时**：提供纯标准库契约 `megainfer.contracts.cua`（`ScreenGeometry`、SHA-256 摘要锁定的 `CoordinateSpaceSpec` 统一 `normalized_1000` / `smart_resized_pixels` / `native_pixels`、GUI+代码/API 混合 `CUAAction`、支持 UI-TARS / Anthropic / OpenAI / `cua-bench` 的多方言 `parse_cua_actions`、默认拒绝的 `CUASafetyPolicy` 与 `CUADeploymentParityBundle`），以及 `megainfer.runtime.cua`（带滑动截图窗口与 SHA-256 同帧去重的 `VisualContextWindow`、`CUARuntimeSession` 与 `MGCU` 二进制帧编解码）。
+### Day-0 模型支持（Manifest-First）
+- **checkpoint 驱动的 Day-0 编译器**：把 Hugging Face / ModelScope 的 `config.json` 与 safetensors 权重头信息直接编译成经过校验的 `manifest.json`；覆盖 80%+ 主流开源 LLM 与 VLM 文本主干，不依赖手写的 `model_type` 白名单。
+- **配置驱动的下一代原语**：Hyper-Connections 多流残差、PLE / Engram 逐层 N-gram 嵌入（支持 CPU 侧分片与 FP8 卸载）、QSA 块池化稀疏注意力（indexer、partial RoPE、QK-Norm、交错 Q-gate）、GatedDeltaNet（支持 sigmoid 输出门）以及原生 FP8 128×128 块量化 MoE（EP/TP 分片）；在一个从未注册过的 `model_type` 上也能保持 TP=1 与 TP=2 数值一致。
+- **不止文本**：Day-0 多模态处理器支持图像 / 视频 / 音频与 Omni 输入；扩散与 Avatar 运行时、块扩散投机采样草案（DSpark、DFlash / DFlash-2）、MTP / EAGLE 草案预测器，以及 W4A16 INT4（AWQ / compressed-tensors）与 Marlin 稠密、SwiGLU / GeGLU MoE 内核均可直接加载。
+- **具身智能与 CUA 2.0**：双系统具身运行时覆盖 VLA、世界模型与运动策略契约；CUA 会话运行时提供视觉上下文窗口、多方言动作解析、fail-closed 安全策略与部署一致性校验。
+- **验证优先**：冷启动阶段完成模型清单与摘要校验；不支持的硬件、数据类型或形状在执行前回退，请求热路径不做任何在线搜索。
 
 ### 完整服务协议
 - **OpenAI Chat Completions**：开箱即用的流式推理接口。
@@ -202,57 +202,29 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ## 📊 性能表现
 
-### 原生 MegaInfer vs 官方 vLLM 0.25
+### Qwen4-35B-A3B 内核实测（2× RTX 5090）
 
-测试配置：
+2026-12-24 实测，硬件为 2× NVIDIA RTX 5090（Blackwell，32 GiB，PCIe），使用 Qwen4-35B-A3B 精确配置：40 层（30× GatedDeltaNet 16K/32V + 10× QSA GQA 16Q/2KV，head_dim 256）、256 专家 top-8、hidden 2048、BF16。参考基线为同硬件 PyTorch 2.6。
 
-- 硬件：1 × RTX 3090（BF16）
-- 模型：OXR-1.0（视觉语言）
-- 输入：固定的图像 + prompt
-- 基线：官方 vLLM 0.25
-- 负载：输出长度 16 / 32 / 64 / 128 下的 Decode 吞吐与端到端延迟；首 token 延迟；并发 1 / 2 / 4 / 8 下的聚合吞吐
+**256 专家 top-8 MoE 延迟（ms）**
 
-![OXR-1.0 服务：原生 MegaInfer 对比官方 vLLM 0.25](docs/benchmarks/oxr_vllm_comparison.png)
+| 批量 token 数（T） | MegaInfer | PyTorch | 提速 |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.1209 | 0.6837 | 5.66× |
+| 16 | 0.4517 | 4.2914 | 9.50× |
+| 128 | 1.0377 | 10.0358 | **9.67×** |
+| 1024 | 1.5638 | 10.2262 | 6.54× |
 
-完整配置见 [`docs/benchmarks/oxr_vllm_comparison.pdf`](docs/benchmarks/oxr_vllm_comparison.pdf)。
+**其他 Qwen4 内核与解码投影**
 
-### MegaInfer vs llama.cpp — 同卡、同 GGUF、同启动参数
+| 内核 / 指标 | 结果 |
+| --- | --- |
+| GatedDeltaNet decode（16K/32V） | B=1 0.0762 ms · B=16 0.0753 ms · B=64 0.2253 ms |
+| GatedDeltaNet prefill（16K/32V） | S=512 0.7747 ms · S=2048 2.9966 ms |
+| QSA GQA SDPA（16Q/2KV，hd=256），MegaInfer / PyTorch | S=512 0.0457 / 0.0430 ms · S=2048 0.2514 / 0.2480 ms · S=8192 2.7743 / 2.7713 ms |
+| 40 层核心解码路径投影 | B=1 7.62 ms · 131.2 tok/s；B=16 21.53 ms · 743.3 tok/s |
 
-单卡 RTX 3090 上的一次交错测量：llama.cpp 在 MegaInfer 前后各测一次，用来夹住 GPU 降频漂移；每个测量点是预热时钟后 5 次试验的中位数。同样的 484 token prompt、96 个贪心输出 token，`--parallel 4` / `--max-num-seqs 4`。
-
-![单卡 RTX 3090 上 MegaInfer 对比 llama.cpp](docs/benchmarks/llamacpp_comparison.png)
-
-**吞吐 — tok/s（越高越好）**
-
-| 场景 | 并发 1 | 并发 2 | 并发 4 |
-| --- | --- | --- | --- |
-| 冷启动（无缓存） | 45.1 → **53.1**（+17.8%） | 67.4 → **70.1**（+4.0%） | 85.9 → **95.2**（+10.9%） |
-| 共享前缀（命中缓存） | 52.9 → **59.6**（+12.6%） | 83.3 → **88.3**（+6.0%） | 119.7 → **134.4**（+12.3%） |
-
-**延迟 — 秒（越低越好）**
-
-| 指标 | 场景 | 并发 1 | 并发 2 | 并发 4 |
-| --- | --- | --- | --- | --- |
-| TTFT 中位数 | 冷启动 | 0.479 → **0.325**（−32%） | 0.875 → **0.684**（−22%） | 1.668 → **1.321**（−21%） |
-| TTFT 中位数 | 共享前缀 | 0.171 → **0.125**（−27%） | 0.261 → **0.157**（−40%） | 0.412 → **0.340**（−18%） |
-| E2E p95 | 冷启动 | 2.13 → **1.81**（−15%） | 2.86 → **2.76**（−4%） | 4.56 → **4.05**（−11%） |
-| E2E p95 | 共享前缀 | 1.82 → **1.62**（−11%） | 2.41 → **2.34**（−3%） | 3.31 → **2.88**（−13%） |
-
-18 个测量点全部为 MegaInfer 占优。最窄的是冷启动并发 2：两个 prompt 各 484 token，512 token 的步预算一次只放得下一个 prompt，两个 prefill 无法同批——llama.cpp 处境相同，剩下的差距在每步固定开销而非缓存。
-
-![纯命中路径](docs/benchmarks/llamacpp_prefix_hit.png)
-
-纯命中路径（预热请求只有 4 token，不是 484 token 的完整 prefill）下，并发 1 / 2 / 4 的吞吐为 60.7 / 88.6 / 134.6 tok/s，TTFT p95 为 0.108 / 0.234 / 0.353 s，可复用页面 100% 命中。
-
-<details>
-<summary><b>测试条件与说明</b></summary>
-
-- 模型：Inkling-2-Mini（int4 MoE，128 专家、top-8、24 层 × 2 pass），1 × RTX 3090。llama.cpp：`-c 4096 --parallel 4 --flash-attn on`，贪心（`temperature 0`、`ignore_eos`）。MegaInfer：`--dtype bfloat16 --max-model-len 4096 --max-cache-tokens 4096 --max-num-seqs 4 --max-num-batched-tokens 512 --prefill-chunk-size 512 --mixed-prefill-chunk-size 512 --cuda-graph-batches 1,2,4 --replica-mode process`。冷启动数据来自真正以 `--no-prefix-cache` 启动的服务，而不是"缓存能力开着但恰好未命中"的服务。
-- 前缀复用是**实测**而非假设：llama.cpp 报告 96.9% 的 prompt token 命中缓存（`timings.cache_n`）；MegaInfer 由引擎计数器报告 95.9%（464/484）——1 个百分点差异来自页粒度：MegaInfer 只发布完整的 16-token 页，llama.cpp 可复用末尾不满一页的部分。
-- 贪心输出在"完整 prefill"与"缓存命中"之间逐 token 一致：恢复的短卷积状态产出完全相同的 token（`parity miss==hit`），而不只是相近的分布。
-- 以上为单卡单次测量，只描述这组参数和这个负载，不应视为通用结论。图表直接由该次运行的 JSON 产物渲染，测量脚本与该产物一并保留。
-
-</details>
+MoE 与 QSA 行为同硬件上 MegaInfer 对比 PyTorch 2.6 的实测；40 层解码为按核心解码路径计算的投影，并非端到端服务基准。原始记录与复现脚本保存在 Mega Qwen4 基准集（2× RTX 5090，2026-12-24）中。
 
 ---
 
