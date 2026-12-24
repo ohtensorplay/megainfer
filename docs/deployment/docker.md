@@ -41,6 +41,7 @@ Supported build arguments:
 | --- | --- | --- |
 | `CUDA_VERSION` | `13.0.0` | CUDA toolkit version of the base image (matches the `+cu130` wheel) |
 | `TENSORPLAY_SPEC` | `tensorplay==1.3.0+cu130` | CUDA 13 TensorPlay wheel; override both args together for another CUDA version |
+| `OBSERVABILITY_SPEC` | `tensorplay-observability @ git+https://github.com/ohtensorplay/tensorplay-observability.git@6f27f0e` | Observability package source (not on the TensorPlay index yet) |
 | `UBUNTU_VERSION` | `24.04` | Ubuntu release of the base image |
 | `PYTHON_VERSION` | `3.12` | Python interpreter installed from apt |
 | `RUST_VERSION` | `1.94.0` | Rust toolchain used by maturin |

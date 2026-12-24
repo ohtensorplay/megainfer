@@ -35,6 +35,8 @@ ARG PIP_EXTRA_INDEX_URL=https://download.tensorplay.cn/simple
 # Match the CUDA 13 base: the index also publishes +cpu and +maca variants of
 # the same version, and uv would otherwise pick an incompatible one.
 ARG TENSORPLAY_SPEC="tensorplay==1.3.0+cu130"
+# tensorplay-observability is not on the TensorPlay index yet; install from source.
+ARG OBSERVABILITY_SPEC="tensorplay-observability @ git+https://github.com/ohtensorplay/tensorplay-observability.git@6f27f0eb3d99db00f15a765839b348589dcb7d40"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_INDEX_URL=${PIP_INDEX_URL} \
@@ -84,6 +86,7 @@ RUN uv venv --python "python${PYTHON_VERSION}" /opt/venv \
         nvidia-cuda-runtime nvidia-nvjpeg nvidia-cuda-nvrtc \
         nvidia-nccl-cu13 \
     && uv pip install --pre --python /opt/venv/bin/python "${TENSORPLAY_SPEC}" \
+    && uv pip install --pre --python /opt/venv/bin/python "${OBSERVABILITY_SPEC}" \
     && uv pip install --pre --python /opt/venv/bin/python . \
     && /opt/venv/bin/python -c "import megainfer, tensorplay; print('megainfer OK')" \
     && cargo build --release --manifest-path rust/Cargo.toml -p megainfer-server \
