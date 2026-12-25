@@ -24,6 +24,7 @@
     <img src="https://img.shields.io/badge/python-%E2%89%A53.12-23347A?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+">
     <img src="https://img.shields.io/badge/platform-Linux-23347A?style=flat-square" alt="Linux">
     <img src="https://img.shields.io/badge/CUDA-Ampere%2B-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="NVIDIA Ampere+">
+    <img src="https://img.shields.io/badge/MetaX-C550%20HPCC-23347A?style=flat-square&labelColor=11B5D1" alt="MetaX C550 HPCC">
     <a href="https://github.com/ohtensorplay/megainfer/stargazers"><img src="https://img.shields.io/github/stars/ohtensorplay/megainfer?style=flat-square&label=stars" alt="stars"></a>
     <a href="https://github.com/ohtensorplay/megainfer/actions/workflows/lint.yml"><img src="https://github.com/ohtensorplay/megainfer/actions/workflows/lint.yml/badge.svg" alt="Lint"></a>
     <a href="https://github.com/ohtensorplay/megainfer/actions/workflows/test.yml"><img src="https://github.com/ohtensorplay/megainfer/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
@@ -44,7 +45,7 @@ MegaInfer 是 **TensorPlay 生态**中的大模型推理与服务引擎，以 Ma
 - 🧩 **全**：覆盖主流开源模型、多模态输入、工具调用、结构化输出与可观测性。
 - 🔌 **兼容**：OpenAI-compatible API，可直接接入现有生态与客户端。
 
-> 运行环境：Linux · Python ≥ 3.12 · NVIDIA Ampere 及以上 GPU。
+> 运行环境：Linux · Python ≥ 3.10（推荐 3.12+）· NVIDIA Ampere+ 或沐曦 MetaX C550（HPCC 3.8.2）。
 
 ---
 
@@ -107,7 +108,7 @@ MegaInfer 的计算内核与权重装载均基于 TensorPlay 构建——从张�
 
 ## 🚀 快速开始
 
-> **平台要求**：Linux + NVIDIA Ampere 及以上 GPU，Python ≥ 3.12。暂不支持其他平台。
+> **平台要求**：Linux + NVIDIA Ampere+ 或沐曦 MetaX C550（HPCC 3.8.2），Python ≥ 3.10（推荐 3.12+）。
 
 ### 1. 准备环境
 
@@ -225,6 +226,21 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | 40 层核心解码路径投影 | B=1 7.62 ms · 131.2 tok/s；B=16 21.53 ms · 743.3 tok/s |
 
 MoE 与 QSA 行为同硬件上 MegaInfer 对比 PyTorch 2.6 的实测；40 层解码为按核心解码路径计算的投影，并非端到端服务基准。原始记录与复现脚本保存在 Mega Qwen4 基准集（2× RTX 5090，2026-12-24）中。
+
+### 沐曦 MetaX C550 端到端推理实测（Qwen3-0.6B / Qwen3-8B 对比 vLLM-Mars）
+
+2026-12-25 实测于 **单卡沐曦 C550（Mars X203，64 GB HBM2e，1,500 GB/s，270 TF BF16，HPCC 3.8.2.5）**，启用原生 `libhcFlashAttn` 分页预填充与 `mha_fwd_kvcache` split-KV 解码、CUDA Graph 自循环（`decode_chunk_steps=8`，9/9 桶覆盖至 `B=256`）及零拷贝输出返回。对比基线为同卡官方 `vllm 0.28.0 + vllm-mars`。
+
+| 模型与指标（BF16，`prompt=256`） | MegaInfer | vLLM-Mars（`0.28.0`） | 提升 / 硬件遥测 |
+| --- | ---: | ---: | --- |
+| **Qwen3-0.6B 冷启动耗时** | **11.50 s** | 158.21 s | **快 13.76×**（3/3 贪心比特级一致） |
+| **Qwen3-0.6B Prefill `B=4×2048` / `8×2048`** | **85,580 / 85,003 tok/s** | 67,622 / 78,406 tok/s | **+26.6% / +8.4%** |
+| **Qwen3-0.6B Decode `B=1` / `16` / `128` / `256`（E2E）** | **394 / 4,180 / 10,283 / 11,144 tok/s** | 266 / 2,848 / 7,968 / 9,631 tok/s | **+48.0% / +46.8% / +29.1% / +15.7%**（纯解码峰值 **15,869 tok/s**） |
+| **Qwen3-8B 冷启动耗时** | **20.05 s** | 166.99 s | **快 8.33×** |
+| **Qwen3-8B Decode `B=1` / `4` / `16`（纯解码）** | **86.1 / 324.5 / 1,144.9 tok/s** | 76.7 / 291.0 / 1,091.6 tok/s | **1,413.7 GB/s（94.2% HBM2e 峰值，+12.3%）**· 420W |
+| **Qwen3-8B Prefill `B=8×2048`** | **13,670 tok/s（215.2 TF）** | 14,583 tok/s | **79.7% BF16 峰值 · 97% GPU 利用率 · 423W / 450W TDP** |
+
+完整 C550 可视化图表与全栈（`megaTrain` + `megaRL`）实测见 [TensorPlay 沐曦后端文档](https://github.com/bluemoon-o2/TensorPlay/blob/main/docs/metax.zh.md)。
 
 ---
 
