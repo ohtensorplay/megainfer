@@ -2,10 +2,55 @@ from __future__ import annotations
 
 import itertools
 import os
+from collections import OrderedDict
 
 import tensorplay
 import triton
 import triton.language as tl
+
+_IS_METAX_DEVICE_CACHE: dict[str, bool] = {}
+_FLASH_PREFILL_SEQ_CACHE: OrderedDict[
+    tuple[str, tuple[int, ...], tuple[int, ...]],
+    tuple[tensorplay.Tensor, tensorplay.Tensor, int, int, int],
+] = OrderedDict()
+_FLASH_PREFILL_SEQ_CACHE_MAX = 32
+
+
+def _is_metax_cuda_device(device: tensorplay.device) -> bool:
+    key = str(device)
+    cached = _IS_METAX_DEVICE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    name = ""
+    try:
+        name = str(tensorplay.cuda.get_device_name(device)).lower()
+    except Exception:
+        name = ""
+    flag = ("mars" in name) or ("metax" in name) or ("mx" in name)
+    _IS_METAX_DEVICE_CACHE[key] = flag
+    return flag
+
+
+def _flash_prefill_seq_metadata(
+    device: tensorplay.device,
+    query_lengths: tuple[int, ...],
+    context_lengths: tuple[int, ...],
+) -> tuple[tensorplay.Tensor, tensorplay.Tensor, int, int, int]:
+    key = (str(device), query_lengths, context_lengths)
+    cached = _FLASH_PREFILL_SEQ_CACHE.get(key)
+    if cached is not None:
+        _FLASH_PREFILL_SEQ_CACHE.move_to_end(key)
+        return cached
+    total_pf = sum(query_lengths)
+    seq_lens = [int(c) + int(ql) for c, ql in zip(context_lengths, query_lengths)]
+    cu_k_list = [0, *itertools.accumulate(seq_lens)]
+    cu_k = tensorplay.tensor(cu_k_list, dtype=tensorplay.int32, device=device)
+    seq_k = tensorplay.tensor(seq_lens, dtype=tensorplay.int32, device=device)
+    entry = (cu_k, seq_k, total_pf, max(query_lengths), max(seq_lens))
+    _FLASH_PREFILL_SEQ_CACHE[key] = entry
+    if len(_FLASH_PREFILL_SEQ_CACHE) > _FLASH_PREFILL_SEQ_CACHE_MAX:
+        _FLASH_PREFILL_SEQ_CACHE.popitem(last=False)
+    return entry
 
 from megainfer.kernels.kv_quant_triton import (
     load_dequant_kv,
@@ -333,9 +378,7 @@ def paged_prefill_attention(
     query = query.contiguous()
     block_tables = block_tables.contiguous()
     positions = positions.contiguous()
-    if output is None:
-        output = tensorplay.empty_like(query)
-    elif (
+    if output is not None and (
         output.shape != query.shape
         or output.device != query.device
         or output.dtype != query.dtype
@@ -357,20 +400,14 @@ def paged_prefill_attention(
     # active page size (MetaX/HPCC libhcFlashAttn supports page_size=16; CUDA
     # fused paged schedules require page_size>=64), or when forced via env.
     _fa_env = os.environ.get("MEGAINFER_FLASH_PAGED_PREFILL")
-    _use_flash_paged = False
-    if _fa_env == "1":
-        _use_flash_paged = True
-    elif _fa_env != "0" and query.device.type == "cuda":
-        if page_size >= 64:
-            _use_flash_paged = True
-        else:
-            dev_name = ""
-            try:
-                dev_name = str(tensorplay.cuda.get_device_name(query.device)).lower()
-            except Exception:
-                dev_name = ""
-            if "mars" in dev_name or "metax" in dev_name or "mx" in dev_name:
-                _use_flash_paged = True
+    _use_flash_paged = (
+        _fa_env == "1"
+        or (
+            _fa_env != "0"
+            and query.device.type == "cuda"
+            and (page_size >= 64 or _is_metax_cuda_device(query.device))
+        )
+    )
     if (
         _use_flash_paged
         and quant is None
@@ -386,16 +423,14 @@ def paged_prefill_attention(
         flash_fwd = getattr(getattr(tensorplay, "ops", None), "tp", None)
         flash_fwd = getattr(flash_fwd, "_flash_attention_forward", None)
         if flash_fwd is not None:
-            total_pf = sum(query_lengths)
+            cu_k, seq_k, total_pf, max_q_len, max_k_len = (
+                _flash_prefill_seq_metadata(
+                    query.device, query_lengths, context_lengths
+                )
+            )
             out_start = query.shape[0] - total_pf
             q_pf = query if out_start == 0 else query[out_start:].contiguous()
             cu_q = query_start_loc if out_start == 0 else (query_start_loc - out_start)
-            seq_lens = [int(c) + int(ql) for c, ql in zip(context_lengths, query_lengths)]
-            cu_k_list = [0, *itertools.accumulate(seq_lens)]
-            cu_k = tensorplay.tensor(cu_k_list, dtype=tensorplay.int32, device=query.device)
-            seq_k = tensorplay.tensor(seq_lens, dtype=tensorplay.int32, device=query.device)
-            max_q_len = max(query_lengths)
-            max_k_len = max(seq_lens)
             w_left = int(sliding_window) - 1 if sliding_window > 0 else -1
             fa_out, *_ = flash_fwd(
                 q_pf,
@@ -415,10 +450,16 @@ def paged_prefill_attention(
                 block_table=block_tables,
             )
             if out_start == 0:
+                if output is None:
+                    return fa_out
                 output.copy_(fa_out)
-            else:
-                output[out_start:].copy_(fa_out)
+                return output
+            if output is None:
+                output = tensorplay.empty_like(query)
+            output[out_start:].copy_(fa_out)
             return output
+    if output is None:
+        output = tensorplay.empty_like(query)
     key_scale = kv_scale_of(key_cache)
     value_scale = kv_scale_of(value_cache)
     if key_scale is None:
