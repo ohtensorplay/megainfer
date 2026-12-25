@@ -1,8 +1,47 @@
 from __future__ import annotations
 
+import os
+
 import tensorplay
 import triton
 import triton.language as tl
+
+_FLASH_DECODE_CU_Q_CACHE: dict[tuple[str, int], tensorplay.Tensor] = {}
+_FLASH_DECODE_CU_K_CACHE: dict[tuple[str, int, int], tensorplay.Tensor] = {}
+_IS_METAX_DEVICE_CACHE: dict[str, bool] = {}
+
+
+def _is_metax_cuda_device(device: tensorplay.device) -> bool:
+    key = str(device)
+    cached = _IS_METAX_DEVICE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    name = ""
+    try:
+        name = str(tensorplay.cuda.get_device_name(device)).lower()
+    except Exception:
+        name = ""
+    flag = ("mars" in name) or ("metax" in name) or ("mx" in name)
+    _IS_METAX_DEVICE_CACHE[key] = flag
+    return flag
+
+
+def _flash_decode_cu_q(device: tensorplay.device, batch: int) -> tensorplay.Tensor:
+    key = (str(device), batch)
+    t = _FLASH_DECODE_CU_Q_CACHE.get(key)
+    if t is None:
+        t = tensorplay.arange(0, batch + 1, dtype=tensorplay.int32, device=device)
+        _FLASH_DECODE_CU_Q_CACHE[key] = t
+    return t
+
+
+def _flash_decode_cu_k(device: tensorplay.device, batch: int, max_k: int) -> tensorplay.Tensor:
+    key = (str(device), batch, max_k)
+    t = _FLASH_DECODE_CU_K_CACHE.get(key)
+    if t is None:
+        t = tensorplay.arange(0, (batch + 1) * max_k, max_k, dtype=tensorplay.int32, device=device)
+        _FLASH_DECODE_CU_K_CACHE[key] = t
+    return t
 
 from megainfer.kernels.kv_quant_triton import (
     load_dequant_kv,
@@ -416,6 +455,58 @@ def paged_decode_attention(
         query = rht_query(query, quant, head_dim)
     base_scale = head_dim**-0.5 if scale is None else scale
     softmax_scale = base_scale / head_dim if use_rht else base_scale
+
+    # Fast native paged FlashAttention v2 decode path on backends whose fused
+    # varlen kernel natively supports the active page size (e.g. MetaX HPCC
+    # libhcFlashAttn with page_size=16). Uses pre-cached static cu_q/cu_k
+    # metadata so CUDA Graph capture and replay remain zero-sync.
+    _fa_dec_env = os.environ.get("MEGAINFER_FLASH_PAGED_DECODE")
+    _use_flash_decode = (
+        _fa_dec_env == "1"
+        or (
+            _fa_dec_env != "0"
+            and query.device.type == "cuda"
+            and _is_metax_cuda_device(query.device)
+        )
+    )
+    if (
+        _use_flash_decode
+        and quant is None
+        and query.device.type == "cuda"
+        and query.dtype in (tensorplay.bfloat16, tensorplay.float16)
+        and key_cache.dtype == query.dtype
+        and value_cache.dtype == query.dtype
+        and 0 < head_dim <= 256
+        and (head_dim % 8) == 0
+        and (num_query_heads % num_kv_heads) == 0
+    ):
+        flash_fwd = getattr(getattr(tensorplay, "ops", None), "tp", None)
+        flash_fwd = getattr(flash_fwd, "_flash_attention_forward", None)
+        if flash_fwd is not None:
+            batch = int(query.shape[0])
+            max_k = int(block_tables.shape[1]) * int(page_size)
+            cu_q = _flash_decode_cu_q(query.device, batch)
+            cu_k = _flash_decode_cu_k(query.device, batch, max_k)
+            w_left = int(sliding_window) - 1 if sliding_window > 0 else -1
+            fa_out, *_ = flash_fwd(
+                query,
+                key_cache,
+                value_cache,
+                cu_q,
+                cu_k,
+                1,
+                max_k,
+                0.0,
+                True,
+                False,
+                scale=float(softmax_scale),
+                window_size_left=w_left,
+                window_size_right=0,
+                seqused_k=sequence_lengths,
+                block_table=block_tables,
+            )
+            output.copy_(fa_out)
+            return output
     key_scale = kv_scale_of(key_cache)
     value_scale = kv_scale_of(value_cache)
     head_scale_k = head_scale_tensor(

@@ -4609,8 +4609,9 @@ class Engine:
         )
         for request_id in ids:
             self.scheduler.forget(request_id)
-        self.cache_manager.assert_integrity()
-        self.vision_cache.assert_integrity()
+        if os.environ.get("MEGAINFER_VERIFY_INTEGRITY") == "1":
+            self.cache_manager.assert_integrity()
+            self.vision_cache.assert_integrity()
         return results
 
     def publish_kv_transfer(

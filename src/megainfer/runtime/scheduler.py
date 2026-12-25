@@ -871,10 +871,12 @@ class ContinuousBatchScheduler:
             return 1
         # Shrink until the whole chunk fits: a partial reservation would leave
         # the loop writing past the last owned page.
+        grew_pages = False
         while grant > 1:
             try:
                 for request_id in scheduled.request_ids:
                     sequence = self._sequences[request_id]
+                    prev_pages = len(sequence.page_table)
                     self.cache_manager.ensure_tokens(
                         request_id,
                         sequence.cached_tokens + grant,
@@ -882,13 +884,34 @@ class ContinuousBatchScheduler:
                     # The trusted decode builder reads this cached tuple instead
                     # of the cache manager, so a grown reservation must land in
                     # it before the next schedule.
-                    sequence.page_table = self.cache_manager.block_table(request_id)
+                    new_table = self.cache_manager.block_table(request_id)
+                    if len(new_table) != prev_pages or new_table != sequence.page_table:
+                        sequence.page_table = new_table
+                        grew_pages = True
             except (KVCacheError, CacheCapacityError):
                 grant -= 1
                 continue
             break
         if grant <= 1:
             return 1
+        if not grew_pages:
+            return grant
+        staging = self._cuda_staging
+        if staging is not None and len(scheduled.request_ids) <= staging.block_tables_host.shape[0]:
+            num_seq = len(scheduled.request_ids)
+            block_tables = staging._block_tables_array[:num_seq]
+            block_tables.fill(-1)
+            page_tables = tuple(
+                self._sequences[rid].page_table for rid in scheduled.request_ids
+            )
+            for row, pages in enumerate(page_tables):
+                block_tables[row, : len(pages)] = pages
+            staging._last_page_tables = page_tables
+            execution.block_tables.copy_(
+                staging.block_tables_host[:num_seq],
+                non_blocking=True,
+            )
+            return grant
         tables = self.cache_manager.build_block_tables(scheduled.request_ids)
         if tables.shape != execution.block_tables.shape:
             return 1

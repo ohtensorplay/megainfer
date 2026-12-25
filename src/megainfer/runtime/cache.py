@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
 import tensorplay
 
 from megainfer.contracts.cache import (
@@ -1354,18 +1355,16 @@ class KVCacheManager:
         self,
         request_ids: tuple[str, ...],
     ) -> tensorplay.Tensor:
-        host_table: list[list[int]] = []
-        for request_id in request_ids:
-            pages = self.block_table(request_id)
-            host_table.append(
-                list(pages)
-                + [-1] * (self.max_blocks_per_sequence - len(pages))
-            )
-        return tensorplay.tensor(
-            host_table,
-            dtype=tensorplay.int32,
-            device=self.device,
+        host_table = np.full(
+            (len(request_ids), self.max_blocks_per_sequence),
+            -1,
+            dtype=np.int32,
         )
+        for row, request_id in enumerate(request_ids):
+            pages = self.block_table(request_id)
+            if pages:
+                host_table[row, : len(pages)] = pages
+        return tensorplay.from_numpy(host_table).to(device=self.device)
 
     def assert_integrity(self) -> None:
         with self._lock:
