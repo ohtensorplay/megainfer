@@ -793,6 +793,18 @@ def _mixed_attention_triton(
         if phase is not BatchPhase.DECODE:
             break
         decode_count += 1
+    if decode_count == 0:
+        return paged_prefill(
+            query,
+            key_cache,
+            value_cache,
+            batch.block_tables,
+            query_start_loc_device,
+            batch.positions,
+            query_lengths=batch.query_lengths,
+            context_lengths=batch.context_lengths,
+            page_size=batch.page_size,
+        )
     output = tensorplay.empty_like(query)
     if decode_count:
         paged_decode(

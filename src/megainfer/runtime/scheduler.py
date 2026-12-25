@@ -955,14 +955,22 @@ class ContinuousBatchScheduler:
         output_top_logprobs: list[tuple[tuple[int, float], ...]] = []
         output_label_ids: list[tuple[int, ...]] = []
         output_label_logprobs: list[tuple[float, ...]] = []
+        page_size = self.cache_manager.page_size
+        prefix_enabled = self.cache_manager.enable_prefix_cache
+        has_prefix_state = self.cache_manager._prefix_state is not None
         for index, request_id in enumerate(scheduled.request_ids):
             sequence = self._sequences[request_id]
             sequence.cached_tokens += scheduled.scheduled_tokens[index]
+            phase = scheduled.execution.phases[index]
+            # Publish prompt pages immediately during prefill (and every page
+            # boundary for hybrid recurrent prefix state checkpoints).  During
+            # pure transformer decode, defer publishing generated pages until
+            # request completion to avoid walking the radix tree every page.
             if (
-                sequence.cached_tokens
-                // self.cache_manager.page_size
-                > sequence.published_tokens
-                // self.cache_manager.page_size
+                prefix_enabled
+                and (phase is BatchPhase.PREFILL or has_prefix_state)
+                and sequence.cached_tokens // page_size
+                > sequence.published_tokens // page_size
             ):
                 prefix_input = sequence.token_ids
                 if sequence.radix_key is not None:
@@ -976,9 +984,8 @@ class ContinuousBatchScheduler:
                     cached_tokens=sequence.cached_tokens,
                 )
                 sequence.published_tokens = (
-                    sequence.cached_tokens // self.cache_manager.page_size
-                ) * self.cache_manager.page_size
-            phase = scheduled.execution.phases[index]
+                    sequence.cached_tokens // page_size
+                ) * page_size
             if phase is BatchPhase.PREFILL:
                 if sequence.lifecycle.state is RequestState.READY:
                     if self.emit_events:
@@ -1127,6 +1134,25 @@ class ContinuousBatchScheduler:
                 sequence.finish_reason = finish_reason
                 self._deadline_request_ids.discard(request_id)
                 self._running.pop(request_id, None)
+                if (
+                    prefix_enabled
+                    and sequence.cached_tokens // page_size
+                    > sequence.published_tokens // page_size
+                ):
+                    prefix_input = sequence.token_ids
+                    if sequence.radix_key is not None:
+                        sequence.radix_key.sync(sequence.token_ids)
+                        prefix_input = sequence.radix_key.snapshot(
+                            token_count=sequence.cached_tokens,
+                        )
+                    self.cache_manager.publish_prefix(
+                        request_id,
+                        prefix_input,
+                        cached_tokens=sequence.cached_tokens,
+                    )
+                    sequence.published_tokens = (
+                        sequence.cached_tokens // page_size
+                    ) * page_size
                 self.cache_manager.release(request_id)
                 finished.append(request_id)
             output_request_ids.append(request_id)
@@ -1147,6 +1173,153 @@ class ContinuousBatchScheduler:
             output_top_logprobs=tuple(output_top_logprobs),
             output_label_ids=tuple(output_label_ids),
             output_label_logprobs=tuple(output_label_logprobs),
+        )
+
+    def complete_host_chunk(
+        self,
+        scheduled: ScheduledBatch,
+        sampled_rows: list[list[int]],
+    ) -> tuple[Completion, int]:
+        """Batch-commit a pure-decode greedy CUDA-graph loop chunk.
+
+        Preserves exact per-token stop semantics (halting after the first row
+        in which any sequence finishes) while avoiding per-step dict lookups,
+        intermediate Completion objects, and redundant tuple merges.
+        """
+        request_ids = scheduled.request_ids
+        num_seq = len(request_ids)
+        sequences = [self._sequences[rid] for rid in request_ids]
+        emit_events = self.emit_events
+        eos_ids = self.eos_token_ids
+        page_size = self.cache_manager.page_size
+        prefix_enabled = self.cache_manager.enable_prefix_cache
+        has_prefix_state = self.cache_manager._prefix_state is not None
+
+        events: list[EngineEvent] = []
+        finished: list[str] = []
+        output_request_ids: list[str] = []
+        output_token_ids: list[int] = []
+        finish_reasons: list[FinishReason | None] = []
+        committed_steps = 0
+
+        for row in sampled_rows:
+            if len(row) != num_seq:
+                raise SchedulerError("sampler result does not match scheduled batch")
+            committed_steps += 1
+            for index in range(num_seq):
+                request_id = request_ids[index]
+                sequence = sequences[index]
+                sequence.cached_tokens += 1
+                if (
+                    prefix_enabled
+                    and has_prefix_state
+                    and sequence.cached_tokens // page_size
+                    > sequence.published_tokens // page_size
+                ):
+                    prefix_input = sequence.token_ids
+                    if sequence.radix_key is not None:
+                        sequence.radix_key.sync(sequence.token_ids)
+                        prefix_input = sequence.radix_key.snapshot(
+                            token_count=sequence.cached_tokens,
+                        )
+                    self.cache_manager.publish_prefix(
+                        request_id,
+                        prefix_input,
+                        cached_tokens=sequence.cached_tokens,
+                    )
+                    sequence.published_tokens = (
+                        sequence.cached_tokens // page_size
+                    ) * page_size
+                token_id = int(row[index])
+                if token_id < 0:
+                    raise SchedulerError("sampler omitted a required token")
+                sequence.token_ids.append(token_id)
+                sequence.record_generated_token(token_id)
+                sequence.generated_tokens += 1
+                if emit_events:
+                    events.append(
+                        sequence.lifecycle.emit_tokens((token_id,))
+                    )
+                else:
+                    sequence.lifecycle.emit_token_silent(token_id)
+                sampling = sequence.sampling
+                reached_eos = (
+                    (token_id in eos_ids and not sampling.ignore_eos)
+                    or token_id in sampling.stop_token_ids
+                )
+                reached_limit = (
+                    sequence.generated_tokens >= sequence.request.max_new_tokens
+                )
+                finish_reason: FinishReason | None = None
+                if reached_eos or reached_limit:
+                    finish_reason = (
+                        FinishReason.STOP if reached_eos else FinishReason.LENGTH
+                    )
+                    if emit_events:
+                        events.append(
+                            sequence.lifecycle.transition(RequestState.FINISHING)
+                        )
+                        events.append(
+                            sequence.lifecycle.transition(
+                                RequestState.FINISHED,
+                                finish_reason=finish_reason,
+                            )
+                        )
+                    else:
+                        sequence.lifecycle.transition_silent(
+                            RequestState.FINISHING
+                        )
+                        sequence.lifecycle.transition_silent(
+                            RequestState.FINISHED,
+                            finish_reason=finish_reason,
+                        )
+                    sequence.status = SequenceStatus.FINISHED
+                    sequence.finish_reason = finish_reason
+                    self._deadline_request_ids.discard(request_id)
+                    self._running.pop(request_id, None)
+                    if (
+                        prefix_enabled
+                        and sequence.cached_tokens // page_size
+                        > sequence.published_tokens // page_size
+                    ):
+                        prefix_input = sequence.token_ids
+                        if sequence.radix_key is not None:
+                            sequence.radix_key.sync(sequence.token_ids)
+                            prefix_input = sequence.radix_key.snapshot(
+                                token_count=sequence.cached_tokens,
+                            )
+                        self.cache_manager.publish_prefix(
+                            request_id,
+                            prefix_input,
+                            cached_tokens=sequence.cached_tokens,
+                        )
+                        sequence.published_tokens = (
+                            sequence.cached_tokens // page_size
+                        ) * page_size
+                    self.cache_manager.release(request_id)
+                    finished.append(request_id)
+                output_request_ids.append(request_id)
+                output_token_ids.append(token_id)
+                finish_reasons.append(finish_reason)
+            if finished:
+                break
+
+        if events:
+            self._events.extend(events)
+        n_out = len(output_token_ids)
+        return (
+            Completion(
+                events=tuple(events),
+                finished_request_ids=tuple(finished),
+                output_request_ids=tuple(output_request_ids),
+                output_token_ids=tuple(output_token_ids),
+                finish_reasons=tuple(finish_reasons),
+                output_logprobs=(None,) * n_out,
+                output_top_logprobs=((),) * n_out,
+                output_label_ids=((),) * n_out,
+                output_label_logprobs=((),) * n_out,
+            ),
+            committed_steps,
         )
 
     def result_tokens(self, request_id: str) -> tuple[int, ...]:

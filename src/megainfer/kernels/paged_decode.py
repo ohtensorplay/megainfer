@@ -437,9 +437,7 @@ def paged_decode_attention(
     query = query.contiguous()
     block_tables = block_tables.contiguous()
     sequence_lengths = sequence_lengths.contiguous()
-    if output is None:
-        output = tensorplay.empty_like(query)
-    elif (
+    if output is not None and (
         output.shape != query.shape
         or output.device != query.device
         or output.dtype != query.dtype
@@ -505,8 +503,12 @@ def paged_decode_attention(
                 seqused_k=sequence_lengths,
                 block_table=block_tables,
             )
+            if output is None:
+                return fa_out
             output.copy_(fa_out)
             return output
+    if output is None:
+        output = tensorplay.empty_like(query)
     key_scale = kv_scale_of(key_cache)
     value_scale = kv_scale_of(value_cache)
     head_scale_k = head_scale_tensor(

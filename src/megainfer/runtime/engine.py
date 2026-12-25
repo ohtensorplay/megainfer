@@ -4192,20 +4192,12 @@ class Engine:
             sampled_logprobs = pending.sampled_logprobs
             if pending.chunk_steps > 1:
                 # The device-side self-loop produced the whole chunk before the
-                # host saw it.  Commit one row at a time so every sequence keeps
-                # its exact per-token lifecycle: a chunk stops at the first
-                # token that finishes anything, and later rows are dropped.
-                completions = []
-                for row in sampled_host:
-                    step_completion = self.scheduler.complete_host(
-                        scheduled,
-                        row,
-                    )
-                    completions.append(step_completion)
-                    if step_completion.finished_request_ids:
-                        break
-                completion = _merge_completions(completions)
-                committed_steps = len(completions)
+                # host saw it.  Batch-commit rows while preserving exact stop
+                # semantics at the first row where any sequence finishes.
+                completion, committed_steps = self.scheduler.complete_host_chunk(
+                    scheduled,
+                    sampled_host,
+                )
             else:
                 structural_done = self._advance_grammar_for_tokens(
                     scheduled,
