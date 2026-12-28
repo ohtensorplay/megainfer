@@ -223,15 +223,37 @@ class RotaryCache(nn.Module):
                 persistent=False,
             )
 
-    def apply(self, x: tp.Tensor, position_ids: tp.Tensor) -> tp.Tensor:
-        """Apply RoPE in an autograd-friendly way to ``[B, H, L, D]``."""
-
+    def _resolve_cos_sin(
+        self,
+        dtype: Any,
+        batch: int,
+        seq_len: int,
+        half: int,
+        position_ids: tp.Tensor | None,
+        start_pos: int | None = None,
+    ) -> tuple[tp.Tensor, tp.Tensor]:
+        if start_pos is not None:
+            cos = self.cos[start_pos : start_pos + seq_len]
+            sin = self.sin[start_pos : start_pos + seq_len]
+            if cos.dtype != dtype:
+                cos = cos.to(dtype)
+                sin = sin.to(dtype)
+            shape = (1, 1, seq_len, half)
+            return cos.reshape(shape), sin.reshape(shape)
+        assert position_ids is not None
         positions = position_ids.reshape(-1)
-        cos = self.cos.index_select(0, positions).to(x.dtype)
-        sin = self.sin.index_select(0, positions).to(x.dtype)
+        cos = self.cos.index_select(0, positions)
+        sin = self.sin.index_select(0, positions)
+        if cos.dtype != dtype:
+            cos = cos.to(dtype)
+            sin = sin.to(dtype)
+        shape = (batch, 1, seq_len, half)
+        return cos.reshape(shape), sin.reshape(shape)
+
+    def _rotate_with_cos_sin(
+        self, x: tp.Tensor, cos: tp.Tensor, sin: tp.Tensor
+    ) -> tp.Tensor:
         half = x.shape[-1] // 2
-        shape = (x.shape[0], 1, x.shape[-2], half)
-        cos, sin = cos.reshape(shape), sin.reshape(shape)
         if self.permutation is not None:
             if (
                 self._rotary_style == "neox"
@@ -265,6 +287,38 @@ class RotaryCache(nn.Module):
         return tp.cat(
             (first * cos - second * sin, second * cos + first * sin),
             dim=-1,
+        )
+
+    def apply(
+        self,
+        x: tp.Tensor,
+        position_ids: tp.Tensor | None,
+        *,
+        start_pos: int | None = None,
+    ) -> tp.Tensor:
+        """Apply RoPE in an autograd-friendly way to ``[B, H, L, D]``."""
+        half = x.shape[-1] // 2
+        cos, sin = self._resolve_cos_sin(
+            x.dtype, x.shape[0], x.shape[-2], half, position_ids, start_pos=start_pos
+        )
+        return self._rotate_with_cos_sin(x, cos, sin)
+
+    def apply_qk(
+        self,
+        q: tp.Tensor,
+        k: tp.Tensor,
+        position_ids: tp.Tensor | None,
+        *,
+        start_pos: int | None = None,
+    ) -> tuple[tp.Tensor, tp.Tensor]:
+        """Apply RoPE to both ``q`` and ``k`` sharing a single cos/sin lookup."""
+        half = q.shape[-1] // 2
+        cos, sin = self._resolve_cos_sin(
+            q.dtype, q.shape[0], q.shape[-2], half, position_ids, start_pos=start_pos
+        )
+        return (
+            self._rotate_with_cos_sin(q, cos, sin),
+            self._rotate_with_cos_sin(k, cos, sin),
         )
 
 

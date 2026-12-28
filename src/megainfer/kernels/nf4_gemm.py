@@ -296,9 +296,9 @@ def _dequant_nf4_pure(
     else:
         absmax = qscalers.to(tensorplay.float32).clamp(min=1.0e-8)
     p = packed.reshape(n, n_blocks, block // 2)
-    codes = tensorplay.stack(((p >> 4), (p & 15)), dim=-1).reshape(n, k).long()
-    values = tensorplay.take(codebook, codes)
-    dense = (values.reshape(n, n_blocks, block) * absmax.unsqueeze(-1)).reshape(n, k)
+    codes = tensorplay.stack(((p >> 4), (p & 15)), dim=-1).reshape(n, n_blocks, block).long()
+    values = tensorplay.nn.functional.embedding(codes, codebook.unsqueeze(-1)).squeeze(-1)
+    dense = (values * absmax.unsqueeze(-1)).reshape(n, k)
     return dense if dtype is None or dense.dtype == dtype else dense.to(dtype)
 
 
