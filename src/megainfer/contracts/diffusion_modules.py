@@ -40,6 +40,9 @@ from megainfer.diffusion_cache.dllm_cache import DLLMKVCache
 from megainfer.diffusion_cache.temporal_kv import RollingTemporalKVCache
 
 
+_SINUSOIDAL_FREQ_CACHE: dict[tuple[int, float, str], tp.Tensor] = {}
+
+
 def _sinusoidal_timestep_embedding(
     timesteps: tp.Tensor,
     dim: int,
@@ -49,19 +52,40 @@ def _sinusoidal_timestep_embedding(
     """Create sinusoidal timestep embeddings ``[B, dim]`` in float32."""
 
     half = dim // 2
-    freqs = tp.exp(
-        -math.log(max_period)
-        * tp.arange(half, dtype=tp.float32, device=timesteps.device)
-        / max(1, half)
-    )
-    args = timesteps.float().unsqueeze(-1) * freqs.unsqueeze(0)
+    # Cache constant frequency table for concrete tensors; skip cache under
+    # symbolic/fake tracing so compiled graphs trace cleanly.
+    if type(timesteps) is tp.Tensor and not getattr(timesteps, "_fake_mode", None):
+        cache_key = (half, float(max_period), str(timesteps.device))
+        freqs = _SINUSOIDAL_FREQ_CACHE.get(cache_key)
+        if freqs is None:
+            with tp.no_grad():
+                freqs = tp.exp(
+                    -math.log(max_period)
+                    * tp.arange(half, dtype=tp.float32, device=timesteps.device)
+                    / max(1, half)
+                )
+            _SINUSOIDAL_FREQ_CACHE[cache_key] = freqs
+    else:
+        freqs = tp.exp(
+            -math.log(max_period)
+            * tp.arange(half, dtype=tp.float32, device=timesteps.device)
+            / max(1, half)
+        )
+    ts_f = timesteps if timesteps.dtype == tp.float32 else timesteps.float()
+    args = ts_f.unsqueeze(-1) * freqs.unsqueeze(0)
     emb = tp.cat((tp.cos(args), tp.sin(args)), dim=-1)
     if dim % 2:
-        emb = tp.cat((emb, tp.zeros((int(timesteps.shape[0]), 1), device=timesteps.device)), dim=-1)
+        emb = tp.cat(
+            (emb, tp.zeros((int(timesteps.shape[0]), 1), device=timesteps.device)),
+            dim=-1,
+        )
     return emb
 
 
 def _rms_norm_no_weight(x: tp.Tensor, eps: float = 1e-6) -> tp.Tensor:
+    if hasattr(F, "rms_norm"):
+        y = F.rms_norm(x, (int(x.shape[-1]),), None, eps)
+        return y if y.dtype == x.dtype else y.to(x.dtype)
     xf = x.float()
     return (xf * tp.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)).to(x.dtype)
 
@@ -86,10 +110,18 @@ class _DiTAttention(nn.Module):
         self.qk_norm = qk_norm
         self.eps = eps
         kv_in = hidden_size if kv_dim is None else kv_dim
-        self.q_proj = nn.Linear(hidden_size, hidden_size, bias=True, device=device, dtype=dtype)
-        self.k_proj = nn.Linear(kv_in, hidden_size, bias=True, device=device, dtype=dtype)
-        self.v_proj = nn.Linear(kv_in, hidden_size, bias=True, device=device, dtype=dtype)
-        self.out_proj = nn.Linear(hidden_size, hidden_size, bias=True, device=device, dtype=dtype)
+        self.q_proj = nn.Linear(
+            hidden_size, hidden_size, bias=True, device=device, dtype=dtype
+        )
+        self.k_proj = nn.Linear(
+            kv_in, hidden_size, bias=True, device=device, dtype=dtype
+        )
+        self.v_proj = nn.Linear(
+            kv_in, hidden_size, bias=True, device=device, dtype=dtype
+        )
+        self.out_proj = nn.Linear(
+            hidden_size, hidden_size, bias=True, device=device, dtype=dtype
+        )
         if qk_norm:
             self.q_norm: nn.RMSNorm | None = nn.RMSNorm(
                 self.head_dim, eps=eps, device=device, dtype=dtype
@@ -120,10 +152,15 @@ class _DiTAttention(nn.Module):
 
         if context is not None:
             if cross_kv_cache is not None:
+
                 def _project_kv(ctx: tp.Tensor) -> tuple[tp.Tensor, tp.Tensor]:
                     n_kv = int(ctx.shape[1])
-                    k_c = self.k_proj(ctx).reshape(b, n_kv, self.num_heads, self.head_dim)
-                    v_c = self.v_proj(ctx).reshape(b, n_kv, self.num_heads, self.head_dim)
+                    k_c = self.k_proj(ctx).reshape(
+                        b, n_kv, self.num_heads, self.head_dim
+                    )
+                    v_c = self.v_proj(ctx).reshape(
+                        b, n_kv, self.num_heads, self.head_dim
+                    )
                     if self.k_norm is not None:
                         k_c = self.k_norm(k_c)
                     return k_c.transpose(1, 2), v_c.transpose(1, 2)
@@ -194,7 +231,11 @@ class _DiTFFN(nn.Module):
     def forward(self, x: tp.Tensor) -> tp.Tensor:
         if self.gated:
             assert self.gate_proj is not None and self.up_proj is not None
-            act = F.silu(self.gate_proj(x)) if self.hidden_act == "silu" else F.gelu(self.gate_proj(x))
+            act = (
+                F.silu(self.gate_proj(x))
+                if self.hidden_act == "silu"
+                else F.gelu(self.gate_proj(x))
+            )
             return self.down_proj(act * self.up_proj(x))
         assert self.fc1 is not None
         h = self.fc1(x)
@@ -263,9 +304,13 @@ class _DiTBlock(nn.Module):
         commit_temporal: bool = False,
         layer_index: int = 0,
         stream: str = "cond",
+        _t_cond_silu: tp.Tensor | None = None,
     ) -> tp.Tensor:
-        mod = self.ada_ln(F.silu(t_cond)).unsqueeze(1)
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(6, dim=-1)
+        t_act = _t_cond_silu if _t_cond_silu is not None else F.silu(t_cond)
+        mod = self.ada_ln(t_act).unsqueeze(1)
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(
+            6, dim=-1
+        )
         h = _rms_norm_no_weight(x, self.eps) * (1.0 + scale_msa) + shift_msa
         x = x + gate_msa * self.self_attn(
             h,
@@ -274,7 +319,11 @@ class _DiTBlock(nn.Module):
             layer_index=layer_index,
             stream=stream,
         )
-        if self.cross_attn is not None and self.cross_norm is not None and context is not None:
+        if (
+            self.cross_attn is not None
+            and self.cross_norm is not None
+            and context is not None
+        ):
             x = x + self.cross_attn(
                 self.cross_norm(x),
                 context=context,
@@ -332,12 +381,17 @@ class UniversalDiTModel(nn.Module):
             nn.Linear(d, d, bias=True, device=self.device, dtype=dtype),
         )
         self.pooled_proj: nn.Linear | None = (
-            nn.Linear(config.pooled_cond_dim, d, bias=True, device=self.device, dtype=dtype)
+            nn.Linear(
+                config.pooled_cond_dim, d, bias=True, device=self.device, dtype=dtype
+            )
             if config.pooled_cond_dim > 0
             else None
         )
         self.blocks = nn.ModuleList(
-            [_DiTBlock(config, device=self.device, dtype=dtype) for _ in range(config.num_hidden_layers)]
+            [
+                _DiTBlock(config, device=self.device, dtype=dtype)
+                for _ in range(config.num_hidden_layers)
+            ]
         )
         self.final_ada = nn.Linear(d, 2 * d, bias=True, device=self.device, dtype=dtype)
         self.out_proj = nn.Linear(
@@ -366,15 +420,28 @@ class UniversalDiTModel(nn.Module):
         into :mod:`megainfer.diffusion_cache`.
         """
 
-        x = self.in_proj(latents.to(device=self.device, dtype=self.dtype))
-        t_emb = _sinusoidal_timestep_embedding(
-            timesteps.to(device=self.device), self.config.hidden_size
-        ).to(self.dtype)
+        w_in = self.in_proj.weight
+        dev = w_in.device
+        dt = w_in.dtype
+        lat = (
+            latents
+            if (latents.device == dev and latents.dtype == dt)
+            else latents.to(device=dev, dtype=dt)
+        )
+        x = self.in_proj(lat)
+        ts = timesteps if timesteps.device == dev else timesteps.to(device=dev)
+        t_emb = _sinusoidal_timestep_embedding(ts, self.config.hidden_size)
+        if t_emb.dtype != dt:
+            t_emb = t_emb.to(dt)
         t_cond = self.t_mlp(t_emb)
         if self.pooled_proj is not None and pooled_cond is not None:
-            t_cond = t_cond + self.pooled_proj(
-                pooled_cond.to(device=self.device, dtype=self.dtype)
+            pc = (
+                pooled_cond
+                if (pooled_cond.device == dev and pooled_cond.dtype == dt)
+                else pooled_cond.to(device=dev, dtype=dt)
             )
+            t_cond = t_cond + self.pooled_proj(pc)
+        t_cond_silu = F.silu(t_cond)
 
         cross_kv = (
             cache.cross_attn_kv
@@ -384,7 +451,7 @@ class UniversalDiTModel(nn.Module):
         if cache is not None and not self.training and not commit_temporal:
             mod_probe: tp.Tensor | None = None
             if cache.teacache is not None and len(self.blocks) > 0:
-                mod0 = self.blocks[0].ada_ln(F.silu(t_cond)).unsqueeze(1)
+                mod0 = self.blocks[0].ada_ln(t_cond_silu).unsqueeze(1)
                 shift0, scale0, _, _, _, _ = mod0.chunk(6, dim=-1)
                 mod_probe = (
                     _rms_norm_no_weight(x, self.config.rms_norm_eps) * (1.0 + scale0)
@@ -401,6 +468,7 @@ class UniversalDiTModel(nn.Module):
                         commit_temporal=False,
                         layer_index=_idx,
                         stream=stream,
+                        _t_cond_silu=t_cond_silu,
                     )
                 )
                 for idx, block in enumerate(self.blocks)
@@ -418,9 +486,10 @@ class UniversalDiTModel(nn.Module):
                     commit_temporal=commit_temporal,
                     layer_index=idx,
                     stream=stream,
+                    _t_cond_silu=t_cond_silu,
                 )
 
-        shift, scale = self.final_ada(F.silu(t_cond)).unsqueeze(1).chunk(2, dim=-1)
+        shift, scale = self.final_ada(t_cond_silu).unsqueeze(1).chunk(2, dim=-1)
         h = _rms_norm_no_weight(h, self.config.rms_norm_eps) * (1.0 + scale) + shift
         return self.out_proj(h)
 
@@ -443,7 +512,9 @@ class UniversalDiTModel(nn.Module):
             else noise.to(device=self.device, dtype=self.dtype)
         )
         if sigmas is None:
-            t = tp.rand((bsz,), dtype=tp.float32, device=self.device).clamp(1e-3, 1.0 - 1e-3)
+            t = tp.rand((bsz,), dtype=tp.float32, device=self.device).clamp(
+                1e-3, 1.0 - 1e-3
+            )
         else:
             t = sigmas.to(device=self.device, dtype=tp.float32)
         t_view = t.to(self.dtype).reshape(bsz, 1, 1)
@@ -557,7 +628,10 @@ class UniversalDiTModel(nn.Module):
             for i in range(steps):
                 s_cur, s_nxt = sigmas[i], sigmas[i + 1]
                 t_tensor = tp.full(
-                    (bsz,), s_cur * self.config.timestep_scale, dtype=tp.float32, device=self.device
+                    (bsz,),
+                    s_cur * self.config.timestep_scale,
+                    dtype=tp.float32,
+                    device=self.device,
                 )
                 v_cond = self.forward(
                     x,
@@ -598,7 +672,9 @@ class UniversalDiTModel(nn.Module):
             cached_steps=session.telemetry.cached_steps if session is not None else 0,
             total_steps=steps,
             used_cuda_graph=used_graph,
-            cache_telemetry=session.telemetry.snapshot() if session is not None else None,
+            cache_telemetry=session.telemetry.snapshot()
+            if session is not None
+            else None,
         )
 
     @tp.inference_mode()
@@ -624,7 +700,10 @@ class UniversalDiTModel(nn.Module):
             s_nxt = sigmas[i + 1]
             dt = s_nxt - s_cur  # negative
             t_tensor = tp.full(
-                (bsz,), s_cur * self.config.timestep_scale, dtype=tp.float32, device=self.device
+                (bsz,),
+                s_cur * self.config.timestep_scale,
+                dtype=tp.float32,
+                device=self.device,
             )
             v = self.forward(
                 x.to(self.dtype), t_tensor, context=context, pooled_cond=pooled_cond
@@ -660,7 +739,9 @@ class UniversalDiTModel(nn.Module):
 class _DLLMLayer(nn.Module):
     """Bidirectional RoPE Transformer block for Masked / Block Diffusion LLMs."""
 
-    def __init__(self, config: BlockDiffusionLMGeometry, *, device: Any, dtype: Any) -> None:
+    def __init__(
+        self, config: BlockDiffusionLMGeometry, *, device: Any, dtype: Any
+    ) -> None:
         super().__init__()
         self.num_heads = config.num_attention_heads
         self.num_kv_heads = config.num_key_value_heads
@@ -669,7 +750,11 @@ class _DLLMLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps, device=device, dtype=dtype
         )
         self.q_proj = nn.Linear(
-            config.hidden_size, self.num_heads * self.head_dim, bias=False, device=device, dtype=dtype
+            config.hidden_size,
+            self.num_heads * self.head_dim,
+            bias=False,
+            device=device,
+            dtype=dtype,
         )
         self.k_proj = nn.Linear(
             config.hidden_size,
@@ -686,19 +771,35 @@ class _DLLMLayer(nn.Module):
             dtype=dtype,
         )
         self.o_proj = nn.Linear(
-            self.num_heads * self.head_dim, config.hidden_size, bias=False, device=device, dtype=dtype
+            self.num_heads * self.head_dim,
+            config.hidden_size,
+            bias=False,
+            device=device,
+            dtype=dtype,
         )
         self.post_norm = nn.RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, device=device, dtype=dtype
         )
         self.gate_proj = nn.Linear(
-            config.hidden_size, config.intermediate_size, bias=False, device=device, dtype=dtype
+            config.hidden_size,
+            config.intermediate_size,
+            bias=False,
+            device=device,
+            dtype=dtype,
         )
         self.up_proj = nn.Linear(
-            config.hidden_size, config.intermediate_size, bias=False, device=device, dtype=dtype
+            config.hidden_size,
+            config.intermediate_size,
+            bias=False,
+            device=device,
+            dtype=dtype,
         )
         self.down_proj = nn.Linear(
-            config.intermediate_size, config.hidden_size, bias=False, device=device, dtype=dtype
+            config.intermediate_size,
+            config.hidden_size,
+            bias=False,
+            device=device,
+            dtype=dtype,
         )
 
     def forward(
@@ -713,9 +814,21 @@ class _DLLMLayer(nn.Module):
     ) -> tp.Tensor:
         b, length, _ = x.shape
         h = self.input_norm(x)
-        q = self.q_proj(h).reshape(b, length, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(h).reshape(b, length, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(h).reshape(b, length, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        q = (
+            self.q_proj(h)
+            .reshape(b, length, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        k = (
+            self.k_proj(h)
+            .reshape(b, length, self.num_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        v = (
+            self.v_proj(h)
+            .reshape(b, length, self.num_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
         q = rotary.apply(q, position_ids)
         k = rotary.apply(k, position_ids)
         k_cur, v_cur = k, v
@@ -728,7 +841,9 @@ class _DLLMLayer(nn.Module):
             k = k.repeat_interleave(rep, dim=1)
             v = v.repeat_interleave(rep, dim=1)
         attn = F.scaled_dot_product_attention(q, k, v, is_causal=False)
-        x = x + self.o_proj(attn.transpose(1, 2).reshape(b, length, self.num_heads * self.head_dim))
+        x = x + self.o_proj(
+            attn.transpose(1, 2).reshape(b, length, self.num_heads * self.head_dim)
+        )
         h2 = self.post_norm(x)
         x = x + self.down_proj(F.silu(self.gate_proj(h2)) * self.up_proj(h2))
         return x
@@ -754,7 +869,10 @@ class UniversalBlockDiffusionLM(nn.Module):
         )
         self.rotary = RotaryCache(config, device=self.device)
         self.layers = nn.ModuleList(
-            [_DLLMLayer(config, device=self.device, dtype=dtype) for _ in range(config.num_hidden_layers)]
+            [
+                _DLLMLayer(config, device=self.device, dtype=dtype)
+                for _ in range(config.num_hidden_layers)
+            ]
         )
         self.norm = nn.RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, device=self.device, dtype=dtype
@@ -763,7 +881,11 @@ class UniversalBlockDiffusionLM(nn.Module):
             None
             if config.tie_word_embeddings
             else nn.Linear(
-                config.hidden_size, config.vocab_size, bias=False, device=self.device, dtype=dtype
+                config.hidden_size,
+                config.vocab_size,
+                bias=False,
+                device=self.device,
+                dtype=dtype,
             )
         )
         self.last_cache_telemetry: dict[str, float | int] | None = None
@@ -817,9 +939,7 @@ class UniversalBlockDiffusionLM(nn.Module):
         mask = tp.rand((bsz, length), device=self.device) < p_mask
         # Guarantee at least one masked token per sequence so loss is never NaN
         mask[:, -1] = True
-        noisy_ids = tp.where(
-            mask, tp.full_like(ids, self.config.mask_token_id), ids
-        )
+        noisy_ids = tp.where(mask, tp.full_like(ids, self.config.mask_token_id), ids)
         logits = self.forward(noisy_ids)
         ce = F.cross_entropy(
             logits.reshape(-1, self.config.vocab_size).float(),
@@ -893,7 +1013,9 @@ class UniversalBlockDiffusionLM(nn.Module):
 
                     steps_left = steps - step
                     quota = max(1, (len(remaining) + steps_left - 1) // steps_left)
-                    ranked = sorted(remaining, key=lambda idx: confs_list[idx], reverse=True)
+                    ranked = sorted(
+                        remaining, key=lambda idx: confs_list[idx], reverse=True
+                    )
                     to_unmask = [idx for idx in ranked if confs_list[idx] >= thresh]
                     if len(to_unmask) < quota:
                         to_unmask = ranked[:quota]
@@ -919,7 +1041,9 @@ class UniversalBlockDiffusionLM(nn.Module):
             for step in range(steps):
                 if not remaining:
                     break
-                logits = self.forward(tp.tensor([seq], dtype=tp.int64, device=self.device))[0]
+                logits = self.forward(
+                    tp.tensor([seq], dtype=tp.int64, device=self.device)
+                )[0]
                 blk_logits = logits[block_start : block_start + blk].float()
                 blk_logits[:, mask_id] = -1e9
                 probs = tp.softmax(blk_logits, dim=-1)
@@ -930,7 +1054,9 @@ class UniversalBlockDiffusionLM(nn.Module):
                 # Unmask all positions above confidence threshold, or at least ceil(rem / left_steps)
                 steps_left = steps - step
                 quota = max(1, (len(remaining) + steps_left - 1) // steps_left)
-                ranked = sorted(remaining, key=lambda idx: confs_list[idx], reverse=True)
+                ranked = sorted(
+                    remaining, key=lambda idx: confs_list[idx], reverse=True
+                )
                 to_unmask = [idx for idx in ranked if confs_list[idx] >= thresh]
                 if len(to_unmask) < quota:
                     to_unmask = ranked[:quota]
@@ -1020,11 +1146,15 @@ class AvatarFlowModel(nn.Module):
     ) -> tp.Tensor:
         """Align mel features ``[B, n_mels, T_mel]`` -> frame-rate ``[B, num_frames, audio_dim]``."""
 
-        feat = self.audio_frontend(mel_features.to(device=self.device, dtype=self.dtype))
+        feat = self.audio_frontend(
+            mel_features.to(device=self.device, dtype=self.dtype)
+        )
         # Resample temporal axis cleanly via linear index gather to exact frame count
         t_in = int(feat.shape[-1])
         if t_in != num_frames:
-            idx = tp.linspace(0, max(0, t_in - 1), num_frames, device=self.device).long()
+            idx = tp.linspace(
+                0, max(0, t_in - 1), num_frames, device=self.device
+            ).long()
             feat = feat.index_select(-1, idx)
         return feat.transpose(1, 2)  # [B, num_frames, audio_dim]
 
@@ -1064,9 +1194,7 @@ class AvatarFlowModel(nn.Module):
             num_frames=int(noisy_frames.shape[1]),
             prev_tail=prev_tail,
         )
-        return self.dit(
-            noisy_frames, timesteps, context=context, pooled_cond=pooled
-        )
+        return self.dit(noisy_frames, timesteps, context=context, pooled_cond=pooled)
 
     def flow_matching_loss(
         self,
@@ -1103,7 +1231,9 @@ class AvatarFlowModel(nn.Module):
         num_steps: int = 8,
         enable_cuda_graph: bool = False,
         cache: DiTCacheSession | DiTCacheConfig | None = None,
-        temporal_cache: RollingTemporalKVCache | RollingTemporalCacheConfig | None = None,
+        temporal_cache: RollingTemporalKVCache
+        | RollingTemporalCacheConfig
+        | None = None,
     ) -> Iterator[AvatarChunk]:
         """Stream synchronized avatar motion/video chunks with overlap blending & temporal KV."""
 

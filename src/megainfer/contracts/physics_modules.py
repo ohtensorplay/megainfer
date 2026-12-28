@@ -33,10 +33,10 @@ from megainfer.contracts.physics import (
 class PhysicsStepOutput:
     """Result of one continuous-field world model rollout step."""
 
-    next_field: tp.Tensor           # [B, N, C]
-    delta_field: tp.Tensor          # [B, N, C]
-    reward: tp.Tensor | None        # [B]
-    done_logits: tp.Tensor | None   # [B]
+    next_field: tp.Tensor  # [B, N, C]
+    delta_field: tp.Tensor  # [B, N, C]
+    reward: tp.Tensor | None  # [B]
+    done_logits: tp.Tensor | None  # [B]
     latency_ms: float
 
 
@@ -68,20 +68,36 @@ class PhysicsAttentionBlock(nn.Module):
         self.cond_dim = int(cond_dim)
 
         self.norm1 = nn.LayerNorm(self.hidden_dim, device=device, dtype=dtype)
-        self.in_proj_x = nn.Linear(self.hidden_dim, self.hidden_dim, device=device, dtype=dtype)
-        self.in_proj_fx = nn.Linear(self.hidden_dim, self.hidden_dim, device=device, dtype=dtype)
+        self.in_proj_x = nn.Linear(
+            self.hidden_dim, self.hidden_dim, device=device, dtype=dtype
+        )
+        self.in_proj_fx = nn.Linear(
+            self.hidden_dim, self.hidden_dim, device=device, dtype=dtype
+        )
         self.slice_proj = nn.Linear(
             self.head_dim, self.num_slices, device=device, dtype=dtype
         )
-        self.q_proj = nn.Linear(self.head_dim, self.head_dim, bias=False, device=device, dtype=dtype)
-        self.k_proj = nn.Linear(self.head_dim, self.head_dim, bias=False, device=device, dtype=dtype)
-        self.v_proj = nn.Linear(self.head_dim, self.head_dim, bias=False, device=device, dtype=dtype)
-        self.out_proj = nn.Linear(self.hidden_dim, self.hidden_dim, device=device, dtype=dtype)
+        self.q_proj = nn.Linear(
+            self.head_dim, self.head_dim, bias=False, device=device, dtype=dtype
+        )
+        self.k_proj = nn.Linear(
+            self.head_dim, self.head_dim, bias=False, device=device, dtype=dtype
+        )
+        self.v_proj = nn.Linear(
+            self.head_dim, self.head_dim, bias=False, device=device, dtype=dtype
+        )
+        self.out_proj = nn.Linear(
+            self.hidden_dim, self.hidden_dim, device=device, dtype=dtype
+        )
 
         self.norm2 = nn.LayerNorm(self.hidden_dim, device=device, dtype=dtype)
         mlp_hidden = max(1, int(round(self.hidden_dim * float(mlp_ratio))))
-        self.mlp_fc1 = nn.Linear(self.hidden_dim, mlp_hidden, device=device, dtype=dtype)
-        self.mlp_fc2 = nn.Linear(mlp_hidden, self.hidden_dim, device=device, dtype=dtype)
+        self.mlp_fc1 = nn.Linear(
+            self.hidden_dim, mlp_hidden, device=device, dtype=dtype
+        )
+        self.mlp_fc2 = nn.Linear(
+            mlp_hidden, self.hidden_dim, device=device, dtype=dtype
+        )
 
         self.ada_mod: nn.Linear | None = (
             nn.Linear(self.cond_dim, 4 * self.hidden_dim, device=device, dtype=dtype)
@@ -101,17 +117,27 @@ class PhysicsAttentionBlock(nn.Module):
         cond: tp.Tensor | None = None,
         point_mask: tp.Tensor | None = None,
         domain_group: Any = None,
+        _cond_silu: tp.Tensor | None = None,
     ) -> tp.Tensor:
         bsz, n_pts, _ = x.shape
         h1 = self.norm1(x)
         shift1 = scale1 = shift2 = scale2 = None
-        if self.ada_mod is not None and cond is not None:
-            mod = self.ada_mod(F.silu(cond)).unsqueeze(1)  # [B, 1, 4*D]
+        if self.ada_mod is not None and (cond is not None or _cond_silu is not None):
+            c_act = _cond_silu if _cond_silu is not None else F.silu(cond)
+            mod = self.ada_mod(c_act).unsqueeze(1)  # [B, 1, 4*D]
             shift1, scale1, shift2, scale2 = tp.chunk(mod, 4, dim=-1)
             h1 = h1 * (1.0 + scale1) + shift1
 
-        x_mid = self.in_proj_x(h1).reshape(bsz, n_pts, self.num_heads, self.head_dim).transpose(1, 2)
-        fx_mid = self.in_proj_fx(h1).reshape(bsz, n_pts, self.num_heads, self.head_dim).transpose(1, 2)
+        x_mid = (
+            self.in_proj_x(h1)
+            .reshape(bsz, n_pts, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        fx_mid = (
+            self.in_proj_fx(h1)
+            .reshape(bsz, n_pts, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
         slice_logits = self.slice_proj(x_mid)  # [B, H, N, M]
 
         attn_out = F.physics_attention(
@@ -126,7 +152,9 @@ class PhysicsAttentionBlock(nn.Module):
             fp32_reduce=self.fp32_slice_reduce,
             dropout_p=self.dropout if self.training else 0.0,
         )
-        attn_out = attn_out.transpose(1, 2).contiguous().reshape(bsz, n_pts, self.hidden_dim)
+        attn_out = (
+            attn_out.transpose(1, 2).contiguous().reshape(bsz, n_pts, self.hidden_dim)
+        )
         x = x + self.out_proj(attn_out)
 
         h2 = self.norm2(x)
@@ -200,7 +228,9 @@ class UniversalNeuralOperator(nn.Module):
             ]
         )
         self.final_norm = nn.LayerNorm(config.hidden_dim, device=device, dtype=dtype)
-        self.head = nn.Linear(config.hidden_dim, config.out_channels, device=device, dtype=dtype)
+        self.head = nn.Linear(
+            config.hidden_dim, config.out_channels, device=device, dtype=dtype
+        )
 
     def _build_cond(
         self,
@@ -212,14 +242,26 @@ class UniversalNeuralOperator(nn.Module):
     ) -> tp.Tensor | None:
         if self.cond_dim == 0:
             return None
-        cond = tp.zeros((bsz, self.cond_dim), device=device, dtype=dtype)
+        cond: tp.Tensor | None = None
         if self.prompt_proj is not None and physics_prompt is not None:
-            cond = cond + self.prompt_proj(physics_prompt.to(device=device, dtype=dtype))
+            pp = (
+                physics_prompt
+                if (physics_prompt.device == device and physics_prompt.dtype == dtype)
+                else physics_prompt.to(device=device, dtype=dtype)
+            )
+            cond = self.prompt_proj(pp)
         if self.time_proj is not None and t_val is not None:
-            tv = t_val.to(device=device, dtype=dtype)
+            tv = (
+                t_val
+                if (t_val.device == device and t_val.dtype == dtype)
+                else t_val.to(device=device, dtype=dtype)
+            )
             if tv.dim() == 1:
                 tv = tv.unsqueeze(-1)
-            cond = cond + self.time_proj(tv)
+            t_emb = self.time_proj(tv)
+            cond = t_emb if cond is None else cond + t_emb
+        if cond is None:
+            cond = tp.zeros((bsz, self.cond_dim), device=device, dtype=dtype)
         return cond
 
     def forward(
@@ -233,23 +275,46 @@ class UniversalNeuralOperator(nn.Module):
         domain_group: Any = None,
     ) -> tp.Tensor:
         """Predict continuous physical field values ``[B, N, out_channels]``."""
-        target_dev = next(self.parameters()).device
-        target_dtype = next(self.parameters()).dtype
-        c = coords.to(device=target_dev, dtype=target_dtype)
-        f = features.to(device=target_dev, dtype=target_dtype)
+        head_w = self.head.weight
+        target_dev = head_w.device
+        target_dtype = head_w.dtype
+        c = (
+            coords
+            if (coords.device == target_dev and coords.dtype == target_dtype)
+            else coords.to(device=target_dev, dtype=target_dtype)
+        )
+        f = (
+            features
+            if (features.device == target_dev and features.dtype == target_dtype)
+            else features.to(device=target_dev, dtype=target_dtype)
+        )
         x = self.input_embed(tp.cat((c, f), dim=-1))
 
         group = domain_group if domain_group is not None else self.domain_group
-        cond = self._build_cond(int(x.shape[0]), target_dev, target_dtype, physics_prompt, t)
+        cond = self._build_cond(
+            int(x.shape[0]), target_dev, target_dtype, physics_prompt, t
+        )
+        cond_silu: tp.Tensor | None = None
         if cond is not None:
             x = x + cond.unsqueeze(1)
+            cond_silu = F.silu(cond)
 
         for block in self.blocks:
-            x = block(x, cond=cond, point_mask=point_mask, domain_group=group)
+            x = block(
+                x,
+                cond=cond,
+                point_mask=point_mask,
+                domain_group=group,
+                _cond_silu=cond_silu,
+            )
         out = self.head(self.final_norm(x))
         if point_mask is not None:
-            pm = point_mask.to(device=out.device, dtype=out.dtype).unsqueeze(-1)
-            out = out * pm
+            pm_t = (
+                point_mask
+                if (point_mask.device == out.device and point_mask.dtype == out.dtype)
+                else point_mask.to(device=out.device, dtype=out.dtype)
+            )
+            out = out * pm_t.unsqueeze(-1)
         return out
 
     def relative_l2_loss(
@@ -301,7 +366,10 @@ class PhysicsGroundedWorldModel(nn.Module):
 
         # Build operator with action conditioning injected through physics_prompt.
         op_cfg = config.operator
-        if not op_cfg.use_physics_prompt or op_cfg.physics_prompt_dim != config.action_dim:
+        if (
+            not op_cfg.use_physics_prompt
+            or op_cfg.physics_prompt_dim != config.action_dim
+        ):
             op_cfg = NeuralOperatorGeometry(
                 coord_dim=op_cfg.coord_dim,
                 in_channels=op_cfg.in_channels,
@@ -346,7 +414,9 @@ class PhysicsGroundedWorldModel(nn.Module):
         dev = next(self.parameters()).device
         dty = next(self.parameters()).dtype
         if dt is None:
-            dt_t = tp.full((bsz, 1), float(self.config.dt_default), device=dev, dtype=dty)
+            dt_t = tp.full(
+                (bsz, 1), float(self.config.dt_default), device=dev, dtype=dty
+            )
         elif isinstance(dt, (int, float)):
             dt_t = tp.full((bsz, 1), float(dt), device=dev, dtype=dty)
         else:
@@ -383,12 +453,20 @@ class PhysicsGroundedWorldModel(nn.Module):
             coords, field_state, action, dt=dt, point_mask=point_mask
         )
         if point_mask is not None:
-            pm = point_mask.to(device=next_field.device, dtype=next_field.dtype).unsqueeze(-1)
+            pm = point_mask.to(
+                device=next_field.device, dtype=next_field.dtype
+            ).unsqueeze(-1)
             summary = (next_field * pm).sum(dim=1) / pm.sum(dim=1).clamp(min=1.0)
         else:
             summary = next_field.mean(dim=1)
-        reward = self.reward_head(summary).squeeze(-1) if self.reward_head is not None else None
-        done_logits = self.done_head(summary).squeeze(-1) if self.done_head is not None else None
+        reward = (
+            self.reward_head(summary).squeeze(-1)
+            if self.reward_head is not None
+            else None
+        )
+        done_logits = (
+            self.done_head(summary).squeeze(-1) if self.done_head is not None else None
+        )
         return PhysicsStepOutput(
             next_field=next_field,
             delta_field=delta,

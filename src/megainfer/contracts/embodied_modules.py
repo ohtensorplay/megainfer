@@ -102,7 +102,9 @@ class ActionChunkOutput:
     """Output bundle from one System-1 action chunk generation."""
 
     actions: tp.Tensor  # [B, H, padded_action_dim] (normalized)
-    physical_actions: tp.Tensor | None  # [B, H, action_dim] (denormalized if stats supplied)
+    physical_actions: (
+        tp.Tensor | None
+    )  # [B, H, action_dim] (denormalized if stats supplied)
     sigmas: tuple[float, ...]
     latency_ms: float
     used_rtc: bool = False
@@ -144,7 +146,9 @@ class ActionFlowExpert(nn.Module):
 
         pad_state = config.proprio.padded_state_dim
         cond_width = config.action_expert.cond_dim or config.prefix_cond_dim
-        pooled_width = config.action_expert.pooled_cond_dim or config.action_expert.hidden_size
+        pooled_width = (
+            config.action_expert.pooled_cond_dim or config.action_expert.hidden_size
+        )
 
         self.proprio_proj = nn.Linear(
             pad_state,
@@ -173,7 +177,9 @@ class ActionFlowExpert(nn.Module):
             device=self.device,
             dtype=dtype,
         )
-        self.dit = UniversalDiTModel(config.action_expert, device=self.device, dtype=dtype)
+        self.dit = UniversalDiTModel(
+            config.action_expert, device=self.device, dtype=dtype
+        )
 
     def _build_conditioning(
         self,
@@ -183,19 +189,39 @@ class ActionFlowExpert(nn.Module):
         prefix_pooled: tp.Tensor | None = None,
         embodiment_idx: tp.Tensor | None = None,
     ) -> tuple[tp.Tensor, tp.Tensor]:
-        p = proprio.to(device=self.device, dtype=self.dtype)
+        w_p = self.proprio_proj.weight
+        dev = w_p.device
+        dt = w_p.dtype
+        p = (
+            proprio
+            if (proprio.device == dev and proprio.dtype == dt)
+            else proprio.to(device=dev, dtype=dt)
+        )
         if p.ndim == 2:
             p = p.unsqueeze(1)  # [B, 1, D_state]
-        ctx_raw = prefix_context.to(device=self.device, dtype=self.dtype)
+        ctx_raw = (
+            prefix_context
+            if (prefix_context.device == dev and prefix_context.dtype == dt)
+            else prefix_context.to(device=dev, dtype=dt)
+        )
         ctx = tp.cat((self.proprio_proj(p), self.prefix_proj(ctx_raw)), dim=1)
 
         if prefix_pooled is None:
             pool_vlm = ctx_raw.mean(dim=1)
         else:
-            pool_vlm = prefix_pooled.to(device=self.device, dtype=self.dtype)
+            pool_vlm = (
+                prefix_pooled
+                if (prefix_pooled.device == dev and prefix_pooled.dtype == dt)
+                else prefix_pooled.to(device=dev, dtype=dt)
+            )
         pooled = self.pooled_proj(tp.cat((pool_vlm, p[:, -1, :]), dim=-1))
         if embodiment_idx is not None:
-            emb = self.embodiment_embed(embodiment_idx.to(device=self.device, dtype=tp.int64))
+            e_idx = (
+                embodiment_idx
+                if (embodiment_idx.device == dev and embodiment_idx.dtype == tp.int64)
+                else embodiment_idx.to(device=dev, dtype=tp.int64)
+            )
+            emb = self.embodiment_embed(e_idx)
             pooled = pooled + emb
         return ctx, pooled
 
@@ -216,8 +242,14 @@ class ActionFlowExpert(nn.Module):
             prefix_pooled=prefix_pooled,
             embodiment_idx=embodiment_idx,
         )
+        w_p = self.proprio_proj.weight
+        na = (
+            noisy_actions
+            if (noisy_actions.device == w_p.device and noisy_actions.dtype == w_p.dtype)
+            else noisy_actions.to(device=w_p.device, dtype=w_p.dtype)
+        )
         return self.dit(
-            noisy_actions.to(device=self.device, dtype=self.dtype),
+            na,
             timesteps,
             context=context,
             pooled_cond=pooled,
@@ -245,7 +277,9 @@ class ActionFlowExpert(nn.Module):
             else noise.to(device=self.device, dtype=self.dtype)
         )
         if sigmas is None:
-            t = tp.rand((bsz,), dtype=tp.float32, device=self.device).clamp(1e-3, 1.0 - 1e-3)
+            t = tp.rand((bsz,), dtype=tp.float32, device=self.device).clamp(
+                1e-3, 1.0 - 1e-3
+            )
         else:
             t = sigmas.to(device=self.device, dtype=tp.float32)
         t_view = t.to(self.dtype).reshape(bsz, 1, 1)
@@ -307,7 +341,11 @@ class ActionFlowExpert(nn.Module):
 
         use_rtc = (
             prev_action_chunk is not None
-            and int(prefix_attention_horizon if prefix_attention_horizon is not None else horizon)
+            and int(
+                prefix_attention_horizon
+                if prefix_attention_horizon is not None
+                else horizon
+            )
             > 0
         )
 
@@ -454,7 +492,11 @@ class ActionFlowExpert(nn.Module):
             embodiment_idx=embodiment_idx,
         )
         return self.dit.sample_sde_trajectory(
-            (int(proprio.shape[0]), cfg.action_space.chunk_horizon, cfg.action_space.padded_action_dim),
+            (
+                int(proprio.shape[0]),
+                cfg.action_space.chunk_horizon,
+                cfg.action_space.padded_action_dim,
+            ),
             num_steps=int(num_steps or cfg.default_num_denoise_steps),
             noise_level=noise_level,
             context=context,
@@ -482,7 +524,12 @@ def _denormalize_action_tensor(
         return trimmed * std.reshape(1, 1, -1) + mean.reshape(1, 1, -1)
     q01 = tp.tensor(stats.action_q01[:active_dim], dtype=tp.float32, device=dev)
     span = tp.tensor(
-        [max(hi - lo, stats.eps) for lo, hi in zip(stats.action_q01[:active_dim], stats.action_q99[:active_dim])],
+        [
+            max(hi - lo, stats.eps)
+            for lo, hi in zip(
+                stats.action_q01[:active_dim], stats.action_q99[:active_dim]
+            )
+        ],
         dtype=tp.float32,
         device=dev,
     )
@@ -731,14 +778,20 @@ class UniversalWorldModel(nn.Module):
     ) -> tp.Tensor:
         """Joint Rectified-Flow dynamics loss + optional reward / termination supervision."""
         context, pooled = self._build_conditioning(context_latents, actions)
-        total = self.dit.flow_matching_loss(target_latents, context=context, pooled_cond=pooled)
+        total = self.dit.flow_matching_loss(
+            target_latents, context=context, pooled_cond=pooled
+        )
 
         summary = target_latents.to(device=self.device, dtype=self.dtype).mean(dim=1)
         if target_reward is not None and self.reward_head is not None:
             pred_r = self.reward_head(summary).squeeze(-1).float()
-            total = total + float(reward_weight) * (
-                pred_r - target_reward.to(device=self.device, dtype=tp.float32)
-            ).square().mean()
+            total = (
+                total
+                + float(reward_weight)
+                * (pred_r - target_reward.to(device=self.device, dtype=tp.float32))
+                .square()
+                .mean()
+            )
         if target_done is not None and self.done_head is not None:
             pred_d = self.done_head(summary).squeeze(-1).float()
             tgt_d = target_done.to(device=self.device, dtype=tp.float32)
@@ -754,7 +807,9 @@ class UniversalWorldModel(nn.Module):
         actions: tp.Tensor,
         *,
         num_steps: int = 4,
-        temporal_cache: RollingTemporalKVCache | RollingTemporalCacheConfig | None = None,
+        temporal_cache: RollingTemporalKVCache
+        | RollingTemporalCacheConfig
+        | None = None,
         cache: DiTCacheSession | DiTCacheConfig | None = None,
         enable_cuda_graph: bool = False,
     ) -> WorldStepOutput:
@@ -793,9 +848,15 @@ class UniversalWorldModel(nn.Module):
             )
 
         summary = next_latents.mean(dim=1)
-        reward = self.reward_head(summary).squeeze(-1).float() if self.reward_head is not None else None
+        reward = (
+            self.reward_head(summary).squeeze(-1).float()
+            if self.reward_head is not None
+            else None
+        )
         done_logits = (
-            self.done_head(summary).squeeze(-1).float() if self.done_head is not None else None
+            self.done_head(summary).squeeze(-1).float()
+            if self.done_head is not None
+            else None
         )
         return WorldStepOutput(
             next_latents=next_latents,
@@ -848,9 +909,15 @@ class EmpiricalNormalization(nn.Module):
         self.eps = float(eps)
         self.until = until
         self.device = tp.device(device)
-        self.register_buffer("_mean", tp.zeros((1, self.dim), dtype=tp.float32, device=self.device))
-        self.register_buffer("_var", tp.ones((1, self.dim), dtype=tp.float32, device=self.device))
-        self.register_buffer("_std", tp.ones((1, self.dim), dtype=tp.float32, device=self.device))
+        self.register_buffer(
+            "_mean", tp.zeros((1, self.dim), dtype=tp.float32, device=self.device)
+        )
+        self.register_buffer(
+            "_var", tp.ones((1, self.dim), dtype=tp.float32, device=self.device)
+        )
+        self.register_buffer(
+            "_std", tp.ones((1, self.dim), dtype=tp.float32, device=self.device)
+        )
         self._count: int = 0
 
     def forward(self, x: tp.Tensor) -> tp.Tensor:
@@ -881,7 +948,9 @@ class EmpiricalNormalization(nn.Module):
             self._count = new_count
         self._std.copy_(self._var.clamp_min(1e-6).sqrt())
 
-    def export_state_stats(self, embodiment_id: str, action_dim: int) -> EmbodimentNormStats:
+    def export_state_stats(
+        self, embodiment_id: str, action_dim: int
+    ) -> EmbodimentNormStats:
         """Freeze learned running observation stats into a manifest-lockable SSOT contract."""
         mean_list = tuple(float(v) for v in self._mean.reshape(-1).cpu().tolist())
         std_list = tuple(float(v) for v in self._std.reshape(-1).cpu().tolist())
@@ -949,7 +1018,9 @@ class AsymmetricActorCritic(nn.Module):
         )
         init_log_std = math.log(max(config.init_noise_std, config.min_noise_std))
         self.log_std = nn.Parameter(
-            tp.full((config.action_dim,), init_log_std, dtype=tp.float32, device=self.device)
+            tp.full(
+                (config.action_dim,), init_log_std, dtype=tp.float32, device=self.device
+            )
         )
 
     @property
@@ -958,11 +1029,19 @@ class AsymmetricActorCritic(nn.Module):
 
     def _norm_actor(self, obs: tp.Tensor) -> tp.Tensor:
         x = obs.to(device=self.device, dtype=self.dtype)
-        return self.actor_obs_norm(x).to(self.dtype) if self.actor_obs_norm is not None else x
+        return (
+            self.actor_obs_norm(x).to(self.dtype)
+            if self.actor_obs_norm is not None
+            else x
+        )
 
     def _norm_critic(self, obs: tp.Tensor) -> tp.Tensor:
         x = obs.to(device=self.device, dtype=self.dtype)
-        return self.critic_obs_norm(x).to(self.dtype) if self.critic_obs_norm is not None else x
+        return (
+            self.critic_obs_norm(x).to(self.dtype)
+            if self.critic_obs_norm is not None
+            else x
+        )
 
     def update_normalization(
         self, actor_obs: tp.Tensor, critic_obs: tp.Tensor | None = None
@@ -989,7 +1068,9 @@ class AsymmetricActorCritic(nn.Module):
     ) -> tp.Tensor:
         var = std.square()
         log_scale = std.log()
-        per_dim = -0.5 * ((actions - mean).square() / var + 2.0 * log_scale + math.log(2.0 * math.pi))
+        per_dim = -0.5 * (
+            (actions - mean).square() / var + 2.0 * log_scale + math.log(2.0 * math.pi)
+        )
         return per_dim.sum(dim=-1)
 
     @staticmethod
@@ -1069,7 +1150,9 @@ class _JEPAPredictorBlock(nn.Module):
         k = qkv[:, :, 1].transpose(1, 2)
         v = qkv[:, :, 2].transpose(1, 2)
         scale = 1.0 / math.sqrt(self.head_dim)
-        scores = tp.matmul(q, k.transpose(-2, -1)) * scale + attn_mask.unsqueeze(0).unsqueeze(0)
+        scores = tp.matmul(q, k.transpose(-2, -1)) * scale + attn_mask.unsqueeze(
+            0
+        ).unsqueeze(0)
         weights = F.softmax(scores.float(), dim=-1).to(x.dtype)
         attn_out = tp.matmul(weights, v).transpose(1, 2).reshape(bsz, seq_len, dim)
         x = x + self.proj(attn_out)
@@ -1122,7 +1205,9 @@ class ActionConditionedJEPA(nn.Module):
             config.action_dim, pdim, bias=True, device=self.device, dtype=dtype
         )
         self.state_encoder: nn.Linear | None = (
-            nn.Linear(config.state_dim, pdim, bias=True, device=self.device, dtype=dtype)
+            nn.Linear(
+                config.state_dim, pdim, bias=True, device=self.device, dtype=dtype
+            )
             if config.state_dim > 0
             else None
         )
@@ -1161,7 +1246,9 @@ class ActionConditionedJEPA(nn.Module):
         d = self.config.ema_decay if decay is None else float(decay)
         if not 0.0 <= d <= 1.0:
             raise EmbodiedConfigError("ema decay must be in [0, 1]")
-        for tgt, src in zip(self.target_encoder.parameters(), self.context_encoder.parameters()):
+        for tgt, src in zip(
+            self.target_encoder.parameters(), self.context_encoder.parameters()
+        ):
             tgt.lerp_(src.detach(), 1.0 - d)
 
     def encode_frames(
@@ -1196,7 +1283,9 @@ class ActionConditionedJEPA(nn.Module):
             return t.unsqueeze(2), True
         if t.ndim == 4:
             return t, False
-        raise EmbodiedConfigError(f"expected 3D or 4D latent tensor, got shape {tuple(t.shape)}")
+        raise EmbodiedConfigError(
+            f"expected 3D or 4D latent tensor, got shape {tuple(t.shape)}"
+        )
 
     def predict_next_frames(
         self,
@@ -1226,7 +1315,9 @@ class ActionConditionedJEPA(nn.Module):
         if self.state_encoder is not None:
             if states is None:
                 s_in = tp.zeros(
-                    (bsz, t_steps, self.config.state_dim), dtype=self.dtype, device=self.device
+                    (bsz, t_steps, self.config.state_dim),
+                    dtype=self.dtype,
+                    device=self.device,
                 )
             else:
                 s_in = states.to(device=self.device, dtype=self.dtype)
@@ -1240,7 +1331,9 @@ class ActionConditionedJEPA(nn.Module):
             extra = 1
 
         tokens_per_step = k_tok + extra
-        seq = step_tokens.reshape(bsz, t_steps * tokens_per_step, self.config.predictor_dim)
+        seq = step_tokens.reshape(
+            bsz, t_steps * tokens_per_step, self.config.predictor_dim
+        )
         mask = _build_block_causal_mask(
             t_steps, tokens_per_step, device=self.device, dtype=self.dtype
         )
@@ -1272,7 +1365,9 @@ class ActionConditionedJEPA(nn.Module):
             s_step = None
             if states is not None:
                 s_idx = min(h, int(states.shape[1]) - 1)
-                s_step = states[:, s_idx : s_idx + 1, :].expand(int(cur_z.shape[0]), t_ctx, -1)
+                s_step = states[:, s_idx : s_idx + 1, :].expand(
+                    int(cur_z.shape[0]), t_ctx, -1
+                )
             pred_all = self.predict_next_frames(cur_z, a_step, states=s_step)
             z_next = pred_all[:, -1:, :, :]  # [B, 1, K, D]
             preds.append(z_next)
@@ -1312,7 +1407,9 @@ class ActionConditionedJEPA(nn.Module):
         pred_tf = self.predict_next_frames(inputs, act_in, states=st_in)
         tf_loss = self._latent_distance(pred_tf, targets, self.config.loss_exp)
 
-        r_steps = self.config.rollout_steps if rollout_steps is None else int(rollout_steps)
+        r_steps = (
+            self.config.rollout_steps if rollout_steps is None else int(rollout_steps)
+        )
         r_steps = min(r_steps, t_total - 1)
         if r_steps > 0 and rollout_weight > 0.0:
             pred_ro = self.predict_rollout(
@@ -1335,13 +1432,19 @@ class ActionConditionedJEPA(nn.Module):
         summary = pred_tf[:, -1, :, :].mean(dim=1)
         if target_reward is not None and self.reward_head is not None:
             pred_r = self.reward_head(summary).squeeze(-1).float()
-            r_loss = (pred_r - target_reward.to(device=self.device, dtype=tp.float32)).square().mean()
+            r_loss = (
+                (pred_r - target_reward.to(device=self.device, dtype=tp.float32))
+                .square()
+                .mean()
+            )
             total = total + 0.5 * r_loss
             diag["jepa/reward_loss"] = r_loss.detach()
         if target_done is not None and self.done_head is not None:
             pred_d = self.done_head(summary).squeeze(-1).float()
             tgt_d = target_done.to(device=self.device, dtype=tp.float32)
-            d_loss = (F.relu(pred_d) - pred_d * tgt_d + tp.log1p(tp.exp(-pred_d.abs()))).mean()
+            d_loss = (
+                F.relu(pred_d) - pred_d * tgt_d + tp.log1p(tp.exp(-pred_d.abs()))
+            ).mean()
             total = total + 0.5 * d_loss
             diag["jepa/done_loss"] = d_loss.detach()
         diag["jepa/total_loss"] = total.detach()
@@ -1364,9 +1467,15 @@ class ActionConditionedJEPA(nn.Module):
             act = act.unsqueeze(1)
         pred = self.predict_rollout(context_latents, act, states=states)
         summary = pred.mean(dim=1) if pred.ndim == 3 else pred.mean(dim=(1, 2))
-        reward = self.reward_head(summary).squeeze(-1).float() if self.reward_head is not None else None
+        reward = (
+            self.reward_head(summary).squeeze(-1).float()
+            if self.reward_head is not None
+            else None
+        )
         done_logits = (
-            self.done_head(summary).squeeze(-1).float() if self.done_head is not None else None
+            self.done_head(summary).squeeze(-1).float()
+            if self.done_head is not None
+            else None
         )
         return WorldStepOutput(
             next_latents=pred,
@@ -1410,7 +1519,9 @@ class LatentCEMPlanner:
         safety_envelope: ActionSafetyEnvelope | None = None,
     ) -> None:
         if horizon <= 0 or num_samples <= 0 or num_elites <= 0 or num_iters <= 0:
-            raise EmbodiedConfigError("CEM horizon, samples, elites, and iters must be positive")
+            raise EmbodiedConfigError(
+                "CEM horizon, samples, elites, and iters must be positive"
+            )
         if num_elites > num_samples:
             raise EmbodiedConfigError("num_elites must be <= num_samples")
         self.world_model = world_model
@@ -1434,12 +1545,18 @@ class LatentCEMPlanner:
         hi = tp.tensor(env.max_values, dtype=tp.float32, device=dev).reshape(1, 1, -1)
         out = candidates.clamp(lo, hi)
         if env.max_delta_per_step:
-            delta = tp.tensor(env.max_delta_per_step, dtype=tp.float32, device=dev).reshape(1, -1)
+            delta = tp.tensor(
+                env.max_delta_per_step, dtype=tp.float32, device=dev
+            ).reshape(1, -1)
             steps: list[tp.Tensor] = []
             prev = (
-                prev_action.to(device=dev, dtype=tp.float32).reshape(1, -1).expand(out.shape[0], -1)
+                prev_action.to(device=dev, dtype=tp.float32)
+                .reshape(1, -1)
+                .expand(out.shape[0], -1)
                 if prev_action is not None
-                else tp.zeros((int(out.shape[0]), int(out.shape[2])), dtype=tp.float32, device=dev)
+                else tp.zeros(
+                    (int(out.shape[0]), int(out.shape[2])), dtype=tp.float32, device=dev
+                )
             )
             for h in range(int(out.shape[1])):
                 cur = out[:, h, :]
@@ -1480,7 +1597,9 @@ class LatentCEMPlanner:
             if init_mean is None
             else init_mean.to(device=dev, dtype=tp.float32).clone()
         )
-        std = tp.full((self.horizon, act_dim), self.init_std, dtype=tp.float32, device=dev)
+        std = tp.full(
+            (self.horizon, act_dim), self.init_std, dtype=tp.float32, device=dev
+        )
 
         z_batch = z_cur.expand(self.num_samples, *z_cur.shape[1:])
         s_batch = (
@@ -1497,12 +1616,16 @@ class LatentCEMPlanner:
         elite_mean_cost = float("inf")
 
         for it in range(self.num_iters):
-            eps = tp.randn((self.num_samples, self.horizon, act_dim), dtype=tp.float32, device=dev)
+            eps = tp.randn(
+                (self.num_samples, self.horizon, act_dim), dtype=tp.float32, device=dev
+            )
             samples = mean.unsqueeze(0) + eps * std.unsqueeze(0)
             samples[0].copy_(mean)  # always evaluate current mean
             samples = self._clamp_candidates(samples, prev_action)
 
-            pred = wm.predict_rollout(z_batch, samples.to(wm.dtype), states=s_batch).float()
+            pred = wm.predict_rollout(
+                z_batch, samples.to(wm.dtype), states=s_batch
+            ).float()
             z_final = pred[:, -1]  # [N, D] or [N, K, D]
             goal_ref = z_goal[:, -1] if z_goal.ndim == pred.ndim else z_goal
             reduce_dims = tuple(range(1, z_final.ndim))
@@ -1519,12 +1642,16 @@ class LatentCEMPlanner:
             if cost_list[order[0]] < best_cost:
                 best_cost = float(cost_list[order[0]])
                 best_actions = samples[order[0]].clone()
-            elite_mean_cost = sum(cost_list[i] for i in order[: self.num_elites]) / self.num_elites
+            elite_mean_cost = (
+                sum(cost_list[i] for i in order[: self.num_elites]) / self.num_elites
+            )
 
             new_mean = elites.mean(dim=0)
             new_std = elites.std(dim=0).clamp_min(self.min_std)
             mean = self.momentum * mean + (1.0 - self.momentum) * new_mean
-            std = (self.momentum * std + (1.0 - self.momentum) * new_std).clamp_min(self.min_std)
+            std = (self.momentum * std + (1.0 - self.momentum) * new_std).clamp_min(
+                self.min_std
+            )
 
         return CEMPlanOutput(
             best_actions=best_actions,
