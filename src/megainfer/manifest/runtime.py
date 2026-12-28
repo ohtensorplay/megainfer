@@ -1605,7 +1605,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
     def lora_target_geometry(
         self, max_rank: int
     ) -> dict[int, dict[str, tuple[int, int, int]]] | None:
-        """Expose dense projection geometry for ``LoRAManager.bind_model``."""
+        """Expose dense & hybrid GDN projection geometry for ``LoRAManager.bind_model``."""
 
         meta = self.manifest.metadata
         if meta.num_experts > 0:
@@ -1613,18 +1613,37 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         geometry: dict[int, dict[str, tuple[int, int, int]]] = {}
         for i in range(meta.num_layers):
             lp = f"layers.{i}"
-            qkv_d = self._linear_dims(f"{lp}.self_attn.qkv.weight")
-            o_d = self._linear_dims(f"{lp}.self_attn.o_proj.weight")
             gu_d = self._linear_dims(f"{lp}.mlp.gate_up.weight")
             d_d = self._linear_dims(f"{lp}.mlp.down_proj.weight")
-            if qkv_d is None or o_d is None or gu_d is None or d_d is None:
+            if gu_d is None or d_d is None:
                 return None
-            geometry[i] = {
-                "qkv_proj": (qkv_d[0], qkv_d[1], 3 * max_rank),
-                "o_proj": (o_d[0], o_d[1], max_rank),
+            layer_geom: dict[str, tuple[int, int, int]] = {
                 "gate_up_proj": (gu_d[0], gu_d[1], 2 * max_rank),
                 "down_proj": (d_d[0], d_d[1], max_rank),
             }
+            qkv_d = self._linear_dims(f"{lp}.self_attn.qkv.weight")
+            o_d = self._linear_dims(f"{lp}.self_attn.o_proj.weight")
+            if qkv_d is not None and o_d is not None:
+                layer_geom["qkv_proj"] = (qkv_d[0], qkv_d[1], 3 * max_rank)
+                layer_geom["o_proj"] = (o_d[0], o_d[1], max_rank)
+            else:
+                qkvz_d = self._linear_dims(f"{lp}.linear_attn.in_proj_qkvz.weight")
+                ba_d = self._linear_dims(f"{lp}.linear_attn.in_proj_ba.weight")
+                out_d = self._linear_dims(f"{lp}.linear_attn.out_proj.weight")
+                if qkvz_d is None or out_d is None:
+                    return None
+                v_width = out_d[0]
+                conv_width = qkvz_d[1] - v_width
+                if conv_width <= 0:
+                    return None
+                layer_geom["in_proj_qkv"] = (qkvz_d[0], conv_width, max_rank)
+                layer_geom["in_proj_z"] = (qkvz_d[0], v_width, max_rank)
+                if ba_d is not None and ba_d[1] >= 2 and ba_d[1] % 2 == 0:
+                    half_ba = ba_d[1] // 2
+                    layer_geom["in_proj_a"] = (ba_d[0], half_ba, max_rank)
+                    layer_geom["in_proj_b"] = (ba_d[0], half_ba, max_rank)
+                layer_geom["out_proj"] = (out_d[0], out_d[1], max_rank)
+            geometry[i] = layer_geom
         return geometry
 
     def bind_lora(self, lora_state: Any) -> None:
@@ -4417,6 +4436,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         k = k.repeat_interleave(_rep, dim=1)
                     return q, k, v
 
+                gdn_lora = self._lora
+
                 def _run_gdn(
                     batch: ExecutionBatch,
                     cache: Any,
@@ -4443,6 +4464,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     _sc=gdn_scale,
                     _core=core,
                     _ut=use_triton_gdn,
+                    _lora=gdn_lora,
                 ) -> tensorplay.Tensor:
                     state_indices = batch.gdn_state_indices
                     if state_indices is None or not hasattr(cache, "gdn"):
@@ -4458,6 +4480,11 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         ba = F.linear(x, _ba)
                     mixed_qkv, z = qkvz.split((_cwid, _vwid), dim=-1)
                     b, a = ba.chunk(2, dim=-1)
+                    if _lora is not None and batch.lora_slots is not None:
+                        _lora.apply("in_proj_qkv", x, mixed_qkv, batch.lora_slots, layer_index=_li)
+                        _lora.apply("in_proj_z", x, z, batch.lora_slots, layer_index=_li)
+                        _lora.apply("in_proj_b", x, b, batch.lora_slots, layer_index=_li)
+                        _lora.apply("in_proj_a", x, a, batch.lora_slots, layer_index=_li)
                     conv_cache, rec_cache = cache.gdn.layer(_li)
 
                     triton_dec = (
@@ -4586,6 +4613,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                             int(x.shape[0]), _vwid
                         )
                     out = _out_i4(gated) if _out_i4 is not None else F.linear(gated, _ow)
+                    if _lora is not None and batch.lora_slots is not None:
+                        _lora.apply("out_proj", gated, out, batch.lora_slots, layer_index=_li)
                     if needs_tp_reduce:
                         reduce_fn(out)
                     return out

@@ -456,38 +456,33 @@ def paged_decode_attention(
     ).reshape(batch_size, width)
     safe_slots = tensorplay.where(valid, slots, 0)
     quant = kv_quant_of(key_cache)
-    # Dequantize/unpack the whole cache first: index_select cannot handle fp8
-    # or packed 4-bit rows, and the packed width differs from ``head_dim``.
-    flat_keys = dequantize_cache_to_dtype(
-        key_cache, quant, "key", query.dtype
-    ).reshape(-1, num_kv_heads, head_dim)
-    flat_values = dequantize_cache_to_dtype(
-        value_cache, quant, "value", query.dtype
-    ).reshape(-1, num_kv_heads, head_dim)
-    keys = (
-        flat_keys.index_select(0, safe_slots.reshape(-1))
-        .reshape(batch_size, width, num_kv_heads, head_dim)
-        .repeat_interleave(query_per_kv, dim=2)
-    )
-    values = (
-        flat_values.index_select(0, safe_slots.reshape(-1))
-        .reshape(batch_size, width, num_kv_heads, head_dim)
-        .repeat_interleave(query_per_kv, dim=2)
+    # Gather only active slots before decoding/casting so portable & DCU
+    # batched decode never copies or dequantizes idle cache pages, and keep
+    # K/V in KV-head layout (zero repeat_interleave replication).
+    flat_slots = safe_slots.reshape(-1)
+    keys = gather_cache_to_dtype(
+        key_cache, flat_slots, quant, "key", query.dtype
+    ).reshape(batch_size, width, num_kv_heads, head_dim)
+    values = gather_cache_to_dtype(
+        value_cache, flat_slots, quant, "value", query.dtype
+    ).reshape(batch_size, width, num_kv_heads, head_dim)
+    grouped_query = query.reshape(
+        batch_size, num_kv_heads, query_per_kv, head_dim
     )
     scores = tensorplay.einsum(
-        "bhd,blhd->bhl",
-        query.float(),
+        "bhgd,blhd->bhgl",
+        grouped_query.float(),
         keys.float(),
-    ).masked_fill(~valid[:, None, :], float("-inf"))
+    ).masked_fill(~valid[:, None, None, :], float("-inf"))
     probabilities = tensorplay.softmax(
         scores * (head_dim**-0.5),
         dim=-1,
     ).to(values.dtype)
     return tensorplay.einsum(
-        "bhl,blhd->bhd",
+        "bhgl,blhd->bhgd",
         probabilities,
         values,
-    )
+    ).reshape(batch_size, num_query_heads, head_dim)
 
 
 def routed_moe_decode(

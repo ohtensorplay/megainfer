@@ -316,3 +316,25 @@ def test_manager_restricts_runtime_loads_to_allowed_roots(tmp_path: Path) -> Non
     with pytest.raises(LoRAValidationError, match="allowed roots"):
         manager.load(outside / "b", name="b")
     assert manager.load(allowed / "a", name="a")["name"] == "a"
+
+
+def test_lora_add_uniform_slot_fast_path_matches_mixed_reference() -> None:
+    from megainfer.kernels.lora import lora_add
+
+    tensorplay.manual_seed(11)
+    hidden = tensorplay.randn(6, HIDDEN, dtype=tensorplay.float32)
+    lora_a = tensorplay.randn(2, RANK, HIDDEN, dtype=tensorplay.float32)
+    lora_b = tensorplay.randn(2, Q_WIDTH, RANK, dtype=tensorplay.float32)
+
+    out_fast = tensorplay.zeros(6, Q_WIDTH, dtype=tensorplay.float32)
+    slots_uniform = tensorplay.full((6,), 1, dtype=tensorplay.int32)
+    lora_add(out_fast, hidden, lora_a, lora_b, slots_uniform, scale=0.5, use_triton=False)
+
+    expected = (hidden @ lora_a[1].t()) @ lora_b[1].t() * 0.5
+    assert bool(tensorplay.allclose(out_fast, expected, atol=1e-5, rtol=1e-5))
+
+    # All-inactive (-1) slots must leave output untouched.
+    out_base = tensorplay.ones(6, Q_WIDTH, dtype=tensorplay.float32)
+    slots_none = tensorplay.full((6,), -1, dtype=tensorplay.int32)
+    lora_add(out_base, hidden, lora_a, lora_b, slots_none, scale=0.5, use_triton=False)
+    assert bool(tensorplay.all(out_base == 1.0))

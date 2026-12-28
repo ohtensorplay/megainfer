@@ -208,6 +208,7 @@ def test_default_registry_includes_all_tensorplay_backends_without_importing() -
     for expected in (
         "cpu",
         "cuda",
+        "dcu",
         "rocm",
         "mps",
         "vulkan",
@@ -217,6 +218,7 @@ def test_default_registry_includes_all_tensorplay_backends_without_importing() -
         "npu",
     ):
         assert expected in DEFAULT_REGISTRY.available
+    assert DEFAULT_REGISTRY.select(device="dcu:0").accelerator == "dcu"
     assert DEFAULT_REGISTRY.select(device="hip:0").accelerator == "rocm"
     assert DEFAULT_REGISTRY.select(device="mps").accelerator == "mps"
     assert DEFAULT_REGISTRY.select(device="musa:0").accelerator == "musa"
@@ -288,3 +290,59 @@ def test_evidence_digest_is_sealed_into_execution_plan_digest() -> None:
     assert plan_a.hardware.evidence_digest == ev1.digest
     assert plan_a.plan_digest != plan_b.plan_digest
     plan_a.verify_digest()
+
+
+def test_qwen35_text_planning_uses_native_layout_and_supports_tp2() -> None:
+    from megainfer.adapters.registry import model_spec_from_config
+    from megainfer.contracts.plan import TopologySpec, WorkloadProfile
+    from megainfer.kernels.ops import KernelPolicy
+    from megainfer.planning import build_execution_plan
+
+    spec = model_spec_from_config(
+        {
+            "model_type": "qwen3_5_text",
+            "vocab_size": 128,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "max_position_embeddings": 128,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 16,
+            "linear_value_head_dim": 16,
+            "linear_conv_kernel_dim": 4,
+        }
+    )
+    plan = build_execution_plan(
+        model_spec=spec,
+        hardware=HardwareSpec(
+            accelerator="dcu",
+            device_name="hygon-bw1000",
+            compute_capability=(0, 0),
+            total_memory_bytes=64 << 30,
+        ),
+        topology=TopologySpec(tensor_parallel=2, gpus_per_node=2),
+        resident_model_bytes=1 << 20,
+        source_dtype="bfloat16",
+        dtype="bfloat16",
+        workload=WorkloadProfile(
+            max_batch_size=8,
+            max_sequence_length=128,
+            typical_prefill_tokens=32,
+            typical_decode_tokens=1,
+        ),
+        cache_bytes=1 << 20,
+        graph_bytes=0,
+        workspace_bytes=1 << 20,
+        page_size=16,
+        max_batched_tokens=64,
+        cuda_graph_buckets=(),
+        kernel_policy=KernelPolicy(use_triton=False),
+    )
+    assert plan.hardware.accelerator == "dcu"
+    assert plan.topology.tensor_parallel == 2
+    assert all(k.weight_layout == "qwen3_5.native-packed.v1" for k in plan.kernels)

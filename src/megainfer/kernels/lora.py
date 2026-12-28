@@ -11,6 +11,7 @@ with gathered batched products and is used on CPU and as a numerical reference.
 from __future__ import annotations
 
 import tensorplay
+import tensorplay.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -160,9 +161,23 @@ def lora_add(
         )
         return
 
-    # Reference / CPU path: gather one A and B per token, then two batched
-    # products.  Keeping it in TensorPlay makes the fallback differentiable
-    # in the same way as the model's other reference kernels.
+    # Portable / DCU / CPU fast path: when every token in the batch shares one
+    # adapter slot (or all tokens are base-only with slot < 0), dispatch two
+    # dense BLAS/rocBLAS GEMMs directly instead of materializing [T, out, rank]
+    # weight slices via index_select.
+    min_slot = int(slots.min().item())
+    max_slot = int(slots.max().item())
+    if max_slot < 0:
+        return
+    if min_slot == max_slot:
+        shrink = F.linear(hidden, lora_a[min_slot])
+        delta = F.linear(shrink, lora_b[min_slot])
+        output.add_(delta * scale if scale != 1.0 else delta)
+        return
+
+    # Reference / CPU mixed-slot path: gather one A and B per token, then two
+    # batched products.  Keeping it in TensorPlay makes the fallback
+    # differentiable in the same way as the model's other reference kernels.
     safe_slots = slots.clamp_min(0)
     a = lora_a.index_select(0, safe_slots)
     b = lora_b.index_select(0, safe_slots)

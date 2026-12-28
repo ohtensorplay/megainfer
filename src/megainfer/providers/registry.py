@@ -302,6 +302,79 @@ class ROCmProvider(_TensorPlayBackendProvider):
 
 
 @dataclass(frozen=True, slots=True)
+class DCUProvider(_TensorPlayBackendProvider):
+    """Hygon DCU (DTK / HIP) portable TensorPlay provider."""
+
+    name: str = "dcu"
+    accelerator: str = "dcu"
+    module_attr: str = "dcu"
+    supported_dtypes: tuple[str, ...] = _PORTABLE_DTYPES_FP16_BF16
+
+    def probe(
+        self, *, device: str = "dcu", total_memory_bytes: int | None = None
+    ) -> ProviderEvidence:
+        import tensorplay  # lazy: an unselected provider never imports this
+
+        dcu_mod = getattr(tensorplay, "dcu", None)
+        is_avail = getattr(dcu_mod, "is_available", None)
+        if dcu_mod is None or not callable(is_avail) or not is_avail():
+            raise ProviderError(
+                f"{self.name} provider is unavailable on this host"
+            )
+        hip_mod = getattr(tensorplay, "cuda", None)
+        dev_idx = device.split(":", 1)[1] if ":" in device else "0"
+        hip_target = f"cuda:{dev_idx}"
+        sync = getattr(dcu_mod, "synchronize", None) or getattr(
+            hip_mod, "synchronize", None
+        )
+        if callable(sync):
+            try:
+                sync(hip_target)
+            except Exception:  # noqa: BLE001
+                try:
+                    sync()
+                except Exception:  # noqa: BLE001
+                    pass
+        free_bytes = total_memory_bytes
+        total_bytes = total_memory_bytes
+        mem_info = getattr(dcu_mod, "mem_get_info", None) or getattr(
+            hip_mod, "mem_get_info", None
+        )
+        if callable(mem_info) and total_bytes is None:
+            try:
+                free_val, total_val = mem_info(hip_target)
+            except Exception:  # noqa: BLE001
+                free_val, total_val = mem_info()
+            free_bytes, total_bytes = int(free_val), int(total_val)
+        if total_bytes is None:
+            total_bytes = _host_memory_bytes()
+        if free_bytes is None:
+            free_bytes = total_bytes
+        device_name = "hygon-dcu"
+        get_name = getattr(dcu_mod, "get_device_name", None) or getattr(
+            hip_mod, "get_device_name", None
+        )
+        if callable(get_name):
+            try:
+                device_name = str(get_name(hip_target))
+            except Exception:  # noqa: BLE001
+                try:
+                    device_name = str(get_name())
+                except Exception:  # noqa: BLE001
+                    pass
+        return ProviderEvidence.create(
+            provider=self.name,
+            accelerator=self.accelerator,
+            device_name=device_name,
+            compute_capability=(0, 0),
+            total_memory_bytes=int(total_bytes),
+            free_memory_bytes=int(free_bytes),
+            supported_dtypes=self.supported_dtypes,
+            backends=self.backends,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class MPSProvider(_TensorPlayBackendProvider):
     """Apple Metal Performance Shaders provider."""
 
@@ -451,6 +524,7 @@ DEFAULT_REGISTRY = ProviderRegistry(
     {
         "cpu": CPUProvider,
         "cuda": CUDAProvider,
+        "dcu": DCUProvider,
         "rocm": ROCmProvider,
         "mps": MPSProvider,
         "vulkan": VulkanProvider,
@@ -475,6 +549,7 @@ __all__ = [
     "CPUProvider",
     "CUDAProvider",
     "CoreXProvider",
+    "DCUProvider",
     "DEFAULT_REGISTRY",
     "GCUProvider",
     "HardwareProvider",

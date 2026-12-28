@@ -59,7 +59,13 @@ MegaInfer 与 TensorPlay 是一套自上而下的技术栈：
 | **张量与内核基石** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | 张量运行时、算子分发、内核体系、序列化与设备抽象 |
 | **编译后端**（可选） | [tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt) 等 | 为 TensorPlay 提供编译与后端加速能力 |
 
-![MegaInfer 系统架构](docs/assets/architecture.png)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture/megainfer-arch-zh-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/architecture/megainfer-arch-zh-light.png">
+    <img src="./docs/assets/architecture/megainfer-arch-zh-light.png" alt="MegaInfer 推理与服务架构" width="100%">
+  </picture>
+</p>
 
 MegaInfer 的计算内核与权重装载均基于 TensorPlay 构建——从张量运算、算子分发到 checkpoint 的序列化读取，整个执行栈共享同一套底层语义。这意味着：
 

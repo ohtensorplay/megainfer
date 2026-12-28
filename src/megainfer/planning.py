@@ -165,7 +165,12 @@ def build_execution_plan(
         for layer in model_spec.layers
         if layer.attention is AttentionKind.GATED_DELTA_NET
     )
-    is_qwen35 = model_spec.model_type in {"qwen3_5", "qwen3_5_moe"}
+    is_qwen35 = model_spec.model_type in {
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_5_moe",
+        "qwen3_5_moe_text",
+    }
     rope_kv_backend = (
         (
             "megainfer.triton.fused_qk_norm_rope_kv_write"
@@ -1031,7 +1036,7 @@ def _validate_tensor_parallel(
     """
     if tensor_parallel <= 0:
         raise PlanContractError("tensor parallel degree must be positive")
-    qwen35_dense = model_spec.model_type == "qwen3_5"
+    qwen35_dense = model_spec.model_type in {"qwen3_5", "qwen3_5_text"}
     if gdn_layers and not qwen35_dense:
         raise PlanContractError(
             "Gated DeltaNet layers do not support tensor parallelism yet"

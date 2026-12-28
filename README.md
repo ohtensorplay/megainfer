@@ -59,7 +59,13 @@ MegaInfer and TensorPlay form a top-to-bottom technology stack:
 | **Tensor & kernel foundation** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | Tensor runtime, operator dispatch, kernel system, serialization, and device abstraction |
 | **Compiler backends** (optional) | [tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt) and others | Compilation and backend acceleration for TensorPlay |
 
-![MegaInfer system architecture](docs/assets/architecture.png)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture/megainfer-arch-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/architecture/megainfer-arch-en-light.png">
+    <img src="./docs/assets/architecture/megainfer-arch-en-light.png" alt="MegaInfer Inference & Serving Architecture" width="100%">
+  </picture>
+</p>
 
 MegaInfer's compute kernels and weight loading are all built on TensorPlay — from tensor operations and operator dispatch to checkpoint serialization, the entire execution stack shares one set of underlying semantics. This means:
 
