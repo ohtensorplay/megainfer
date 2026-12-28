@@ -520,14 +520,12 @@ class ModelTokenizer:
         messages: Sequence[Mapping[str, Any]],
         *,
         tools: Sequence[Mapping[str, Any]] | None = None,
-        open_thinking: bool = False,
         extras: Mapping[str, Any] | None = None,
     ) -> tuple[int, ...]:
         return self.encode(
             self.render_chat(
                 messages,
                 tools=tools,
-                open_thinking=open_thinking,
                 extras=extras,
             )
         )
@@ -537,7 +535,6 @@ class ModelTokenizer:
         messages: Sequence[Mapping[str, Any]],
         *,
         tools: Sequence[Mapping[str, Any]] | None = None,
-        open_thinking: bool = False,
         extras: Mapping[str, Any] | None = None,
     ) -> str:
         normalized = self._normalize_messages(messages)
@@ -548,8 +545,6 @@ class ModelTokenizer:
             "messages": normalized,
             "tools": list(tools) if tools else None,
             "add_generation_prompt": True,
-            "open_thinking": open_thinking,
-            "enable_thinking": open_thinking,
             "add_vision_id": False,
             "add_audio_id": False,
             "documents": None,
@@ -577,7 +572,6 @@ class ModelTokenizer:
         video_timestamps: Sequence[Sequence[float]] = (),
         audio_feature_counts: Sequence[int] = (),
         tools: Sequence[Mapping[str, Any]] | None = None,
-        open_thinking: bool = False,
         extras: Mapping[str, Any] | None = None,
         video_timestamp_tokens: bool = True,
     ) -> MultimodalEncoding:
@@ -614,7 +608,6 @@ class ModelTokenizer:
         rendered = self.render_chat(
             messages,
             tools=tools,
-            open_thinking=open_thinking,
             extras=extras,
         )
         if getattr(self, "_model_type", "") == "oxr" and "<image>" in rendered:

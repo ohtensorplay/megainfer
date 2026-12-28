@@ -424,9 +424,10 @@ async fn read_decision(
     max_model_len: usize,
 ) -> Result<ReadResult, String> {
     let messages = vec![json!({"role": "user", "content": prompt})];
+    let disable_thinking = json!({"enable_thinking": false});
     let rendered = state
         .tokenizer
-        .render_chat(&messages, None, false)
+        .render_chat_with(&messages, None, Some(&disable_thinking))
         .map_err(|err| err.to_string())?;
     let (token_ids, prompt_tokens) = label_token_ids(state, &rendered, labels, &request_id).await?;
     if prompt_tokens + 1 > max_model_len {

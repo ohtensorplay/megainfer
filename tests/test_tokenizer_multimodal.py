@@ -102,7 +102,6 @@ def test_plain_assistant_history_has_template_optional_fields(tmp_path: Path) ->
             {"role": "assistant", "content": "answer"},
             {"role": "user", "content": "next"},
         ),
-        open_thinking=False,
     )
 
     assert rendered == "first answer None next<|end_message|>"

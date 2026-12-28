@@ -210,7 +210,6 @@ pub struct MultimodalSubmission {
     pub media_count: usize,
     pub max_new_tokens: u64,
     pub sampling: Value,
-    pub open_thinking: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_template_kwargs: Option<Value>,
     pub tools: Vec<Value>,
@@ -406,7 +405,6 @@ mod tests {
                 media_count: 1,
                 max_new_tokens: 16,
                 sampling: serde_json::json!({"temperature": 0.0}),
-                open_thinking: false,
                 chat_template_kwargs: None,
                 tools: Vec::new(),
                 output_modalities: vec!["text".into()],
@@ -449,7 +447,6 @@ mod tests {
             media_count: 0,
             max_new_tokens: 16,
             sampling: json!({"temperature": 0.0}),
-            open_thinking: false,
             chat_template_kwargs: Some(json!({"reasoning_effort": 0.4})),
             tools: Vec::new(),
             output_modalities: vec!["text".into()],

@@ -13,8 +13,6 @@ const RESERVED_TEMPLATE_VARS: &[&str] = &[
     "messages",
     "tools",
     "add_generation_prompt",
-    "open_thinking",
-    "enable_thinking",
     "add_vision_id",
     "add_audio_id",
     "documents",
@@ -50,7 +48,6 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Vec<Value>>,
     pub tool_choice: Option<Value>,
     pub response_format: Option<Value>,
-    pub open_thinking: bool,
     pub chat_template_kwargs: Option<Value>,
     pub cancel_id: Option<String>,
     #[serde(flatten)]
@@ -84,7 +81,6 @@ impl Default for ChatCompletionRequest {
             tools: None,
             tool_choice: None,
             response_format: None,
-            open_thinking: false,
             chat_template_kwargs: None,
             cancel_id: None,
             extra: HashMap::new(),
@@ -133,6 +129,19 @@ impl ChatCompletionRequest {
         if !extras.contains_key("reasoning_effort") {
             if let Some(value) = self.extra.get("reasoning_effort") {
                 extras.insert("reasoning_effort".into(), value.clone());
+            }
+        }
+        if !extras.contains_key("enable_thinking") {
+            if let Some(Value::Bool(enabled)) = self.extra.get("enable_thinking") {
+                extras.insert("enable_thinking".into(), Value::Bool(*enabled));
+            } else if let Some(effort) = extras.get("reasoning_effort") {
+                let is_none = effort
+                    .as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"))
+                    || effort.as_f64().is_some_and(|v| v == 0.0);
+                if is_none {
+                    extras.insert("enable_thinking".into(), Value::Bool(false));
+                }
             }
         }
         Ok((!extras.is_empty()).then(|| Value::Object(extras)))
@@ -582,7 +591,23 @@ mod tests {
         };
         assert_eq!(
             request.template_extras().unwrap(),
-            Some(json!({"reasoning_effort": 0.4, "custom": "value"}))
+            Some(json!({
+                "reasoning_effort": 0.4,
+                "enable_thinking": true,
+                "custom": "value",
+            }))
+        );
+    }
+
+    #[test]
+    fn template_extras_maps_reasoning_effort_none_to_enable_thinking_false() {
+        let mut request = ChatCompletionRequest::default();
+        request
+            .extra
+            .insert("reasoning_effort".into(), json!("none"));
+        assert_eq!(
+            request.template_extras().unwrap(),
+            Some(json!({"reasoning_effort": "none", "enable_thinking": false}))
         );
     }
 

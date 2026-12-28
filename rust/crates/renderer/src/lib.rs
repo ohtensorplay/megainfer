@@ -27,13 +27,13 @@ const TOOL_TEMPLATE_NAME: &str = "chat::tool_use";
 pub struct RenderContext {
     pub messages: Vec<Value>,
     pub tools: Option<Vec<Value>>,
-    pub open_thinking: bool,
     pub bos_token: String,
     pub eos_token: String,
     pub pad_token: String,
     pub unk_token: String,
-    /// Additional template variables (for example `reasoning_effort`).
-    /// Reserved chat variables cannot be overwritten through this map.
+    /// Additional template variables (for example `enable_thinking`,
+    /// `reasoning_effort`). Reserved chat variables cannot be overwritten
+    /// through this map.
     pub extras: Option<Value>,
 }
 
@@ -169,8 +169,6 @@ impl ChatRenderer {
             },
         );
         vars.insert("add_generation_prompt".into(), Value::Bool(true));
-        vars.insert("open_thinking".into(), Value::Bool(ctx.open_thinking));
-        vars.insert("enable_thinking".into(), Value::Bool(ctx.open_thinking));
         vars.insert("add_vision_id".into(), Value::Bool(false));
         vars.insert("add_audio_id".into(), Value::Bool(false));
         vars.insert("documents".into(), Value::Null);
@@ -201,7 +199,7 @@ impl ChatRenderer {
 fn build_environment() -> Environment<'static> {
     let mut env = Environment::new();
     env.set_auto_escape_callback(|_| AutoEscape::None);
-    env.set_undefined_behavior(UndefinedBehavior::Strict);
+    env.set_undefined_behavior(UndefinedBehavior::Lenient);
     env.set_keep_trailing_newline(true);
     // HF's `apply_chat_template` compiles with these two flags; real model
     // templates (Qwen, TensorMind, ...) rely on them for whitespace control.

@@ -106,6 +106,17 @@ fn anthropic_to_chat(payload: &Value, model: &str) -> Result<ChatCompletionReque
     if let Some(stops) = payload.get("stop_sequences") {
         request["stop"] = stops.clone();
     }
+    if let Some(thinking_type) = payload
+        .get("thinking")
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+    {
+        match thinking_type {
+            "enabled" => request["chat_template_kwargs"] = json!({"enable_thinking": true}),
+            "disabled" => request["chat_template_kwargs"] = json!({"enable_thinking": false}),
+            _ => {}
+        }
+    }
     serde_json::from_value(request).map_err(|err| err.to_string())
 }
 
@@ -329,7 +340,7 @@ pub async fn anthropic_count_tokens(
     let extras = request.template_extras().ok().flatten();
     let rendered = match state
         .tokenizer
-        .render_chat_with(&messages, tools, false, extras.as_ref())
+        .render_chat_with(&messages, tools, extras.as_ref())
     {
         Ok(text) => text,
         Err(err) => return bad_request(err.to_string()),
@@ -446,6 +457,9 @@ fn responses_to_chat(
         .unwrap_or_default();
     if !tools.is_empty() {
         request["tools"] = json!(tools);
+    }
+    if let Some(effort) = payload.get("reasoning").and_then(|r| r.get("effort")) {
+        request["reasoning_effort"] = effort.clone();
     }
     serde_json::from_value(request).map_err(|err| err.to_string())
 }
