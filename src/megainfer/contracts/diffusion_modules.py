@@ -145,12 +145,42 @@ class _DiTAttention(nn.Module):
         stream: str = "cond",
     ) -> tp.Tensor:
         b, n_q, d = x.shape
-        q = self.q_proj(x).reshape(b, n_q, self.num_heads, self.head_dim)
-        if self.q_norm is not None:
-            q = self.q_norm(q)
-        q = q.transpose(1, 2)
 
-        if context is not None:
+        if context is None:
+            qkv_w = tp.cat(
+                (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight), dim=0
+            )
+            qkv_b = (
+                tp.cat((self.q_proj.bias, self.k_proj.bias, self.v_proj.bias), dim=0)
+                if (
+                    self.q_proj.bias is not None
+                    and self.k_proj.bias is not None
+                    and self.v_proj.bias is not None
+                )
+                else None
+            )
+            q_lin, k_lin, v_lin = F.linear(x, qkv_w, qkv_b).chunk(3, dim=-1)
+            q = q_lin.reshape(b, n_q, self.num_heads, self.head_dim)
+            k = k_lin.reshape(b, n_q, self.num_heads, self.head_dim)
+            v = v_lin.reshape(b, n_q, self.num_heads, self.head_dim)
+            if self.q_norm is not None:
+                q = self.q_norm(q)
+            if self.k_norm is not None:
+                k = self.k_norm(k)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+            if temporal_kv is not None:
+                k_cur, v_cur = k, v
+                k, v = temporal_kv.attend_kv(layer_index, k_cur, v_cur)
+                if commit_temporal:
+                    temporal_kv.commit_chunk(layer_index, k_cur, v_cur)
+        else:
+            q = self.q_proj(x).reshape(b, n_q, self.num_heads, self.head_dim)
+            if self.q_norm is not None:
+                q = self.q_norm(q)
+            q = q.transpose(1, 2)
+
             if cross_kv_cache is not None:
 
                 def _project_kv(ctx: tp.Tensor) -> tuple[tp.Tensor, tp.Tensor]:
@@ -179,18 +209,6 @@ class _DiTAttention(nn.Module):
                     k = self.k_norm(k)
                 k = k.transpose(1, 2)
                 v = v.transpose(1, 2)
-        else:
-            k = self.k_proj(x).reshape(b, n_q, self.num_heads, self.head_dim)
-            v = self.v_proj(x).reshape(b, n_q, self.num_heads, self.head_dim)
-            if self.k_norm is not None:
-                k = self.k_norm(k)
-            k = k.transpose(1, 2)
-            v = v.transpose(1, 2)
-            if temporal_kv is not None:
-                k_cur, v_cur = k, v
-                k, v = temporal_kv.attend_kv(layer_index, k_cur, v_cur)
-                if commit_temporal:
-                    temporal_kv.commit_chunk(layer_index, k_cur, v_cur)
 
         out = F.scaled_dot_product_attention(q, k, v, is_causal=False)
         return self.out_proj(out.transpose(1, 2).reshape(b, n_q, d))
@@ -231,12 +249,15 @@ class _DiTFFN(nn.Module):
     def forward(self, x: tp.Tensor) -> tp.Tensor:
         if self.gated:
             assert self.gate_proj is not None and self.up_proj is not None
-            act = (
-                F.silu(self.gate_proj(x))
-                if self.hidden_act == "silu"
-                else F.gelu(self.gate_proj(x))
+            gu_w = tp.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
+            gu_b = (
+                tp.cat((self.gate_proj.bias, self.up_proj.bias), dim=0)
+                if (self.gate_proj.bias is not None and self.up_proj.bias is not None)
+                else None
             )
-            return self.down_proj(act * self.up_proj(x))
+            gate, up = F.linear(x, gu_w, gu_b).chunk(2, dim=-1)
+            act = F.silu(gate) if self.hidden_act == "silu" else F.gelu(gate)
+            return self.down_proj(act * up)
         assert self.fc1 is not None
         h = self.fc1(x)
         h = F.gelu(h, approximate="tanh") if "tanh" in self.hidden_act else F.gelu(h)
