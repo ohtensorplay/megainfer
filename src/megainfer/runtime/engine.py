@@ -2732,7 +2732,6 @@ class Engine:
         request_id: str | None = None,
         priority: int = 0,
         deadline_ns: int | None = None,
-        open_thinking: bool = False,
         output_modalities: Sequence[OutputModality] = (OutputModality.TEXT,),
         audio_output: AudioOutputOptions | None = None,
         lora_request: LoRARequest | None = None,
@@ -2740,7 +2739,6 @@ class Engine:
     ) -> str:
         token_ids = self.tokenizer.encode_chat(
             messages,
-            open_thinking=open_thinking,
             extras=chat_template_kwargs,
         )
         return self.add_request(
@@ -2768,7 +2766,6 @@ class Engine:
         request_id: str | None = None,
         priority: int = 0,
         deadline_ns: int | None = None,
-        open_thinking: bool = False,
         output_modalities: Sequence[OutputModality] = (OutputModality.TEXT,),
         audio_output: AudioOutputOptions | None = None,
         tools: tuple[dict[str, Any], ...] = (),
@@ -2784,7 +2781,6 @@ class Engine:
             request_id=request_id or uuid4().hex,
             priority=priority,
             deadline_ns=deadline_ns,
-            open_thinking=open_thinking,
             output_modalities=tuple(output_modalities),
             audio_output=audio_output,
             tools=tools,

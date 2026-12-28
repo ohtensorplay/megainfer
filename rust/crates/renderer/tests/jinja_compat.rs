@@ -10,7 +10,6 @@ fn context(messages: Vec<Value>, tools: Option<Vec<Value>>) -> RenderContext {
     RenderContext {
         messages,
         tools,
-        open_thinking: false,
         bos_token: String::new(),
         eos_token: String::new(),
         pad_token: String::new(),
@@ -209,5 +208,63 @@ fn chat_template_directory_is_loaded() {
             ))
             .unwrap(),
         "1"
+    );
+}
+
+#[test]
+fn enable_thinking_respects_template_default_and_explicit_override() {
+    let qwen_style = concat!(
+        "{%- if enable_thinking is undefined or enable_thinking is true -%}",
+        "effort={{ reasoning_effort | default('medium') }}|",
+        "{%- endif -%}",
+        "{%- if enable_thinking is defined and enable_thinking is false -%}",
+        "{{- '<think>\\n\\n</think>\\n\\n' }}",
+        "{%- else -%}",
+        "{{- '<think>\\n' }}",
+        "{%- endif -%}"
+    );
+    let renderer = ChatRenderer::from_source(qwen_style.into()).unwrap();
+    let msgs = || vec![json!({"role": "user", "content": "x"})];
+
+    // Omitted: template default keeps thinking enabled (medium).
+    assert_eq!(
+        renderer.render(&context(msgs(), None)).unwrap(),
+        "effort=medium|<think>\n"
+    );
+    // Explicitly disabled via chat_template_kwargs.
+    assert_eq!(
+        renderer
+            .render(&RenderContext {
+                extras: Some(json!({"enable_thinking": false})),
+                ..context(msgs(), None)
+            })
+            .unwrap(),
+        "<think>\n\n</think>\n\n"
+    );
+    // Explicitly enabled with reasoning_effort override.
+    assert_eq!(
+        renderer
+            .render(&RenderContext {
+                extras: Some(json!({"enable_thinking": true, "reasoning_effort": "xhigh"})),
+                ..context(msgs(), None)
+            })
+            .unwrap(),
+        "effort=xhigh|<think>\n"
+    );
+
+    // Opt-in template checking `{% if enable_thinking %}` without `is defined`.
+    let opt_in = ChatRenderer::from_source(
+        "{% if enable_thinking %}<think>\n{% endif %}ok".into(),
+    )
+    .unwrap();
+    assert_eq!(opt_in.render(&context(msgs(), None)).unwrap(), "ok");
+    assert_eq!(
+        opt_in
+            .render(&RenderContext {
+                extras: Some(json!({"enable_thinking": true})),
+                ..context(msgs(), None)
+            })
+            .unwrap(),
+        "<think>\nok"
     );
 }

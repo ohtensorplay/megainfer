@@ -42,7 +42,6 @@ class MultimodalAdmission:
     request_id: str
     priority: int = 0
     deadline_ns: int | None = None
-    open_thinking: bool = False
     output_modalities: tuple[OutputModality, ...] = (OutputModality.TEXT,)
     audio_output: AudioOutputOptions | None = None
     tools: tuple[dict[str, Any], ...] = ()
@@ -108,7 +107,6 @@ def build_media_admission(
             if resolved_audios is None
             else resolved_audios.feature_counts
         ),
-        open_thinking=admission.open_thinking,
         tools=admission.tools or None,
         extras=admission.chat_template_kwargs,
         video_timestamp_tokens=(

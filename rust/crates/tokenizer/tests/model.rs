@@ -55,7 +55,7 @@ fn rendered_prompts_match_python_frontend() {
     ];
     for (expected, (messages, tools)) in golden.iter().zip(cases) {
         let rendered = tokenizer
-            .render_chat(&messages, tools, false)
+            .render_chat(&messages, tools)
             .expect("render chat");
         assert_eq!(&rendered, expected);
     }
@@ -73,7 +73,6 @@ fn template_kwargs_reach_the_chat_template() {
         .render_chat_with(
             &messages,
             None,
-            false,
             Some(&json!({"reasoning_effort": 0.4})),
         )
         .expect("render chat");
@@ -92,7 +91,7 @@ fn renders_and_encodes_local_model() {
         json!({"role": "user", "content": "Hello!"}),
     ];
     let rendered = tokenizer
-        .render_chat(&messages, None, false)
+        .render_chat(&messages, None)
         .expect("render chat");
     assert!(!rendered.is_empty(), "rendered prompt is empty");
     let ids = tokenizer.encode(&rendered).expect("encode");

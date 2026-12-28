@@ -300,23 +300,17 @@ impl ModelTokenizer {
     }
 
     /// Render messages to the assistant prompt text.
-    pub fn render_chat(
-        &self,
-        messages: &[Value],
-        tools: Option<&[Value]>,
-        open_thinking: bool,
-    ) -> Result<String> {
-        self.render_chat_with(messages, tools, open_thinking, None)
+    pub fn render_chat(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<String> {
+        self.render_chat_with(messages, tools, None)
     }
 
     /// Render with additional chat-template variables such as
-    /// `reasoning_effort`. Reserved variables (`messages`, `tools`, ...) stay
-    /// under the frontend's control.
+    /// `enable_thinking` or `reasoning_effort`. Reserved variables
+    /// (`messages`, `tools`, ...) stay under the frontend's control.
     pub fn render_chat_with(
         &self,
         messages: &[Value],
         tools: Option<&[Value]>,
-        open_thinking: bool,
         extras: Option<&Value>,
     ) -> Result<String> {
         let normalized = normalize_messages(messages)?;
@@ -328,7 +322,6 @@ impl ModelTokenizer {
         Ok(self.renderer.render(&RenderContext {
             messages: normalized,
             tools: tools.map(<[Value]>::to_vec),
-            open_thinking,
             bos_token: bos,
             eos_token: self.special_text("eos_token"),
             pad_token: self.special_text("pad_token"),
@@ -337,13 +330,8 @@ impl ModelTokenizer {
         })?)
     }
 
-    pub fn encode_chat(
-        &self,
-        messages: &[Value],
-        tools: Option<&[Value]>,
-        open_thinking: bool,
-    ) -> Result<Vec<u32>> {
-        self.encode(&self.render_chat(messages, tools, open_thinking)?)
+    pub fn encode_chat(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Vec<u32>> {
+        self.encode(&self.render_chat(messages, tools)?)
     }
 
     /// Encode a multimodal chat, expanding media placeholders into feature rows.
@@ -356,7 +344,6 @@ impl ModelTokenizer {
         video_timestamps: &[Vec<f64>],
         audio_feature_counts: &[usize],
         tools: Option<&[Value]>,
-        open_thinking: bool,
         video_timestamp_tokens: bool,
     ) -> Result<MultimodalEncoding> {
         if image_feature_counts.iter().any(|count| *count == 0) {
@@ -380,7 +367,7 @@ impl ModelTokenizer {
             return message("video frame metadata is invalid");
         }
 
-        let mut rendered = self.render_chat(messages, tools, open_thinking)?;
+        let mut rendered = self.render_chat(messages, tools)?;
         if self.model_type == "oxr" && rendered.contains("<image>") {
             rendered = rendered.replace("<image>", "<|image_pad|>");
         }

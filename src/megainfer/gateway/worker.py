@@ -887,7 +887,6 @@ class ReplicaWorker:
                 max_new_tokens=int(payload["max_new_tokens"]),
                 sampling=sampling_from_wire(payload["sampling"]),
                 request_id=request_id,
-                open_thinking=bool(payload.get("open_thinking", False)),
                 output_modalities=_output_settings_from_wire(
                     payload
                 )[0],
@@ -1035,9 +1034,6 @@ class ReplicaWorker:
                     max_new_tokens=int(raw["max_new_tokens"]),
                     sampling=sampling_from_wire(raw["sampling"]),
                     request_id=request_id,
-                    open_thinking=bool(
-                        raw.get("open_thinking", False)
-                    ),
                     output_modalities=_output_settings_from_wire(raw)[0],
                     audio_output=_output_settings_from_wire(raw)[1],
                     tools=tuple(

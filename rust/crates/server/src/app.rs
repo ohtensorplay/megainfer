@@ -408,7 +408,6 @@ async fn encode_turn(
     state: &SharedState,
     messages: &[Value],
     tools: &[Value],
-    open_thinking: bool,
     template_kwargs: Option<&Value>,
     start: usize,
     system_count: usize,
@@ -422,7 +421,7 @@ async fn encode_turn(
     let tools_ref = if tools.is_empty() { None } else { Some(tools) };
     let rendered = state
         .tokenizer
-        .render_chat_with(&retained, tools_ref, open_thinking, template_kwargs)
+        .render_chat_with(&retained, tools_ref, template_kwargs)
         .map_err(|err| error(StatusCode::BAD_REQUEST, err.to_string()))?;
     let token_ids = state
         .tokenizer_batcher
@@ -439,7 +438,6 @@ async fn fit_text_history(
     state: &SharedState,
     messages: &[Value],
     tools: &[Value],
-    open_thinking: bool,
     template_kwargs: Option<&Value>,
     max_prompt_tokens: Option<usize>,
 ) -> Result<(Vec<u32>, usize, bool), Response> {
@@ -459,7 +457,6 @@ async fn fit_text_history(
         state,
         messages,
         tools,
-        open_thinking,
         template_kwargs,
         starts[0],
         system_count,
@@ -485,7 +482,6 @@ async fn fit_text_history(
             state,
             messages,
             tools,
-            open_thinking,
             template_kwargs,
             start,
             system_count,
@@ -505,7 +501,6 @@ async fn fit_text_history(
         state,
         messages,
         tools,
-        open_thinking,
         template_kwargs,
         starts[starts.len() - 1],
         system_count,
@@ -652,7 +647,6 @@ async fn prepare_chat(
                 .render_chat_with(
                     &messages,
                     if tools.is_empty() { None } else { Some(&tools) },
-                    request.open_thinking,
                     template_kwargs.as_ref(),
                 )
                 .ok();
@@ -680,7 +674,6 @@ async fn prepare_chat(
                 state,
                 &messages,
                 &tools,
-                request.open_thinking,
                 template_kwargs.as_ref(),
                 Some(budget),
             )
@@ -839,7 +832,6 @@ async fn submit_multimodal_choices(
             media_count: sealed.len(),
             max_new_tokens: request.max_new_tokens(),
             sampling: prepared.sampling.clone(),
-            open_thinking: request.open_thinking,
             chat_template_kwargs: prepared.template_kwargs.clone(),
             tools: prepared.tools.clone(),
             output_modalities: plan.output_modalities.clone(),

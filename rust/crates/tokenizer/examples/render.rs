@@ -13,7 +13,7 @@ fn main() {
         json!({"role": "system", "content": "You are helpful."}),
         json!({"role": "user", "content": "Hello!"}),
     ];
-    let rendered = tokenizer.render_chat(&messages, None, false).unwrap();
+    let rendered = tokenizer.render_chat(&messages, None).unwrap();
     let ids = tokenizer.encode(&rendered).unwrap();
     println!("RENDER_BYTES {}", rendered.len());
     println!("IDS {}", ids.iter().take(24).map(|id| id.to_string()).collect::<Vec<_>>().join(","));
