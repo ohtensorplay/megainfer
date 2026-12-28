@@ -684,3 +684,98 @@ def test_day0_non_causal_hybrid_gdn_multi_head_cuda(tmp_path: Path) -> None:
         diff_bf16 = float((out_gpu_bf16[name].float().cpu() - out_cpu[name]).abs().max().item())
         assert diff_bf16 < 1e-1, f"GPU BF16 vs CPU mismatch on head {name}: {diff_bf16}"
 
+
+def test_minicpm5_moe_geometry_and_day0_compile(tmp_path: Path) -> None:
+    """Verify Dec-2026 openbmb/MiniCPM5-15B-A2.5B (minicpm5_moe) geometry & Day-0 compile."""
+
+    ckpt = tmp_path / "minicpm5_15b_a2_5b_mini"
+    ckpt.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "architectures": ["MiniCPM5MoEForCausalLM"],
+        "model_type": "minicpm5_moe",
+        "vocab_size": 128,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "moe_intermediate_size": 16,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "max_position_embeddings": 524288,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 5_000_000,
+        "tie_word_embeddings": False,
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "first_k_dense_replace": 1,
+        "routed_scaling_factor": 3.66,
+        "use_gated_attention": True,
+        "eos_token_id": [1, 120],
+    }
+    (ckpt / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    # 1. Config-only parsing must preserve MiniCPM5-MoE defaults without safetensors present
+    geom_cfg = CausalLMGeometry.from_hf_config(ckpt / "config.json")
+    assert geom_cfg.model_type == "minicpm5_moe"
+    assert geom_cfg.attn_output_gate is True
+    assert geom_cfg.moe_scoring_func == "sigmoid"
+    assert geom_cfg.moe_use_score_bias is True
+    assert geom_cfg.norm_topk_prob is True
+    assert geom_cfg.first_k_dense_replace == 1
+    assert geom_cfg.shared_expert_intermediate_size == 16
+    assert abs(geom_cfg.routed_scaling_factor - 3.66) < 1e-6
+
+    # 2. Full safetensors checkpoint + Day-0 manifest compile & runtime forward
+    tensorplay.manual_seed(202612)
+
+    def w(*shape: int) -> tensorplay.Tensor:
+        return tensorplay.randn(shape, dtype=tensorplay.float32) * 0.02
+
+    tensors: dict[str, tensorplay.Tensor] = {
+        "model.embed_tokens.weight": w(128, 32),
+        "model.norm.weight": tensorplay.ones((32,), dtype=tensorplay.float32),
+        "lm_head.weight": w(128, 32),
+        # Layer 0: dense MLP + gated GQA (q_proj has 2 * 4 * 16 = 128 rows)
+        "model.layers.0.input_layernorm.weight": tensorplay.ones((32,), dtype=tensorplay.float32),
+        "model.layers.0.post_attention_layernorm.weight": tensorplay.ones((32,), dtype=tensorplay.float32),
+        "model.layers.0.self_attn.q_proj.weight": w(128, 32),
+        "model.layers.0.self_attn.k_proj.weight": w(32, 32),
+        "model.layers.0.self_attn.v_proj.weight": w(32, 32),
+        "model.layers.0.self_attn.o_proj.weight": w(32, 64),
+        "model.layers.0.mlp.gate_proj.weight": w(64, 32),
+        "model.layers.0.mlp.up_proj.weight": w(64, 32),
+        "model.layers.0.mlp.down_proj.weight": w(32, 64),
+        # Layer 1: sparse MoE (4 routed + 1 shared_experts + e_score_correction_bias)
+        "model.layers.1.input_layernorm.weight": tensorplay.ones((32,), dtype=tensorplay.float32),
+        "model.layers.1.post_attention_layernorm.weight": tensorplay.ones((32,), dtype=tensorplay.float32),
+        "model.layers.1.self_attn.q_proj.weight": w(128, 32),
+        "model.layers.1.self_attn.k_proj.weight": w(32, 32),
+        "model.layers.1.self_attn.v_proj.weight": w(32, 32),
+        "model.layers.1.self_attn.o_proj.weight": w(32, 64),
+        "model.layers.1.mlp.gate.weight": w(4, 32),
+        "model.layers.1.mlp.gate.e_score_correction_bias": tensorplay.zeros((4,), dtype=tensorplay.float32),
+        "model.layers.1.mlp.shared_experts.gate_proj.weight": w(16, 32),
+        "model.layers.1.mlp.shared_experts.up_proj.weight": w(16, 32),
+        "model.layers.1.mlp.shared_experts.down_proj.weight": w(32, 16),
+    }
+    for e in range(4):
+        tensors[f"model.layers.1.mlp.experts.{e}.gate_proj.weight"] = w(16, 32)
+        tensors[f"model.layers.1.mlp.experts.{e}.up_proj.weight"] = w(16, 32)
+        tensors[f"model.layers.1.mlp.experts.{e}.down_proj.weight"] = w(32, 16)
+    save(tensors, ckpt / "model.safetensors")
+
+    manifest, _ = compile_checkpoint_to_manifest(ckpt, dtype="float32", write=True)
+    assert manifest is not None
+    assert manifest.metadata.attn_output_gate is True
+    assert manifest.metadata.moe_scoring_func == "sigmoid"
+    assert manifest.metadata.moe_use_score_bias is True
+    assert manifest.metadata.norm_topk_prob is True
+
+    rt = ManifestRuntime.load(ckpt, device="cpu", dtype="float32", page_size=8, max_pages=8)
+    batch = _make_batch([2, 9, 14, 27], sample_indices=[3], gdn=False)
+    logits = rt.model(batch)
+    assert logits.shape == (1, 128)
+    assert tensorplay.isfinite(logits).all().item()
+
+

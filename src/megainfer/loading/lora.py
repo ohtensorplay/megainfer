@@ -201,7 +201,8 @@ def load_lora_adapter(
     if not targets:
         raise LoRAContractError(
             "adapter targets no supported module; expected one of "
-            "q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj"
+            "q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj, "
+            "in_proj_qkv, in_proj_z, in_proj_a, in_proj_b, out_proj"
         )
 
     # Full module path -> logical leaf -> A/B pair. Keeping the path prevents
@@ -236,8 +237,25 @@ def load_lora_adapter(
         grouped[0] = no_layer
 
     layers: dict[int, dict[str, LoRALayerWeights]] = {}
+    seen_targets: set[str] = set()
     for index in sorted(grouped):
-        packed = _pack_pairs(grouped[index], spec, targets)
+        layer_pairs = grouped[index]
+        # Hybrid architectures (e.g. Qwen3.5 / Qwen3.8 mixing
+        # linear_attention GatedDeltaNet and full_attention layers) carry
+        # disjoint attention targets per layer; pack the targets present on
+        # this layer while still requiring every declared target to appear
+        # somewhere in the adapter.
+        layer_targets = tuple(
+            target
+            for target in targets
+            if any(logical in layer_pairs for logical in _target_slices(target))
+        )
+        if not layer_targets:
+            raise LoRAContractError(
+                f"layer {index} provides no LoRA pairs for declared targets {targets!r}"
+            )
+        packed = _pack_pairs(layer_pairs, spec, layer_targets)
+        seen_targets.update(packed)
         for target, weight in packed.items():
             if dtype is not None:
                 weight = LoRALayerWeights(
@@ -255,6 +273,12 @@ def load_lora_adapter(
                 )
             packed[target] = weight
         layers[index] = packed
+
+    missing_targets = [target for target in targets if target not in seen_targets]
+    if missing_targets:
+        raise LoRAContractError(
+            f"adapter provides no LoRA pairs for packed target {missing_targets[0]!r}"
+        )
 
     used = {name for target in targets for name in _target_slices(target)}
     for logical in list(grouped.values()):

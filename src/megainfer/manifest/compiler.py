@@ -927,13 +927,18 @@ def compile_hf_config_to_manifest(
                 )
             )
         elif geom.attn_output_gate:
+            q_gate_src = (
+                f"{hp}.self_attn.q_gate_proj.weight"
+                if f"{hp}.self_attn.q_gate_proj.weight" in shapes
+                else f"{hp}.self_attn.q_proj.weight"
+            )
             weights.extend(
                 (
                     WeightDecl(
                         name=f"{lp}.self_attn.q_gate_proj.weight",
                         shape=(2 * query_width, hidden_size),
                         dtype=dtype,
-                        sources=(f"{hp}.self_attn.q_proj.weight",),
+                        sources=(q_gate_src,),
                     ),
                     WeightDecl(
                         name=f"{lp}.self_attn.kv.weight",

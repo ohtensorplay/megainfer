@@ -32,6 +32,10 @@ def load_native_model(
     tp_size: int = 1,
     tp_rank: int = 0,
     collective: Any = None,
+    language_model_only: bool = False,
+    weight_quant: str = "none",
+    weight_quant_group_size: int = 128,
+    weight_quant_lm_head: bool = False,
 ) -> tuple[tensorplay.nn.Module, WeightLoadReport]:
     """Load any verified ``manifest.json`` package or standard HF checkpoint via ``ManifestModel``."""
 
@@ -51,6 +55,10 @@ def load_native_model(
                 tp_size=tp_size,
                 tp_rank=tp_rank,
                 collective=collective,
+                load_multimodal=not language_model_only,
+                weight_quant=weight_quant,
+                weight_quant_group_size=weight_quant_group_size,
+                weight_quant_lm_head=weight_quant_lm_head,
             )
         except ManifestError as exc:
             raise NativeModelError(str(exc)) from exc
@@ -71,6 +79,10 @@ def load_native_model(
                 tp_size=tp_size,
                 tp_rank=tp_rank,
                 collective=collective,
+                load_multimodal=not language_model_only,
+                weight_quant=weight_quant,
+                weight_quant_group_size=weight_quant_group_size,
+                weight_quant_lm_head=weight_quant_lm_head,
                 _already_verified=True,
             )
         except ManifestError as exc:

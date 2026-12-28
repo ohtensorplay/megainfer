@@ -300,3 +300,168 @@ def test_manifest_int4_cuda_triton_and_marlin_moe_parity(tmp_path: Path) -> None
     r_logits = _run_prefill(r_model, [1, 3, 5, 7], device="cuda", dtype=tensorplay.bfloat16)
     max_diff = float((q_logits.float() - r_logits.float()).abs().max().item())
     assert max_diff < 5e-2, f"CUDA Marlin MoE + Triton INT4 logit mismatch: {max_diff}"
+
+
+def _write_hybrid_gdn_bf16_checkpoint(
+    ckpt_dir: Path,
+    *,
+    hidden: int = 128,
+    inter: int = 128,
+) -> Path:
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    vocab = 64
+    num_heads, num_kv_heads, head_dim = 4, 2, 32
+    lin_k_heads, lin_v_heads, lin_k_dim, lin_v_dim = 2, 4, 32, 32
+    k_w = lin_k_heads * lin_k_dim
+    v_w = lin_v_heads * lin_v_dim
+    conv_w = 2 * k_w + v_w
+    cfg = {
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "vocab_size": vocab,
+            "hidden_size": hidden,
+            "intermediate_size": inter,
+            "num_hidden_layers": 2,
+            "num_attention_heads": num_heads,
+            "num_key_value_heads": num_kv_heads,
+            "head_dim": head_dim,
+            "attn_output_gate": True,
+            "max_position_embeddings": 128,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1_000_000.0,
+            "partial_rotary_factor": 0.25,
+            "tie_word_embeddings": False,
+            "eos_token_id": vocab - 1,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_key_heads": lin_k_heads,
+            "linear_num_value_heads": lin_v_heads,
+            "linear_key_head_dim": lin_k_dim,
+            "linear_value_head_dim": lin_v_dim,
+            "linear_conv_kernel_dim": 4,
+        },
+    }
+    (ckpt_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    tensorplay.manual_seed(42)
+    dtype = tensorplay.bfloat16
+    s = 0.05
+    w: dict[str, tensorplay.Tensor] = {
+        "model.language_model.embed_tokens.weight": (tensorplay.randn((vocab, hidden)) * s).to(dtype),
+        "model.language_model.norm.weight": tensorplay.zeros((hidden,), dtype=dtype),
+        "lm_head.weight": (tensorplay.randn((vocab, hidden)) * s).to(dtype),
+    }
+    for i, ltype in enumerate(("linear_attention", "full_attention")):
+        hp = f"model.language_model.layers.{i}"
+        w[f"{hp}.input_layernorm.weight"] = tensorplay.zeros((hidden,), dtype=dtype)
+        w[f"{hp}.post_attention_layernorm.weight"] = tensorplay.zeros((hidden,), dtype=dtype)
+        if ltype == "linear_attention":
+            w[f"{hp}.linear_attn.in_proj_qkv.weight"] = (tensorplay.randn((conv_w, hidden)) * s).to(dtype)
+            w[f"{hp}.linear_attn.in_proj_z.weight"] = (tensorplay.randn((v_w, hidden)) * s).to(dtype)
+            w[f"{hp}.linear_attn.in_proj_b.weight"] = (tensorplay.randn((lin_v_heads, hidden)) * s).to(dtype)
+            w[f"{hp}.linear_attn.in_proj_a.weight"] = (tensorplay.randn((lin_v_heads, hidden)) * s).to(dtype)
+            w[f"{hp}.linear_attn.conv1d.weight"] = (tensorplay.randn((conv_w, 1, 4)) * s).to(dtype)
+            w[f"{hp}.linear_attn.A_log"] = tensorplay.randn((lin_v_heads,), dtype=tensorplay.float32) * 0.1 - 1.0
+            w[f"{hp}.linear_attn.dt_bias"] = tensorplay.randn((lin_v_heads,), dtype=tensorplay.float32) * 0.1
+            w[f"{hp}.linear_attn.norm.weight"] = tensorplay.ones((lin_v_dim,), dtype=tensorplay.float32)
+            w[f"{hp}.linear_attn.out_proj.weight"] = (tensorplay.randn((hidden, v_w)) * s).to(dtype)
+        else:
+            w[f"{hp}.self_attn.q_proj.weight"] = (tensorplay.randn((2 * num_heads * head_dim, hidden)) * s).to(dtype)
+            w[f"{hp}.self_attn.k_proj.weight"] = (tensorplay.randn((num_kv_heads * head_dim, hidden)) * s).to(dtype)
+            w[f"{hp}.self_attn.v_proj.weight"] = (tensorplay.randn((num_kv_heads * head_dim, hidden)) * s).to(dtype)
+            w[f"{hp}.self_attn.o_proj.weight"] = (tensorplay.randn((hidden, num_heads * head_dim)) * s).to(dtype)
+            w[f"{hp}.self_attn.q_norm.weight"] = tensorplay.zeros((head_dim,), dtype=dtype)
+            w[f"{hp}.self_attn.k_norm.weight"] = tensorplay.zeros((head_dim,), dtype=dtype)
+        w[f"{hp}.mlp.gate_proj.weight"] = (tensorplay.randn((inter, hidden)) * s).to(dtype)
+        w[f"{hp}.mlp.up_proj.weight"] = (tensorplay.randn((inter, hidden)) * s).to(dtype)
+        w[f"{hp}.mlp.down_proj.weight"] = (tensorplay.randn((hidden, inter)) * s).to(dtype)
+
+    tensorplay.save(w, ckpt_dir / "model.safetensors")
+
+    from tokenizers import Tokenizer, models
+
+    vocab_map = {f"tok{i}": i for i in range(vocab)}
+    tok = Tokenizer(models.WordLevel(vocab=vocab_map, unk_token="tok0"))
+    tok.save(str(ckpt_dir / "tokenizer.json"))
+    (ckpt_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "eos_token": f"tok{vocab - 1}",
+                "pad_token": None,
+                "chat_template": "{% for m in messages %}{{ m['content'] }}{% endfor %}",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return ckpt_dir
+
+
+@pytest.mark.parametrize(
+    ("device", "use_triton"),
+    [
+        ("cpu", False),
+        pytest.param(
+            "cuda",
+            True,
+            marks=pytest.mark.skipif(
+                not tensorplay.cuda.is_available(), reason="CUDA required"
+            ),
+        ),
+    ],
+)
+def test_manifest_hybrid_gdn_online_w4a16_engine(
+    tmp_path: Path, device: str, use_triton: bool
+) -> None:
+    ckpt = _write_hybrid_gdn_bf16_checkpoint(tmp_path / f"qwen35_{device}")
+    engine = Engine(
+        EngineConfig(
+            model_path=ckpt,
+            device=device,
+            dtype="bfloat16",
+            use_triton=use_triton,
+            enable_cuda_graph=use_triton,
+            cuda_graph_batch_sizes=(1, 2),
+            weight_quant="w4a16",
+            weight_quant_group_size=32,
+            language_model_only=True,
+            max_model_len=32,
+            max_cache_tokens=32,
+            max_num_sequences=2,
+            max_num_batched_tokens=16,
+            prefill_chunk_size=8,
+            mixed_prefill_chunk_size=8,
+            page_size=4,
+            min_runtime_memory_bytes=1024,
+        )
+    )
+    try:
+        model = engine.model
+        assert isinstance(model, ManifestModel)
+        # GDN + FullAttn (with output gate) + MLP projections are quantized to INT4 with 0-byte dense placeholders.
+        for target in (
+            "layers.0.linear_attn.in_proj_qkvz.weight",
+            "layers.0.linear_attn.out_proj.weight",
+            "layers.0.mlp.gate_up.weight",
+            "layers.0.mlp.down_proj.weight",
+            "layers.1.self_attn.q_gate_proj.weight",
+            "layers.1.self_attn.kv.weight",
+            "layers.1.self_attn.o_proj.weight",
+            "layers.1.mlp.gate_up.weight",
+            "layers.1.mlp.down_proj.weight",
+        ):
+            assert model._int4_linear_for(target) is not None, f"missing INT4 for {target}"
+            assert model._weight_map[target].numel() == 0, f"dense placeholder not freed for {target}"
+        # Embeddings, LM head, and tiny GDN BA projections remain full precision.
+        assert model._int4_linear_for("layers.0.linear_attn.in_proj_ba.weight") is None
+        assert model._weight_map["layers.0.linear_attn.in_proj_ba.weight"].numel() > 0
+        assert model._weight_map["embed_tokens.weight"].numel() > 0
+        assert model._weight_map["lm_head.weight"].numel() > 0
+
+        req = engine.add_request(
+            [1, 2, 3, 4], max_new_tokens=4, sampling=SamplingParams(temperature=0.0)
+        )
+        (res,) = engine.run_until_complete((req,))
+        assert len(res.token_ids) == 4
+    finally:
+        engine.close()

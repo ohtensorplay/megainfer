@@ -54,6 +54,18 @@ struct Args {
     /// Weight dtype.
     #[arg(long, default_value = "bfloat16")]
     dtype: String,
+    /// Streaming weight quantization on load (none / w4a16).
+    #[arg(long, value_parser = ["none", "w4a16"], default_value = "none")]
+    weight_quant: String,
+    /// Group size for streaming W4A16 weight quantization.
+    #[arg(long, default_value_t = 128)]
+    weight_quant_group_size: usize,
+    /// Also quantize lm_head.weight when --weight-quant w4a16 is set.
+    #[arg(long)]
+    weight_quant_lm_head: bool,
+    /// Skip multimodal vision/audio towers when loading text-only chat models.
+    #[arg(long)]
+    language_model_only: bool,
     /// Target TensorPlay device (cuda, cpu, rocm, mps, vulkan, musa, corex, gcu, npu).
     #[arg(long, default_value = "cuda")]
     device: String,
@@ -248,6 +260,10 @@ async fn main() -> anyhow::Result<()> {
         prefill_chunk_size: args.prefill_chunk_size.unwrap_or(prefill_budget),
         mixed_prefill_chunk_size: args.mixed_prefill_chunk_size,
         kv_cache_dtype: args.kv_cache_dtype,
+        weight_quant: args.weight_quant,
+        weight_quant_group_size: args.weight_quant_group_size,
+        weight_quant_lm_head: args.weight_quant_lm_head,
+        language_model_only: args.language_model_only,
         kv_host_cache_bytes: args.kv_host_cache_bytes,
         kv_disk_cache_dir: args.kv_disk_cache_dir,
         kv_disk_cache_bytes: args.kv_disk_cache_bytes,

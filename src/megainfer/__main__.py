@@ -77,6 +77,15 @@ def main() -> None:
     parser.add_argument("--native-fp8-attn", action="store_true")
     parser.add_argument("--nvfp4-global-scale", type=float, default=1.0)
     parser.add_argument("--int4-use-rht", action="store_true")
+    parser.add_argument(
+        "--weight-quant",
+        choices=("none", "w4a16"),
+        default="none",
+        help="streaming weight quantization mode on load (w4a16 packs BF16 layers to INT4)",
+    )
+    parser.add_argument("--weight-quant-group-size", type=int, default=128)
+    parser.add_argument("--weight-quant-lm-head", action="store_true")
+    parser.add_argument("--language-model-only", action="store_true")
     parser.add_argument("--kv-host-cache-bytes", type=int, default=0)
     parser.add_argument("--kv-disk-cache-dir", default=None)
     parser.add_argument("--kv-disk-cache-bytes", type=int, default=0)
@@ -164,6 +173,10 @@ def main() -> None:
             native_fp8_attn=args.native_fp8_attn,
             nvfp4_global_scale=args.nvfp4_global_scale,
             int4_use_rht=args.int4_use_rht,
+            weight_quant=args.weight_quant,
+            weight_quant_group_size=args.weight_quant_group_size,
+            weight_quant_lm_head=args.weight_quant_lm_head,
+            language_model_only=args.language_model_only,
             kv_host_cache_bytes=args.kv_host_cache_bytes,
             kv_disk_cache_dir=args.kv_disk_cache_dir,
             kv_disk_cache_bytes=args.kv_disk_cache_bytes,

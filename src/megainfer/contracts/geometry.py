@@ -21,6 +21,10 @@ from pathlib import Path
 from typing import Any
 
 _GEMMA_FAMILY_TYPES = frozenset({"gemma", "gemma2", "gemma3", "gemma3_text"})
+_QWEN35_FAMILY_TYPES = frozenset(
+    {"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_next"}
+)
+_OFFSET_RMS_NORM_TYPES = _GEMMA_FAMILY_TYPES | _QWEN35_FAMILY_TYPES
 _GELU_ACTS = frozenset({"gelu", "gelu_pytorch_tanh", "gelu_new", "gelu_fast"})
 _ARCHITECTURE_TO_MODEL_TYPE: dict[str, str] = {
     "MiniCPMForCausalLM": "minicpm",
@@ -117,7 +121,7 @@ def normalize_quantized_shapes(
 
 
 def read_safetensors_shapes(model_path: str | Path) -> dict[str, tuple[int, ...]]:
-    """Read ``{tensor_name: shape}`` directly from ``.safetensors`` headers (0 payload I/O)."""
+    """Read ``{tensor_name: shape}`` directly from ``.safetensors`` or ``.mega`` headers (0 payload I/O)."""
 
     root = Path(model_path)
     if not root.is_dir():
@@ -166,6 +170,48 @@ def read_safetensors_shapes(model_path: str | Path) -> dict[str, tuple[int, ...]
             shape = meta.get("shape")
             if isinstance(shape, list):
                 shapes[str(key)] = tuple(int(d) for d in shape)
+    if shapes:
+        return shapes
+
+    # Native MEGA (.mega / *.mega.index.json) header fallback (zero payload I/O).
+    mega_shards: list[Path] = []
+    mega_indices = sorted(root.glob("*.mega.index.json"))
+    if mega_indices:
+        try:
+            mega_index = json.loads(mega_indices[0].read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            mega_index = None
+        if isinstance(mega_index, dict) and isinstance(mega_index.get("weight_map"), dict):
+            seen_m: set[str] = set()
+            for fname in mega_index["weight_map"].values():
+                if isinstance(fname, str) and fname not in seen_m:
+                    seen_m.add(fname)
+                    cand = root / fname
+                    if cand.is_file():
+                        mega_shards.append(cand)
+    if not mega_shards:
+        mega_shards = sorted(
+            p
+            for p in root.glob("*.mega")
+            if p.name != "mtp.mega" and not p.name.startswith("adapter_")
+        )
+    if not mega_shards:
+        return {}
+    try:
+        from tensorplay.serialization import inspect_checkpoint
+    except ImportError:
+        return {}
+    for shard in mega_shards:
+        try:
+            desc = inspect_checkpoint(shard)
+        except Exception:
+            continue
+        tensors = desc.get("tensors") if isinstance(desc, dict) else None
+        if not isinstance(tensors, dict):
+            continue
+        for key, meta in tensors.items():
+            if isinstance(meta, dict) and isinstance(meta.get("shape"), (list, tuple)):
+                shapes[str(key)] = tuple(int(d) for d in meta["shape"])
     return shapes
 
 
@@ -612,15 +658,19 @@ class CausalLMGeometry:
                 if lin_k_dim <= 0 and lin_k_heads > 0:
                     lin_k_dim = k_width // lin_k_heads
 
-        # Qwen3.5 / Qwen3-Next attention output gate (q_proj outputs 2 * H * D)
+        # Qwen3.5 / Qwen3-Next / MiniCPM5-MoE attention output gate (q_proj outputs 2 * H * D)
         attn_output_gate = self.attn_output_gate
-        q_proj_key = f"{attn_hp}.self_attn.q_proj.weight"
-        if (
-            q_proj_key in shapes
-            and len(shapes[q_proj_key]) == 2
-            and int(shapes[q_proj_key][0]) == 2 * self.num_attention_heads * self.head_dim
+        for q_key in (
+            f"{attn_hp}.self_attn.q_proj.weight",
+            f"{attn_hp}.self_attn.q_gate_proj.weight",
         ):
-            attn_output_gate = True
+            if (
+                q_key in shapes
+                and len(shapes[q_key]) == 2
+                and int(shapes[q_key][0]) == 2 * self.num_attention_heads * self.head_dim
+            ):
+                attn_output_gate = True
+                break
 
         # GPT-OSS attention sinks & router/expert biases
         attention_sinks = self.attention_sinks or (
@@ -1152,7 +1202,14 @@ class CausalLMGeometry:
                 else int(payload.get("intermediate_size") or moe_inter)
             )
             sparse_step = positive_int(payload, "decoder_sparse_step", default=1)
-            mlp_only = tuple(int(i) for i in payload.get("mlp_only_layers", ()))
+            mlp_only_raw = payload.get("mlp_only_layers", ())
+            if not mlp_only_raw and isinstance(payload.get("mlp_layer_types"), list):
+                mlp_only_raw = [
+                    idx
+                    for idx, kind in enumerate(payload["mlp_layer_types"])
+                    if str(kind).lower() == "dense"
+                ]
+            mlp_only = tuple(int(i) for i in mlp_only_raw)
             expert_naming = (
                 "block_sparse_moe"
                 if (model_type == "mixtral" or "num_local_experts" in payload)
@@ -1170,9 +1227,18 @@ class CausalLMGeometry:
             mlp_only = ()
             expert_naming = "mlp"
 
-        first_k_dense = int(payload.get("first_k_dense_replace") or 0)
-        moe_scoring = str(payload.get("scoring_func") or "softmax").lower()
-        moe_score_bias = bool(payload.get("moe_use_score_bias", False))
+        first_k_dense = int(
+            payload.get(
+                "first_k_dense_replace",
+                1 if model_type == "minicpm5_moe" and not mlp_only else 0,
+            )
+            or 0
+        )
+        default_moe_scoring = "sigmoid" if model_type == "minicpm5_moe" else "softmax"
+        moe_scoring = str(payload.get("scoring_func") or default_moe_scoring).lower()
+        moe_score_bias = bool(
+            payload.get("moe_use_score_bias", model_type == "minicpm5_moe")
+        )
         shared_inter = int(payload.get("shared_expert_intermediate_size") or 0)
         if shared_inter <= 0:
             n_shared = int(payload.get("n_shared_experts") or 0)
@@ -1198,7 +1264,9 @@ class CausalLMGeometry:
             else bool(payload.get("tie_word_embeddings", False))
         )
         default_theta = (
-            1_000_000.0 if model_type in _DEFAULT_1M_ROPE_TYPES else 10_000.0
+            5_000_000.0
+            if model_type == "minicpm5_moe"
+            else (1_000_000.0 if model_type in _DEFAULT_1M_ROPE_TYPES else 10_000.0)
         )
         rope_param_theta = _extract_rope_theta(payload)
         rope_theta = float(
@@ -1210,7 +1278,8 @@ class CausalLMGeometry:
         qk_norm = bool(
             payload.get(
                 "qk_norm",
-                model_type in {"qwen3", "qwen3_moe", "gemma3", "gemma3_text"},
+                model_type in {"qwen3", "qwen3_moe", "gemma3", "gemma3_text"}
+                or model_type in _QWEN35_FAMILY_TYPES,
             )
         )
         hidden_act = str(
@@ -1231,7 +1300,7 @@ class CausalLMGeometry:
             payload.get("norm_bias", norm_type == "layer_norm")
         )
         offset_rms_norm = bool(
-            payload.get("offset_rms_norm", model_type in _GEMMA_FAMILY_TYPES)
+            payload.get("offset_rms_norm", model_type in _OFFSET_RMS_NORM_TYPES)
         )
         post_norm_sandwich = bool(
             payload.get(
@@ -1296,7 +1365,16 @@ class CausalLMGeometry:
             o_proj_bias=o_proj_bias,
             qk_norm=qk_norm,
             qk_l2_norm=qk_l2_norm,
-            attn_output_gate=bool(payload.get("attn_output_gate", False)),
+            attn_output_gate=bool(
+                payload.get(
+                    "attn_output_gate",
+                    payload.get(
+                        "use_gated_attention",
+                        model_type == "minicpm5_moe"
+                        or model_type in _QWEN35_FAMILY_TYPES,
+                    ),
+                )
+            ),
             attention_sinks=bool(
                 payload.get("attention_sinks", model_type == "gpt_oss")
             ),
@@ -1374,7 +1452,11 @@ class CausalLMGeometry:
             experts_per_token=experts_per_token,
             moe_intermediate_size=moe_inter,
             norm_topk_prob=bool(
-                payload.get("norm_topk_prob", int(payload.get("hc_count") or 1) > 1)
+                payload.get(
+                    "norm_topk_prob",
+                    int(payload.get("hc_count") or 1) > 1
+                    or model_type == "minicpm5_moe",
+                )
             ),
             moe_scoring_func=moe_scoring,
             moe_use_score_bias=moe_score_bias,
@@ -1495,6 +1577,19 @@ class CausalLMGeometry:
             payload["norm_bias"] = self.norm_bias
         if self.offset_rms_norm:
             payload["offset_rms_norm"] = True
+        if self.attn_output_gate:
+            payload["attn_output_gate"] = True
+        if self.partial_rotary_factor != 1.0:
+            payload["partial_rotary_factor"] = self.partial_rotary_factor
+        if self.layer_types:
+            payload["layer_types"] = list(self.layer_types)
+        if self.linear_num_value_heads > 0:
+            payload["linear_num_key_heads"] = self.linear_num_key_heads
+            payload["linear_num_value_heads"] = self.linear_num_value_heads
+            payload["linear_key_head_dim"] = self.linear_key_head_dim
+            payload["linear_value_head_dim"] = self.linear_value_head_dim
+            payload["linear_conv_kernel_dim"] = self.linear_conv_kernel_dim
+            payload["output_gate_type"] = self.gdn_output_gate_type
         if self.post_norm_sandwich:
             payload["post_norm_sandwich"] = True
         if not self.mlp_gated:

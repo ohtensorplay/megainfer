@@ -3,6 +3,7 @@
 from megainfer.loading.lora import LoadedLoRAAdapter, load_lora_adapter
 from megainfer.loading.safetensors import (
     KV_SCALE_SUFFIXES,
+    MegaTensorsSource,
     SafetensorsSource,
     TensorInfo,
     TensorSource,
@@ -13,6 +14,7 @@ from megainfer.loading.safetensors import (
 __all__ = [
     "KV_SCALE_SUFFIXES",
     "LoadedLoRAAdapter",
+    "MegaTensorsSource",
     "SafetensorsSource",
     "TensorInfo",
     "TensorSource",

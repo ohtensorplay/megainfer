@@ -66,6 +66,68 @@ class _Int4MoEWeights:
     in_features: int
 
 
+def _is_online_int4_eligible(
+    decl: Any,
+    *,
+    group_size: int,
+    include_lm_head: bool,
+) -> bool:
+    if decl.transform not in {"identity", "concat_dim0"}:
+        return False
+    if len(decl.shape) != 2:
+        return False
+    in_features = int(decl.shape[1])
+    if in_features < group_size or (in_features % group_size) != 0 or (in_features % 8) != 0:
+        return False
+    name = str(decl.name)
+    if name == "lm_head.weight":
+        return include_lm_head
+    if not name.startswith("layers."):
+        return False
+    excluded_suffixes = (
+        ".in_proj_ba.weight",
+        ".conv1d.weight",
+        ".router.weight",
+        ".gate.weight",
+        ".norm.weight",
+        "layernorm.weight",
+    )
+    if name.endswith(excluded_suffixes) or ".shared_expert_gate." in name:
+        return False
+    return True
+
+
+def _quantize_dense_to_compressed_int4(
+    weight: tensorplay.Tensor,
+    *,
+    group_size: int,
+    device: tensorplay.device,
+    scale_dtype: tensorplay.dtype,
+) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
+    """Symmetric group-wise W4A16 quantization into compressed-tensors int32 layout."""
+
+    with tensorplay.no_grad():
+        w = weight.detach().to(device=device, dtype=tensorplay.float32).contiguous()
+        if w.dim() != 2:
+            raise ManifestError(f"online INT4 requires 2-D weight, got shape {tuple(w.shape)}")
+        n, k = int(w.shape[0]), int(w.shape[1])
+        if k % group_size != 0 or k % 8 != 0:
+            raise ManifestError(
+                f"online INT4 weight width {k} must be divisible by group_size={group_size} and 8"
+            )
+        groups = k // group_size
+        wg = w.reshape(n, groups, group_size)
+        max_abs = wg.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+        scale_f32 = max_abs / 7.0
+        q_signed = tensorplay.round(wg / scale_f32).clamp(-7, 7)
+        codes = (q_signed + 8).to(tensorplay.int32).reshape(n, k // 8, 8)
+        packed = tensorplay.zeros((n, k // 8), dtype=tensorplay.int32, device=device)
+        for shift_idx in range(8):
+            packed = packed | (codes[:, :, shift_idx] << (4 * shift_idx))
+        scale = scale_f32.squeeze(-1).to(dtype=scale_dtype).contiguous()
+        return packed.contiguous(), scale
+
+
 @dataclass(slots=True)
 class _FP8MoEWeights:
     """Resident native FP8 E4M3 block-128x128 MoE expert stack (optionally EP-sharded)."""
@@ -1064,6 +1126,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         collective: CollectiveGroup | None = None,
         int4_targets: frozenset[str] = frozenset(),
         fp8_moe_targets: frozenset[str] = frozenset(),
+        online_int4_targets: frozenset[str] = frozenset(),
+        online_int4_group_size: int = 128,
     ) -> None:
         super().__init__()
         if tp_size <= 0 or not (0 <= tp_rank < tp_size):
@@ -1139,6 +1203,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         self._weight_map: dict[str, nn.Parameter] = {}
         self._weight_params = nn.ParameterDict()
         self._int4_linears = nn.ModuleDict()
+        self._online_int4_targets: frozenset[str] = frozenset(online_int4_targets)
+        self._online_int4_group_size: int = int(online_int4_group_size)
         self._int4_moe_weights: dict[str, _Int4MoEWeights] = {}
         self._fp8_moe_weights: dict[str, _FP8MoEWeights] = {}
         self._ple_tables: dict[int, _CPUPLEShardedTable] = {
@@ -1297,6 +1363,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         tp_rank: int = 0,
         collective: CollectiveGroup | None = None,
         load_multimodal: bool = True,
+        weight_quant: str = "none",
+        weight_quant_group_size: int = 128,
+        weight_quant_lm_head: bool = False,
     ) -> tuple[ManifestModel, WeightLoadReport]:
         root = Path(model_path)
         pkg_root = root if root.is_dir() else root.parent
@@ -1314,6 +1383,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             tp_rank=tp_rank,
             collective=collective,
             load_multimodal=load_multimodal,
+            weight_quant=weight_quant,
+            weight_quant_group_size=weight_quant_group_size,
+            weight_quant_lm_head=weight_quant_lm_head,
             _already_verified=True,
         )
 
@@ -1333,6 +1405,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         tp_rank: int = 0,
         collective: CollectiveGroup | None = None,
         load_multimodal: bool = True,
+        weight_quant: str = "none",
+        weight_quant_group_size: int = 128,
+        weight_quant_lm_head: bool = False,
         _already_verified: bool = False,
     ) -> tuple[ManifestModel, WeightLoadReport]:
         pkg_root = Path(package_root)
@@ -1342,11 +1417,21 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             manifest, _report = verify_manifest(
                 manifest, pkg_root, check_weights=True
             )
+        if weight_quant not in {"none", "w4a16"}:
+            raise ManifestError(
+                f"unsupported weight_quant {weight_quant!r}; expected 'none' or 'w4a16'"
+            )
+        if weight_quant_group_size <= 0 or (weight_quant_group_size % 8) != 0:
+            raise ManifestError(
+                f"weight_quant_group_size must be a positive multiple of 8, got {weight_quant_group_size}"
+            )
         from megainfer.contracts.geometry import read_safetensors_shapes
 
         raw_shapes = read_safetensors_shapes(pkg_root)
         int4_targets: set[str] = set()
+        online_int4_targets: set[str] = set()
         fp8_moe_targets: set[str] = set()
+        online_int4_enabled = weight_quant == "w4a16"
         if raw_shapes:
             for decl in manifest.weights:
                 if decl.transform == "alias" or not decl.sources:
@@ -1369,6 +1454,13 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     and all(f"{src}_scale_inv" in raw_shapes for src in decl.sources)
                 ):
                     fp8_moe_targets.add(decl.name)
+                elif online_int4_enabled and _is_online_int4_eligible(
+                    decl,
+                    group_size=weight_quant_group_size,
+                    include_lm_head=weight_quant_lm_head,
+                ):
+                    int4_targets.add(decl.name)
+                    online_int4_targets.add(decl.name)
         model = cls(
             manifest,
             package_root=pkg_root,
@@ -1381,6 +1473,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             collective=collective,
             int4_targets=frozenset(int4_targets),
             fp8_moe_targets=frozenset(fp8_moe_targets),
+            online_int4_targets=frozenset(online_int4_targets),
+            online_int4_group_size=weight_quant_group_size,
         )
         load_report = model.load_weights(pkg_root)
         if load_multimodal:
@@ -2149,6 +2243,19 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         _apply_tensor(name, deq)
                 else:
                     pending_fp8[name] = tensor.detach().clone()
+                return
+            int4_entry = int4_source_map.get(name)
+            if (
+                int4_entry is not None
+                and int4_entry[0].name in self._online_int4_targets
+            ):
+                packed_i32, scale = _quantize_dense_to_compressed_int4(
+                    tensor,
+                    group_size=self._online_int4_group_size,
+                    device=self.device,
+                    scale_dtype=self.dtype,
+                )
+                _apply_int4_pair(name, packed_i32, scale)
                 return
             _apply_tensor(name, tensor)
 
@@ -4224,6 +4331,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         elif call.op == "gated_delta_net":
             if len(bound_weights) == 7:
                 qkvz_w, ba_w, conv_w, a_log, dt_bias, gdn_norm_w, out_w = bound_weights
+                qkvz_int4 = self._int4_linear_for(call.weights[0])
+                out_int4 = self._int4_linear_for(call.weights[6])
                 gdn_li = int(attrs.get("layer_index", 0))
                 n_kh = _tp_div(int(attrs["num_key_heads"]), self.tp_size, "num_key_heads")
                 n_vh = _tp_div(
@@ -4243,11 +4352,24 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 needs_tp_reduce = self.tp_size > 1
                 reduce_fn = self._all_reduce
                 gdn_pack_key = f"{call.weights[0]}|{call.weights[1]}"
-                qkvz_rows = int(qkvz_w.shape[0])
-                w_qkvz_ba = self._gdn_packed_weights.get(gdn_pack_key)
-                if w_qkvz_ba is None and qkvz_w.dtype == ba_w.dtype:
-                    w_qkvz_ba = tensorplay.cat((qkvz_w, ba_w), dim=0).contiguous()
-                    self._gdn_packed_weights[gdn_pack_key] = w_qkvz_ba
+                qkvz_rows = (
+                    qkvz_int4.out_features
+                    if qkvz_int4 is not None
+                    else (int(qkvz_w.shape[0]) if qkvz_w.dim() >= 1 else 0)
+                )
+                w_qkvz_ba = None
+                if (
+                    qkvz_int4 is None
+                    and qkvz_w.dim() == 2
+                    and ba_w.dim() == 2
+                    and qkvz_w.numel() > 0
+                    and ba_w.numel() > 0
+                    and qkvz_w.dtype == ba_w.dtype
+                ):
+                    w_qkvz_ba = self._gdn_packed_weights.get(gdn_pack_key)
+                    if w_qkvz_ba is None:
+                        w_qkvz_ba = tensorplay.cat((qkvz_w, ba_w), dim=0).contiguous()
+                        self._gdn_packed_weights[gdn_pack_key] = w_qkvz_ba
 
                 def _delta_step_portable(
                     q: tensorplay.Tensor,
@@ -4301,6 +4423,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     x: tensorplay.Tensor,
                     _li=gdn_li,
                     _qkvz=qkvz_w,
+                    _qkvz_i4=qkvz_int4,
                     _ba=ba_w,
                     _qkvz_ba=w_qkvz_ba,
                     _qr=qkvz_rows,
@@ -4309,6 +4432,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     _db=dt_bias,
                     _nw=gdn_norm_w,
                     _ow=out_w,
+                    _out_i4=out_int4,
                     _cwid=conv_width,
                     _vwid=v_width,
                     _nkh=n_kh,
@@ -4323,7 +4447,10 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     state_indices = batch.gdn_state_indices
                     if state_indices is None or not hasattr(cache, "gdn"):
                         raise ManifestError("GDN layer requires HybridCache with gdn_state_indices")
-                    if _qkvz_ba is not None:
+                    if _qkvz_i4 is not None:
+                        qkvz = _qkvz_i4(x)
+                        ba = F.linear(x, _ba)
+                    elif _qkvz_ba is not None:
                         qkvz_ba = F.linear(x, _qkvz_ba)
                         qkvz, ba = qkvz_ba.split((_qr, int(_qkvz_ba.shape[0]) - _qr), dim=-1)
                     else:
@@ -4458,7 +4585,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         gated = (nf * z_act).to(x.dtype).reshape(
                             int(x.shape[0]), _vwid
                         )
-                    out = F.linear(gated, _ow)
+                    out = _out_i4(gated) if _out_i4 is not None else F.linear(gated, _ow)
                     if needs_tp_reduce:
                         reduce_fn(out)
                     return out
