@@ -1,0 +1,102 @@
+name: Build & Publish Engine Bundle
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-bundle-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bundle-linux-x86_64:
+    name: Build MegaInfer bundle (linux-x86_64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout megainfer
+        uses: actions/checkout@v4
+        with:
+          path: megaInfer
+
+      - name: Checkout tensorplay-observability
+        uses: actions/checkout@v4
+        with:
+          repository: ohtensorplay/tensorplay-observability
+          path: tensorplay-observability
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: megaInfer/rust
+
+      - name: Build release megainfer-server
+        run: |
+          cargo build --release --manifest-path megaInfer/rust/Cargo.toml --locked -p megainfer-server
+
+      - name: Package megainfer-bundle-linux-x86_64.tar.gz
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            RELEASE_TAG="edge"
+          fi
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILT_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          STAGE="$(mktemp -d)"
+          mkdir -p "${STAGE}/megaInfer" "${STAGE}/tensorplay-observability" "${STAGE}/bin"
+          cp -a megaInfer/src "${STAGE}/megaInfer/src"
+          cp -a tensorplay-observability/src "${STAGE}/tensorplay-observability/src"
+          find "${STAGE}" -name '__pycache__' -type d -exec rm -rf {} +
+          find "${STAGE}" -name '*.pyc' -delete
+          install -m 0755 megaInfer/rust/target/release/megainfer-server "${STAGE}/bin/megainfer-server"
+
+          cat > "${STAGE}/manifest.json" <<EOF
+          {
+            "repo": "${GITHUB_REPOSITORY}",
+            "tag": "${RELEASE_TAG}",
+            "ref": "${GITHUB_REF}",
+            "commit_sha": "${GITHUB_SHA}",
+            "short_sha": "${SHORT_SHA}",
+            "built_at": "${BUILT_AT}",
+            "arch": "linux-x86_64"
+          }
+          EOF
+
+          mkdir -p dist
+          cp "${STAGE}/manifest.json" dist/manifest.json
+          tar -czf dist/megainfer-bundle-linux-x86_64.tar.gz -C "${STAGE}" \
+            megaInfer/src tensorplay-observability/src bin/megainfer-server manifest.json
+          (cd dist && sha256sum megainfer-bundle-linux-x86_64.tar.gz > megainfer-bundle-linux-x86_64.tar.gz.sha256)
+          ls -lh dist/
+          cat dist/megainfer-bundle-linux-x86_64.tar.gz.sha256
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "${GITHUB_ENV}"
+          echo "SHORT_SHA=${SHORT_SHA}" >> "${GITHUB_ENV}"
+          echo "BUILT_AT=${BUILT_AT}" >> "${GITHUB_ENV}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG == 'edge' && format('MegaInfer Edge ({0})', env.SHORT_SHA) || format('MegaInfer {0}', env.RELEASE_TAG) }}
+          body: |
+            Automated MegaInfer engine runtime bundle (`linux-x86_64`).
+            - **Commit**: `${{ github.sha }}`
+            - **Ref**: `${{ github.ref }}`
+            - **Built at**: `${{ env.BUILT_AT }}`
+          prerelease: ${{ env.RELEASE_TAG == 'edge' }}
+          make_latest: ${{ env.RELEASE_TAG != 'edge' }}
+          files: |
+            dist/megainfer-bundle-linux-x86_64.tar.gz
+            dist/megainfer-bundle-linux-x86_64.tar.gz.sha256
+            dist/manifest.json
