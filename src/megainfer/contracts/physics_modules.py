@@ -128,17 +128,13 @@ class PhysicsAttentionBlock(nn.Module):
             shift1, scale1, shift2, scale2 = tp.chunk(mod, 4, dim=-1)
             h1 = h1 * (1.0 + scale1) + shift1
 
-        x_mid = (
-            self.in_proj_x(h1)
-            .reshape(bsz, n_pts, self.num_heads, self.head_dim)
-            .transpose(1, 2)
-        )
+        x_mid = self.in_proj_x(h1).reshape(bsz, n_pts, self.num_heads, self.head_dim)
         fx_mid = (
             self.in_proj_fx(h1)
             .reshape(bsz, n_pts, self.num_heads, self.head_dim)
             .transpose(1, 2)
         )
-        slice_logits = self.slice_proj(x_mid)  # [B, H, N, M]
+        slice_logits = self.slice_proj(x_mid).transpose(1, 2)  # [B, H, N, M]
 
         attn_out = F.physics_attention(
             fx_mid,
