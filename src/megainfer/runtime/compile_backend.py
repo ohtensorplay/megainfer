@@ -1063,26 +1063,39 @@ class StaxCompileProvider:
             )
 
     @staticmethod
-    def _module_device(module: Any) -> Any:
-        weight = getattr(module, "gate_up_weight", None)
-        if weight is None:
-            weight = getattr(module, "weight", None)
-        if weight is None:
-            weight = getattr(module, "down_proj_weight", None)
-        if weight is None:
-            weight = getattr(module, "down_weight", None)
-        return getattr(weight, "device", None)
+    def _module_reference_tensor(module: Any) -> Any:
+        for attr in ("gate_up_weight", "weight", "down_proj_weight", "down_weight"):
+            tensor = getattr(module, attr, None)
+            if tensor is not None and hasattr(tensor, "device") and hasattr(tensor, "dtype"):
+                return tensor
+        for sub_attr in ("gate_up_proj", "down_proj", "gate_proj", "up_proj"):
+            sub = getattr(module, sub_attr, None)
+            if sub is None:
+                continue
+            tensor = getattr(sub, "weight", None)
+            if tensor is not None and hasattr(tensor, "device") and hasattr(tensor, "dtype"):
+                return tensor
+        for accessor in ("parameters", "buffers"):
+            fn = getattr(module, accessor, None)
+            if callable(fn):
+                for tensor in fn():
+                    if (
+                        tensor is not None
+                        and hasattr(tensor, "device")
+                        and hasattr(tensor, "dtype")
+                    ):
+                        return tensor
+        return None
 
-    @staticmethod
-    def _module_dtype(module: Any) -> Any:
-        weight = getattr(module, "gate_up_weight", None)
-        if weight is None:
-            weight = getattr(module, "weight", None)
-        if weight is None:
-            weight = getattr(module, "down_proj_weight", None)
-        if weight is None:
-            weight = getattr(module, "down_weight", None)
-        return getattr(weight, "dtype", None)
+    @classmethod
+    def _module_device(cls, module: Any) -> Any:
+        tensor = cls._module_reference_tensor(module)
+        return getattr(tensor, "device", None)
+
+    @classmethod
+    def _module_dtype(cls, module: Any) -> Any:
+        tensor = cls._module_reference_tensor(module)
+        return getattr(tensor, "dtype", None)
 
     @staticmethod
     def _install(

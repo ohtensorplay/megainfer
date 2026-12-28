@@ -1000,3 +1000,34 @@ def test_disabled_policy_is_a_noop() -> None:
     )
     assert report.as_dict()["backend"] == "none"
     assert report.attempted == 0
+
+
+def test_module_device_and_dtype_inspect_linear_submodules() -> None:
+    from megainfer.runtime.compile_backend import StaxCompileProvider
+
+    class _LinearMLP(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate_up_proj = nn.Linear(16, 64, bias=False, dtype=tp.bfloat16)
+            self.down_proj = nn.Linear(32, 16, bias=False, dtype=tp.bfloat16)
+
+        @staticmethod
+        def _silu_and_mul(gate_up: tp.Tensor) -> tp.Tensor:
+            gate, up = gate_up.chunk(2, dim=-1)
+            return F.silu(gate) * up
+
+        def forward(self, x: tp.Tensor) -> tp.Tensor:
+            return self.down_proj(self._silu_and_mul(self.gate_up_proj(x)))
+
+    mlp = _LinearMLP()
+    assert StaxCompileProvider._module_device(mlp) == tp.device("cpu")
+    assert StaxCompileProvider._module_dtype(mlp) == tp.bfloat16
+
+    class _NestedParams(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.inner = nn.Linear(8, 8, bias=False, dtype=tp.float16)
+
+    nested = _NestedParams()
+    assert StaxCompileProvider._module_device(nested) == tp.device("cpu")
+    assert StaxCompileProvider._module_dtype(nested) == tp.float16

@@ -270,11 +270,51 @@ class _NF4LinearFn(Function):
         return grad_x, None, None, None, None, None, None, None, None
 
 
+def _is_tracing_or_compiling(*values) -> bool:
+    compiler = getattr(tensorplay, "compiler", None)
+    if compiler is not None and (compiler.is_compiling() or compiler.is_exporting()):
+        return True
+    try:
+        from tensorplay.graph.proxy import Proxy
+    except Exception:
+        return False
+    return any(isinstance(v, Proxy) for v in values)
+
+
+def _dequant_nf4_pure(
+    packed, qscalers, qfactor, mean, codebook,
+    *, block: int, sb: int, double_quant: bool, dtype,
+):
+    """Pure TensorPlay NF4 weight reconstruction safe for graph capture."""
+    n = int(packed.shape[0])
+    k = int(packed.shape[1]) * 2
+    n_blocks = k // block
+    if double_quant:
+        n_sb = n_blocks // sb
+        scales = qscalers.to(tensorplay.float32).reshape(n, n_sb, sb) / qfactor.unsqueeze(-1)
+        absmax = (scales.reshape(n, n_blocks) + mean).clamp(min=1.0e-8)
+    else:
+        absmax = qscalers.to(tensorplay.float32).clamp(min=1.0e-8)
+    p = packed.reshape(n, n_blocks, block // 2)
+    codes = tensorplay.stack(((p >> 4), (p & 15)), dim=-1).reshape(n, k).long()
+    values = tensorplay.take(codebook, codes)
+    dense = (values.reshape(n, n_blocks, block) * absmax.unsqueeze(-1)).reshape(n, k)
+    return dense if dtype is None or dense.dtype == dtype else dense.to(dtype)
+
+
 def nf4_linear(
     x, packed, qscalers, qfactor, mean, codebook,
     *, block: int = 64, sb: int = 16, double_quant: bool = True,
 ):
     """Differentiable ``x @ W.T`` with ``W`` held in packed NF4 form."""
+    if _is_tracing_or_compiling(x, packed):
+        import tensorplay.nn.functional as F
+
+        weight = _dequant_nf4_pure(
+            packed, qscalers, qfactor, mean, codebook,
+            block=block, sb=sb, double_quant=double_quant, dtype=x.dtype,
+        )
+        return F.linear(x, weight)
     return _NF4LinearFn.apply(
         x, packed, qscalers, qfactor, mean, codebook, block, sb, double_quant
     )
@@ -387,6 +427,14 @@ def nf4_linear_scratch(
     *, block: int = 64, sb: int = 16, double_quant: bool = True,
 ):
     """``x @ W.T`` via shared dense scratch + cuBLAS, differentiable."""
+    if _is_tracing_or_compiling(x, packed):
+        import tensorplay.nn.functional as F
+
+        weight = _dequant_nf4_pure(
+            packed, qscalers, qfactor, mean, codebook,
+            block=block, sb=sb, double_quant=double_quant, dtype=x.dtype,
+        )
+        return F.linear(x, weight)
     return _NF4ScratchFn.apply(
         x, packed, qscalers, qfactor, mean, codebook, block, sb, double_quant
     )
