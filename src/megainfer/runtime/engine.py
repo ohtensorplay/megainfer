@@ -441,6 +441,10 @@ class EngineConfig:
     native_fp8_attn: bool = False
     nvfp4_global_scale: float = 1.0
     int4_use_rht: bool = False
+    weight_quant: str = "none"
+    weight_quant_group_size: int = 128
+    weight_quant_lm_head: bool = False
+    language_model_only: bool = False
     kv_host_cache_bytes: int = 0
     kv_vmm: bool = False
     weight_vmm: bool = False
@@ -715,6 +719,14 @@ class EngineConfig:
             raise EngineError("Omni admission coalesce wait must be non-negative")
         if self.video_admission_max_defer_ms < 0:
             raise EngineError("video admission deferral must be non-negative")
+        if self.weight_quant not in {"none", "w4a16"}:
+            raise EngineError(
+                f"weight_quant must be 'none' or 'w4a16', got {self.weight_quant!r}"
+            )
+        if self.weight_quant_group_size <= 0 or (self.weight_quant_group_size % 8) != 0:
+            raise EngineError(
+                "weight_quant_group_size must be a positive multiple of 8"
+            )
         if self.max_cache_tokens is not None:
             if self.max_cache_tokens < self.page_size:
                 raise EngineError("KV cache must contain at least one page")
@@ -1367,6 +1379,10 @@ class Engine:
                 tp_size=config.tensor_parallel,
                 tp_rank=config.tp_rank,
                 collective=self.tp_group,
+                language_model_only=config.language_model_only,
+                weight_quant=config.weight_quant,
+                weight_quant_group_size=config.weight_quant_group_size,
+                weight_quant_lm_head=config.weight_quant_lm_head,
             )
             self.weight_adopted_parameters = adopt_parameters_into_arena(
                 self.model, self.weight_arena

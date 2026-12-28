@@ -49,7 +49,9 @@ def lora_retryable(code: str) -> bool:
     return code in _LORA_RETRYABLE_CODES
 
 
-# Logical target names understood by the native generic-causal-LM model.
+# Logical target names understood by the native generic-causal-LM model,
+# covering dense attention/MLP projections and hybrid linear-attention
+# (GatedDeltaNet / Qwen3.5 / Qwen3.8 / Qwen4) projections.
 # Packed projections (q/k/v and gate/up) are represented by one bank whose
 # Lora-A slices are stacked vertically and whose Lora-B is block diagonal.
 LORA_TARGET_MODULES: tuple[str, ...] = (
@@ -60,6 +62,11 @@ LORA_TARGET_MODULES: tuple[str, ...] = (
     "gate_proj",
     "up_proj",
     "down_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_a",
+    "in_proj_b",
+    "out_proj",
 )
 
 # Mapping from the PEFT / HuggingFace logical module to the native packed
@@ -72,6 +79,11 @@ LORA_PACKED_TARGETS: dict[str, str] = {
     "gate_proj": "gate_up_proj",
     "up_proj": "gate_up_proj",
     "down_proj": "down_proj",
+    "in_proj_qkv": "in_proj_qkv",
+    "in_proj_z": "in_proj_z",
+    "in_proj_a": "in_proj_a",
+    "in_proj_b": "in_proj_b",
+    "out_proj": "out_proj",
 }
 
 # Number of logical LoRA slices per packed native target.
@@ -80,6 +92,11 @@ LORA_TARGET_SLICES: dict[str, int] = {
     "o_proj": 1,
     "gate_up_proj": 2,
     "down_proj": 1,
+    "in_proj_qkv": 1,
+    "in_proj_z": 1,
+    "in_proj_a": 1,
+    "in_proj_b": 1,
+    "out_proj": 1,
 }
 
 _ALLOWED_RANKS = frozenset({1, 2, 4, 8, 16, 32, 64, 128, 256})

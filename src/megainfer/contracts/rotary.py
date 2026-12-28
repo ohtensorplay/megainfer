@@ -201,19 +201,25 @@ class RotaryCache(nn.Module):
             cos = cos * rope_scale
             sin = sin * rope_scale
 
+        self._head_dim = head_dim
+        self._rotary_dim = rotary_dim
+        self._rotary_style = str(getattr(config, "rotary_style", "neox"))
         self.register_buffer("cos", cos.contiguous(), persistent=False)
         self.register_buffer("sin", sin.contiguous(), persistent=False)
         permutation = rope_permutation(
             head_dim,
             rotary_dim,
-            str(getattr(config, "rotary_style", "neox")),
+            self._rotary_style,
         )
         if permutation is None:
             self.register_buffer("permutation", None, persistent=False)
+            self.register_buffer("inv_permutation", None, persistent=False)
         else:
+            perm_dev = permutation.to(device=dev)
+            self.register_buffer("permutation", perm_dev, persistent=False)
             self.register_buffer(
-                "permutation",
-                permutation.to(device=dev),
+                "inv_permutation",
+                tp.argsort(perm_dev),
                 persistent=False,
             )
 
@@ -227,6 +233,21 @@ class RotaryCache(nn.Module):
         shape = (x.shape[0], 1, x.shape[-2], half)
         cos, sin = cos.reshape(shape), sin.reshape(shape)
         if self.permutation is not None:
+            if (
+                self._rotary_style == "neox"
+                and 0 < self._rotary_dim < self._head_dim
+                and int(x.shape[-1]) == self._head_dim
+            ):
+                half_rot = self._rotary_dim // 2
+                cos_r = cos[..., :half_rot]
+                sin_r = sin[..., :half_rot]
+                x_rot = x[..., : self._rotary_dim]
+                first, second = x_rot[..., :half_rot], x_rot[..., half_rot:]
+                rotated = tp.cat(
+                    (first * cos_r - second * sin_r, second * cos_r + first * sin_r),
+                    dim=-1,
+                )
+                return tp.cat((rotated, x[..., self._rotary_dim :]), dim=-1)
             perm = self.permutation
             permuted = x.index_select(-1, perm)
             first, second = permuted[..., :half], permuted[..., half:]
@@ -234,7 +255,11 @@ class RotaryCache(nn.Module):
                 (first * cos - second * sin, second * cos + first * sin),
                 dim=-1,
             )
-            inv = tp.argsort(perm)
+            inv = (
+                self.inv_permutation
+                if self.inv_permutation is not None
+                else tp.argsort(perm)
+            )
             return rotated.index_select(-1, inv)
         first, second = x[..., :half], x[..., half:]
         return tp.cat(

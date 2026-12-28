@@ -20,12 +20,29 @@ from megainfer.contracts.request import (
     FinishReason,
     SamplingParams,
 )
-from megainfer.megainfer_rs import (
-    decode_replica_frame_header as _rust_decode_frame_header,
-)
-from megainfer.megainfer_rs import (
-    encode_replica_frame as _rust_encode_frame,
-)
+try:
+    from megainfer.megainfer_rs import (
+        decode_replica_frame_header as _rust_decode_frame_header,
+        encode_replica_frame as _rust_encode_frame,
+    )
+except ImportError:
+    def _rust_encode_frame(frame_type: int, payload_json: str) -> bytes:
+        body = payload_json.encode("utf-8")
+        if len(body) > _MAX_FRAME_BYTES:
+            raise ValueError(f"Replica frame payload exceeds {_MAX_FRAME_BYTES} bytes")
+        return _HEADER.pack(_MAGIC, _VERSION, int(frame_type), len(body)) + body
+
+    def _rust_decode_frame_header(header: bytes) -> tuple[int, int]:
+        if len(header) != _HEADER.size:
+            raise ValueError(f"Replica frame header must be {_HEADER.size} bytes")
+        magic, version, raw_type, payload_size = _HEADER.unpack(header)
+        if magic != _MAGIC:
+            raise ValueError("Replica frame magic mismatch")
+        if version != _VERSION:
+            raise ValueError(f"Unsupported Replica frame version {version}")
+        if payload_size > _MAX_FRAME_BYTES:
+            raise ValueError(f"Replica frame payload exceeds {_MAX_FRAME_BYTES} bytes")
+        return int(raw_type), int(payload_size)
 
 
 class ReplicaProtocolError(RuntimeError):

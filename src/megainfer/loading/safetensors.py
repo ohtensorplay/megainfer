@@ -232,8 +232,17 @@ class TensorSource:
         )
 
 
+def _has_megatensors_backend() -> bool:
+    try:
+        mod = __import__("megatensors")
+        cpp = getattr(mod, "cpp", None)
+        return cpp is not None and callable(getattr(cpp, "parse_metadata_fd", None))
+    except ImportError:
+        return False
+
+
 class SafetensorsSource:
-    """Memory-map safetensors and hand one materialized tensor to a consumer at a time."""
+    """Memory-map safetensors or native ``.mega`` shards and stream one tensor at a time."""
 
     def __init__(
         self,
@@ -243,7 +252,7 @@ class SafetensorsSource:
         exclude_suffixes: tuple[str, ...] = (),
     ) -> None:
         self._input_path = Path(model_path)
-        self._root, self._weight_map = self._discover(self._input_path)
+        self._root, self._weight_map, self._format = self._discover(self._input_path)
         self._include_prefixes = tuple(include_prefixes)
         self._exclude_suffixes = tuple(exclude_suffixes)
         if any(not prefix for prefix in self._include_prefixes):
@@ -253,6 +262,11 @@ class SafetensorsSource:
     @property
     def root(self) -> Path:
         return self._root
+
+    @property
+    def weight_format(self) -> str:
+        """Detected checkpoint weight container format: ``'safetensors'`` or ``'mega'``."""
+        return self._format
 
     @property
     def manifest(self) -> tuple[TensorInfo, ...]:
@@ -389,60 +403,133 @@ class SafetensorsSource:
     def _shards_without_index(self) -> tuple[Path, ...]:
         if self._input_path.is_file():
             return (self._input_path.resolve(),)
-        shards = tuple(sorted(self._root.glob("*.safetensors")))
+        ext = ".mega" if self._format == "mega" else ".safetensors"
+        shards = tuple(sorted(self._root.glob(f"*{ext}")))
         if not shards:
-            raise WeightFormatError(f"no safetensors files under {self._root}")
+            raise WeightFormatError(f"no {ext} files under {self._root}")
         if len(shards) > 1:
-            non_sidecar = tuple(s for s in shards if s.name != "mtp.safetensors")
+            non_sidecar = tuple(
+                s for s in shards if s.name not in ("mtp.safetensors", "mtp.mega")
+            )
             if len(non_sidecar) == 1:
                 shards = non_sidecar
             else:
                 raise WeightFormatError(
-                    "multiple safetensors files require a versioned index"
+                    f"multiple {ext} files require a versioned index"
                 )
         return tuple(shard.resolve() for shard in shards)
 
     @staticmethod
-    def _discover(
-        input_path: Path,
-    ) -> tuple[Path, dict[str, Path] | None]:
-        if input_path.is_file():
-            if input_path.suffix != ".safetensors":
-                raise WeightFormatError("weight file must use the .safetensors format")
-            return input_path.resolve().parent, None
-        if not input_path.is_dir():
-            raise WeightFormatError(f"model path does not exist: {input_path}")
-
-        root = input_path.resolve()
-        indices = tuple(sorted(root.glob("*.safetensors.index.json")))
-        if len(indices) > 1:
-            raise WeightFormatError(
-                f"ambiguous safetensors indices: {[path.name for path in indices]}"
-            )
-        if not indices:
-            return root, None
+    def _load_index_map(root: Path, index_path: Path, label: str) -> dict[str, Path]:
         try:
-            payload = json.loads(indices[0].read_text(encoding="utf-8"))
+            payload = json.loads(index_path.read_text(encoding="utf-8"))
             raw_weight_map = payload["weight_map"]
         except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
-            raise WeightFormatError(
-                f"invalid safetensors index: {indices[0]}"
-            ) from exc
+            raise WeightFormatError(f"invalid {label} index: {index_path}") from exc
         if not isinstance(raw_weight_map, dict) or not raw_weight_map:
-            raise WeightFormatError("safetensors index weight_map must be non-empty")
+            raise WeightFormatError(f"{label} index weight_map must be non-empty")
 
         weight_map: dict[str, Path] = {}
         for name, shard_name in raw_weight_map.items():
             if not isinstance(name, str) or not isinstance(shard_name, str):
-                raise WeightFormatError("safetensors weight_map entries must be strings")
+                raise WeightFormatError(f"{label} weight_map entries must be strings")
             shard = (root / shard_name).resolve()
             try:
                 shard.relative_to(root)
             except ValueError as exc:
                 raise WeightFormatError(
-                    f"safetensors shard escapes the model directory: {shard_name}"
+                    f"{label} shard escapes the model directory: {shard_name}"
                 ) from exc
             if not shard.is_file():
-                raise WeightFormatError(f"missing safetensors shard: {shard_name}")
+                raise WeightFormatError(f"missing {label} shard: {shard_name}")
             weight_map[name] = shard
-        return root, weight_map
+        return weight_map
+
+    @staticmethod
+    def _discover(
+        input_path: Path,
+    ) -> tuple[Path, dict[str, Path] | None, str]:
+        if input_path.is_file():
+            resolved = input_path.resolve()
+            if resolved.name.endswith(".mega.index.json"):
+                if not _has_megatensors_backend():
+                    raise WeightFormatError(
+                        "loading .mega checkpoints requires megatensors>=0.0.5"
+                    )
+                return (
+                    resolved.parent,
+                    SafetensorsSource._load_index_map(resolved.parent, resolved, "mega"),
+                    "mega",
+                )
+            if resolved.name.endswith(".safetensors.index.json"):
+                return (
+                    resolved.parent,
+                    SafetensorsSource._load_index_map(
+                        resolved.parent, resolved, "safetensors"
+                    ),
+                    "safetensors",
+                )
+            if resolved.suffix == ".mega":
+                if not _has_megatensors_backend():
+                    raise WeightFormatError(
+                        "loading .mega checkpoints requires megatensors>=0.0.5"
+                    )
+                return resolved.parent, None, "mega"
+            if resolved.suffix == ".safetensors":
+                return resolved.parent, None, "safetensors"
+            raise WeightFormatError(
+                "weight file must use the .safetensors or .mega format"
+            )
+        if not input_path.is_dir():
+            raise WeightFormatError(f"model path does not exist: {input_path}")
+
+        root = input_path.resolve()
+        st_indices = tuple(sorted(root.glob("*.safetensors.index.json")))
+        mega_indices = tuple(sorted(root.glob("*.mega.index.json")))
+        st_files = tuple(
+            p
+            for p in sorted(root.glob("*.safetensors"))
+            if p.name != "mtp.safetensors" and not p.name.startswith("adapter_")
+        )
+        mega_files = tuple(
+            p
+            for p in sorted(root.glob("*.mega"))
+            if p.name != "mtp.mega" and not p.name.startswith("adapter_")
+        )
+        has_mega = bool(mega_indices or mega_files)
+        has_st = bool(st_indices or st_files)
+
+        # Prefer native .mega when present and megatensors backend is installed;
+        # otherwise use .safetensors (or fail loud if only .mega exists).
+        use_mega = has_mega and (_has_megatensors_backend() or not has_st)
+        if use_mega:
+            if not _has_megatensors_backend():
+                raise WeightFormatError(
+                    "loading .mega checkpoints requires megatensors>=0.0.5"
+                )
+            if len(mega_indices) > 1:
+                raise WeightFormatError(
+                    f"ambiguous mega indices: {[path.name for path in mega_indices]}"
+                )
+            if mega_indices:
+                return (
+                    root,
+                    SafetensorsSource._load_index_map(root, mega_indices[0], "mega"),
+                    "mega",
+                )
+            return root, None, "mega"
+
+        if len(st_indices) > 1:
+            raise WeightFormatError(
+                f"ambiguous safetensors indices: {[path.name for path in st_indices]}"
+            )
+        if not st_indices:
+            return root, None, "safetensors"
+        return (
+            root,
+            SafetensorsSource._load_index_map(root, st_indices[0], "safetensors"),
+            "safetensors",
+        )
+
+
+MegaTensorsSource = SafetensorsSource

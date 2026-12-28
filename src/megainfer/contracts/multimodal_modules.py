@@ -15,6 +15,7 @@ inference and training with zero code duplication.
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
+import json
 from pathlib import Path
 from typing import Any
 
@@ -1108,16 +1109,47 @@ def load_multimodal_safetensors(
     model_path: str | Path,
     prefixes: Sequence[str],
 ) -> dict[str, tp.Tensor]:
-    """Stream only tensors matching ``prefixes`` (with FP8 ``*_scale_inv`` dequant)."""
+    """Stream only tensors matching ``prefixes`` from ``.mega`` or ``.safetensors`` shards."""
 
     root = Path(model_path)
     if root.is_file():
         root = root.parent
-    shards = sorted(
-        p
-        for p in root.glob("*.safetensors")
-        if p.name != "mtp.safetensors" and not p.name.startswith("adapter_")
-    )
+
+    def _shards_from_index(index_paths: list[Path]) -> list[Path] | None:
+        if not index_paths:
+            return None
+        try:
+            payload = json.loads(index_paths[0].read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        weight_map = payload.get("weight_map")
+        if not isinstance(weight_map, dict):
+            return None
+        needed = sorted(
+            {
+                root / str(fname)
+                for k, fname in weight_map.items()
+                if any(str(k).startswith(p) for p in prefixes)
+            }
+        )
+        return [p for p in needed if p.is_file()]
+
+    mega_shards = _shards_from_index(sorted(root.glob("*.mega.index.json")))
+    if mega_shards is None:
+        mega_shards = sorted(
+            p
+            for p in root.glob("*.mega")
+            if p.name != "mtp.mega" and not p.name.startswith("adapter_")
+        )
+    st_shards = _shards_from_index(sorted(root.glob("*.safetensors.index.json")))
+    if st_shards is None:
+        st_shards = sorted(
+            p
+            for p in root.glob("*.safetensors")
+            if p.name != "mtp.safetensors" and not p.name.startswith("adapter_")
+        )
+    shards = mega_shards if mega_shards else st_shards
+
     raw: dict[str, tp.Tensor] = {}
     scales: dict[str, tp.Tensor] = {}
     for shard in shards:

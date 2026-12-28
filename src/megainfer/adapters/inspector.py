@@ -169,7 +169,71 @@ def read_safetensors_headers(model_path: str | Path) -> SafetensorsHeaderSummary
             if p.name != "mtp.safetensors" and not p.name.startswith("adapter_")
         )
     if not shards:
-        return None
+        # Native MEGA (.mega / *.mega.index.json) header fallback.
+        mega_shards: list[Path] = []
+        mega_indices = sorted(root.glob("*.mega.index.json"))
+        if mega_indices:
+            try:
+                mega_index = json.loads(mega_indices[0].read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                mega_index = None
+            if isinstance(mega_index, dict) and isinstance(
+                mega_index.get("weight_map"), dict
+            ):
+                seen_m: set[str] = set()
+                for filename in mega_index["weight_map"].values():
+                    if isinstance(filename, str) and filename not in seen_m:
+                        seen_m.add(filename)
+                        candidate = root / filename
+                        if candidate.is_file():
+                            mega_shards.append(candidate)
+        if not mega_shards:
+            mega_shards = sorted(
+                p
+                for p in root.glob("*.mega")
+                if p.name != "mtp.mega" and not p.name.startswith("adapter_")
+            )
+        if not mega_shards:
+            return None
+        try:
+            from tensorplay.serialization import inspect_checkpoint
+        except ImportError:
+            return None
+        names_m: list[str] = []
+        dtypes_m: set[str] = set()
+        total_bytes_m = 0
+        for shard in mega_shards:
+            try:
+                desc = inspect_checkpoint(shard)
+            except Exception:
+                continue
+            tensors = desc.get("tensors") if isinstance(desc, dict) else None
+            if not isinstance(tensors, dict):
+                continue
+            for key, entry in tensors.items():
+                if not isinstance(entry, dict):
+                    continue
+                names_m.append(str(key))
+                dtype = str(entry.get("dtype", ""))
+                if dtype:
+                    dtypes_m.add(dtype)
+                nbytes = entry.get("nbytes")
+                if isinstance(nbytes, int) and nbytes >= 0:
+                    total_bytes_m += nbytes
+                else:
+                    shape = entry.get("shape", ())
+                    item_size = _SAFETENSORS_DTYPE_BYTES.get(dtype, 0)
+                    if isinstance(shape, (list, tuple)) and item_size:
+                        total_bytes_m += math.prod(int(dim) for dim in shape) * item_size
+        if not names_m:
+            return None
+        return SafetensorsHeaderSummary(
+            shard_count=len(mega_shards),
+            tensor_count=len(names_m),
+            total_bytes=total_bytes_m,
+            dtypes=tuple(sorted(dtypes_m)),
+            tensor_names=tuple(sorted(names_m)),
+        )
 
     names: list[str] = []
     dtypes: set[str] = set()
