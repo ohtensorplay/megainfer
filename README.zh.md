@@ -39,7 +39,7 @@ MegaInfer 是 **[TensorPlay](https://github.com/bluemoon-o2/TensorPlay) Mega 生
 
 - ⚡ **快**：连续批处理、Paged KV + Rust Radix 前缀缓存、统一 `tp.accelerator.Graph()` 解码图回放、以及动态 Stax Megakernel 预填充下沉。
 - 🪶 **极简无环**：在 3 个 Mega 产品仓（`megaInfer`、`megaTrain`、`megaRL`）内严格聚焦有状态 Token 推理与嵌入——纯模型定义与 Schema 位于独立子包 `megaTrain/packages/mega-model`（`mega-model`），可选扩散 / 具身 VLA / 物理算子 / CUA 领域运行时位于 `megaInfer/recipes/`（`megainfer-recipes`，核心 `src/megainfer/` 严禁反向导入），共享 Rust HTTP / IPC / Radix 控制面位于 `megaInfer/rust/control-plane/`。
-- 🌐 **天生跨芯**：核心原语通过 Layer 0 `tensorplay.ops.mega` 统一分派（支持 NVIDIA CUDA、沐曦 MetaX C550、海光 DCU、昇腾 NPU、摩尔线程 MUSA、寒武纪 MLU、燧原 GCU），无强绑定 Triton 锁死（`[cuda]` 为可选 extra）。
+- 🌐 **天生跨芯**：核心原语通过 Layer 0 `tensorplay.ops.mega` 统一分派，覆盖全部 **12 个 TensorPlay 规范后端**（8 个仓内：`cpu` / `cuda` / `rocm` / `metax` / `corex` / `dcu` / `vulkan` / `mps`；4 个仓外插件：`mlu` / `npu` / `musa` / `gcu`），无强绑定 Triton 锁死（`[cuda]` 为可选 extra）。
 - 🔌 **协议完整**：一套 Rust Axum 网关统一提供 OpenAI Chat / Completions / Responses / Embeddings、Anthropic Messages、决策模型接口，以及挂载的 `/v1/vision/infer` 与 `/v1/graph/*`。
 
 > 运行环境：Linux · Python ≥ 3.12 · TensorPlay Layer 0 加速后端（NVIDIA Ampere+、沐曦 C550、昇腾 NPU、MUSA、DCU 或 CPU 离线测试）。
@@ -76,10 +76,10 @@ MegaInfer 位于 Mega 生态的 **Layer 1（`TokenRuntime`）**：
 - **连续批处理**：Decode 优先、Chunked Prefill 与 Prefill/Decode 混合批处理，支持抢占与公平调度。
 - **Paged KV 与权威 Rust Radix 前缀缓存**：GPU 分页 KV 配合 `mega-cp-radix`（`megainfer_rs.PyRadixPrefixCache`），零拷贝复用共享前缀并按 LRU 回收冷页。
 - **分层 KV 卸载**：基于 Layer 0 `pinned_host_alloc` 的主机锁页与文件系统卸载层，内容寻址页与异步 DMA 提升。
-- **量化 KV 与 W4A16 权重**：支持 FP8 / INT4 / NVFP4 KV（见 [`docs/design/kv-cache-quantization.md`](docs/design/kv-cache-quantization.md)）及 AWQ / compressed-tensors INT4、原生 FP8 128×128 块量化 MoE。
+- **量化 KV 与 W4A16 权重**：支持 FP8 / INT4 / NVFP4 KV 及 AWQ / compressed-tensors INT4、原生 FP8 128×128 块量化 MoE。
 - **统一加速器图（Accelerator Graph）**：Decode 桶捕获与回放统一走 `tensorplay.accelerator.Graph()`，自动适配 `CUDAGraph`、`ACLGraph`、`MUSAGraph` 与 `GCUGraph`。
-- **动态 Stax Megakernel 下沉**：`--compile-backend stax` 通过 `dynamic=True` + `stax.megakernel=True` 下沉稠密 SwiGLU MLP、带偏置视觉 MLP 与 `ManifestModel` 预填充 `linear -> silu_mul -> linear` 子图，跨层复用同一块 `SharedScratchArena`（5.8–9.4 MB）。RTX 3090 实测稠密 MLP **1.11–1.22×**、带偏置视觉 MLP **1.09×**，真实通过默认 1.05× 准入门禁（见 [`docs/design/compile-backend.md`](docs/design/compile-backend.md)）。
-- **多 LoRA**：按请求 PEFT adapter、批式 GEMV 内核、运行时注册与固定 slot 预算（见 [`docs/design/lora.md`](docs/design/lora.md)）。
+- **动态 Stax Megakernel 下沉**：`--compile-backend stax` 通过 `dynamic=True` + `stax.megakernel=True` 下沉稠密 SwiGLU MLP、带偏置视觉 MLP 与 `ManifestModel` 预填充 `linear -> silu_mul -> linear` 子图，跨层复用同一块 `SharedScratchArena`（5.8–9.4 MB）。RTX 3090 实测稠密 MLP **1.11–1.22×**、带偏置视觉 MLP **1.09×**，真实通过默认 1.05× 准入门禁。
+- **多 LoRA**：按请求 PEFT adapter、批式 GEMV 内核、运行时注册与固定 slot 预算。
 
 ### Day-0 Manifest-First 模型与多模态 VLM
 - **checkpoint 驱动的 Day-0 编译器**：由 Hugging Face / ModelScope 的 `config.json` 与 safetensors 头直接编译校验 `manifest.json`，无需手写 `model_type` 白名单。
@@ -213,10 +213,9 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ## 📚 文档
 
-- [文档索引](docs/README.md)：快速开始、设计文档、模型说明、基准。
-- [架构](docs/design/architecture.md) · [Rust 前端与共享控制面](docs/design/rust-frontend.md) · [Stax 编译后端](docs/design/compile-backend.md)
-- [调度器](docs/design/scheduler.md) · [KV Cache](docs/design/kv-cache.md) · [ExecutionPlan](docs/design/execution-plan.md)
-- [多 LoRA](docs/design/lora.md) · [结构化输出](docs/design/structured-output.md) · [可观测性](docs/design/observability.md)
+- [文档索引](docs/README.md)：快速开始、部署指南、模型说明、基准。
+- [快速开始](docs/getting_started/quickstart.md) · [模型来源](docs/getting_started/model-sources.md) · [Docker 部署](docs/deployment/docker.md) · [PD 分离部署](docs/deployment/pd-disaggregation.md)
+- [Embedding 模型](docs/models/embedding.md) · [基准方法](docs/benchmarks/README.md)
 - 生态仓库：[TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [megaInfer](https://github.com/ohtensorplay/megainfer) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaRL](https://github.com/ohtensorplay/megarl) · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)
 
 ---

@@ -39,7 +39,7 @@ MegaInfer is the stateful **`TokenRuntime`** (LLM / MoE / Hybrid-GDN / VLM / Emb
 
 - ⚡ **Fast**: Continuous batching, paged KV + Rust Radix prefix cache, unified `tp.accelerator.Graph()` decode replay, and dynamic Stax megakernel prefill lowering.
 - 🪶 **Lean & Acyclic**: Strictly scoped to stateful token serving and embeddings inside the 3-product-repo Mega topology (`megaInfer`, `megaTrain`, `megaRL`) — stateless model definitions live in the isolated sub-package `megaTrain/packages/mega-model` (`mega-model`), optional inference domain packs (Diffusion, Embodied VLA, Physics, CUA) live in `megaInfer/recipes/` (`megainfer-recipes`, never imported by core `src/megainfer/`), and the shared Rust HTTP/IPC/Radix control plane lives in `megaInfer/rust/control-plane/`.
-- 🌐 **Multi-Accelerator by Construction**: Dispatches core kernels through Layer 0 `tensorplay.ops.mega` (CUDA, MetaX C550, Hygon DCU, Ascend NPU, Moore Threads MUSA, Cambricon MLU, Enflame GCU) with zero mandatory Triton lock-in (`[cuda]` extra is optional).
+- 🌐 **Multi-Accelerator by Construction**: Dispatches core kernels through Layer 0 `tensorplay.ops.mega` across all **12 canonical TensorPlay backends** (8 in-tree: CPU, CUDA, ROCm, MetaX C550, Iluvatar CoreX, Hygon DCU, Vulkan, Apple MPS; 4 out-of-tree plugins: Cambricon MLU, Ascend NPU, Moore Threads MUSA, Enflame GCU) with zero mandatory Triton lock-in (`[cuda]` extra is optional).
 - 🔌 **Compatible**: OpenAI Chat/Completions/Responses/Embeddings, Anthropic Messages, Decisions, and mounted `/v1/vision/infer` & `/v1/graph/*` routes on one Rust Axum gateway.
 
 > Requirements: Linux · Python ≥ 3.12 · TensorPlay Layer 0 accelerator (NVIDIA Ampere+, MetaX C550, Ascend NPU, MUSA, DCU, or CPU for offline tests).
@@ -76,10 +76,10 @@ Architectural boundaries are enforced automatically by `tests/test_architecture_
 - **Continuous batching**: decode-first, chunked prefill, and mixed prefill/decode batches with preemption and fair scheduling.
 - **Paged KV & Rust Radix prefix cache**: GPU paged KV backed by the authoritative Rust `mega-cp-radix` (`megainfer_rs.PyRadixPrefixCache`) for zero-copy prefix sharing and LRU eviction.
 - **Hierarchical KV offload**: optional pinned host (Layer 0 `pinned_host_alloc`) and filesystem tiers with content-addressed pages, async DMA, and staged promotion.
-- **Quantized KV & Weight-Only INT4**: FP8, INT4, and NVFP4 KV cache schemes ([docs/design/kv-cache-quantization.md](docs/design/kv-cache-quantization.md)); W4A16 INT4 (AWQ / compressed-tensors) and FP8 block-quantized GEMM/MoE paths.
+- **Quantized KV & Weight-Only INT4**: FP8, INT4, and NVFP4 KV cache schemes; W4A16 INT4 (AWQ / compressed-tensors) and FP8 block-quantized GEMM/MoE paths.
 - **Unified Accelerator Graphs**: decode bucket capture/replay via `tensorplay.accelerator.Graph()` (auto-selecting `CUDAGraph`, `ACLGraph`, `MUSAGraph`, or `GCUGraph`).
-- **Dynamic Stax Megakernel Lowering**: `--compile-backend stax` lowers hot SwiGLU dense MLPs, biased vision MLPs, and `ManifestModel` prefill `linear -> silu_mul -> linear` triples via `dynamic=True` + `stax.megakernel=True` with a single `SharedScratchArena` (~5.8–9.4 MB across all layers). Measured **1.11–1.22×** on dense MLPs and **1.09×** on biased vision MLPs on RTX 3090, passing the 1.05× admission gate (see [`docs/design/compile-backend.md`](docs/design/compile-backend.md)).
-- **Multi-LoRA**: per-request PEFT adapters with batched GEMV kernels, dynamic registration, and fixed slot budgets ([docs/design/lora.md](docs/design/lora.md)).
+- **Dynamic Stax Megakernel Lowering**: `--compile-backend stax` lowers hot SwiGLU dense MLPs, biased vision MLPs, and `ManifestModel` prefill `linear -> silu_mul -> linear` triples via `dynamic=True` + `stax.megakernel=True` with a single `SharedScratchArena` (~5.8–9.4 MB across all layers). Measured **1.11–1.22×** on dense MLPs and **1.09×** on biased vision MLPs on RTX 3090, passing the 1.05× admission gate.
+- **Multi-LoRA**: per-request PEFT adapters with batched GEMV kernels, dynamic registration, and fixed slot budgets.
 
 ### Day-0 Manifest-First Models & Multimodal VLM
 - **Checkpoint-driven Day-0 compiler**: compiles Hugging Face / ModelScope `config.json` and safetensors headers into a verified `manifest.json` without a hardcoded `model_type` whitelist.
@@ -217,10 +217,9 @@ Measured on 2026-12-25 on **1× MetaX C550 (`Mars X203`, 64 GB HBM2e, 1,500 GB/s
 
 ## 📚 Documentation
 
-- [Documentation index](docs/README.md) — quickstart, design documents, model notes, benchmarks.
-- [Architecture](docs/design/architecture.md) · [Rust Frontend & Control Plane](docs/design/rust-frontend.md) · [Stax Compile Backend](docs/design/compile-backend.md)
-- [Scheduler](docs/design/scheduler.md) · [KV Cache](docs/design/kv-cache.md) · [ExecutionPlan](docs/design/execution-plan.md)
-- [Multi-LoRA](docs/design/lora.md) · [Structured output](docs/design/structured-output.md) · [Observability](docs/design/observability.md)
+- [Documentation index](docs/README.md) — quickstart, deployment, model guides, and benchmarks.
+- [Quick Start](docs/getting_started/quickstart.md) · [Model Sources](docs/getting_started/model-sources.md) · [Docker Deployment](docs/deployment/docker.md) · [PD Disaggregation](docs/deployment/pd-disaggregation.md)
+- [Embeddings](docs/models/embedding.md) · [Benchmarks](docs/benchmarks/README.md)
 - Ecosystem repos: [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [megaInfer](https://github.com/ohtensorplay/megainfer) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaRL](https://github.com/ohtensorplay/megarl) · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)
 
 ---

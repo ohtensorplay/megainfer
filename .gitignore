@@ -13,8 +13,12 @@ dist/
 model/
 refs/
 
-# Internal design / engineering notes (not for publication)
+# Internal design / engineering notes & agent rules (local only, never public)
 devdoc/
+devdocs/
+**/devdoc/
+docs/design/
+AGENTS.md
 
 # Rust build artifacts
 rust/target/
