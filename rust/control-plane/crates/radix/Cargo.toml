@@ -1,0 +1,8 @@
+[package]
+name = "mega-cp-radix"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Page-aligned compressed radix prefix cache and token-prefix fingerprinting for the Mega control plane"
+
+[dependencies]

@@ -13,9 +13,9 @@ crate-type = ["cdylib", "rlib"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 pyo3 = { version = "0.22", features = ["extension-module"] }
-mega-cp-observability = { path = "../../megaControlPlane/crates/observability" }
-mega-cp-protocol = { path = "../../megaControlPlane/crates/protocol" }
-mega-cp-radix = { path = "../../megaControlPlane/crates/radix" }
+mega-cp-observability = { path = "control-plane/crates/observability" }
+mega-cp-protocol = { path = "control-plane/crates/protocol" }
+mega-cp-radix = { path = "control-plane/crates/radix" }
 
 [dev-dependencies]
 criterion = "0.8"
@@ -30,6 +30,11 @@ codegen-units = 1
 
 [workspace]
 members = [
+    "control-plane/crates/protocol",
+    "control-plane/crates/observability",
+    "control-plane/crates/radix",
+    "control-plane/crates/router",
+    "control-plane/crates/gateway",
     "crates/manifest",
     "crates/tokenizer",
     "crates/renderer",
@@ -62,8 +67,8 @@ megainfer-tokenizer = { path = "crates/tokenizer" }
 megainfer-renderer = { path = "crates/renderer" }
 megainfer-protocol = { path = "crates/protocol" }
 megainfer-engine-client = { path = "crates/engine-client" }
-mega-cp-protocol = { path = "../../megaControlPlane/crates/protocol" }
-mega-cp-observability = { path = "../../megaControlPlane/crates/observability" }
-mega-cp-radix = { path = "../../megaControlPlane/crates/radix" }
-mega-cp-router = { path = "../../megaControlPlane/crates/router" }
-mega-cp-gateway = { path = "../../megaControlPlane/crates/gateway" }
+mega-cp-protocol = { path = "control-plane/crates/protocol" }
+mega-cp-observability = { path = "control-plane/crates/observability" }
+mega-cp-radix = { path = "control-plane/crates/radix" }
+mega-cp-router = { path = "control-plane/crates/router" }
+mega-cp-gateway = { path = "control-plane/crates/gateway" }

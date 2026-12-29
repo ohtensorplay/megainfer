@@ -1,0 +1,22 @@
+[package]
+name = "mega-cp-gateway"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Shared Axum HTTP gateway primitives, constant-time Bearer auth, and GraphRuntime /v1/vision/infer routes"
+
+[dependencies]
+axum = "0.8"
+mega-cp-observability = { path = "../observability" }
+mega-cp-protocol = { path = "../protocol" }
+mega-cp-router = { path = "../router" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,10 @@
+[package]
+name = "mega-cp-observability"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Unified observability, Prometheus exposition, and evidence ledger surface for the Mega control plane"
+
+[dependencies]
+serde_json = "1"
+tensorplay-observability = { path = "../../../../../tensorplay-observability/rust" }
