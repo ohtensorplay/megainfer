@@ -237,7 +237,8 @@ def quantize_cache_rows(
     head_dim = values.shape[-1]
     flat = cache_tensor.view(-1, heads, content_dim)
     if quant is None:
-        flat[slots] = values.to(cache_tensor.dtype)
+        src = values if values.dtype == cache_tensor.dtype else values.to(cache_tensor.dtype)
+        flat.index_copy_(0, slots, src)
         return
     mode = quant.mode
     if mode == KVQuantMode.FP8_PER_TOKEN_HEAD:
@@ -369,6 +370,23 @@ def moe_topk_softmax(
     return topk_weights.float(), topk_ids.long()
 
 
+_CPU_STEP_CACHE: dict[str, object] | None = None
+
+
+def begin_cpu_step_cache() -> dict[str, object] | None:
+    """Enable per-forward-pass CPU metadata reuse across layers."""
+    global _CPU_STEP_CACHE
+    prev = _CPU_STEP_CACHE
+    _CPU_STEP_CACHE = {}
+    return prev
+
+
+def end_cpu_step_cache(prev: dict[str, object] | None) -> None:
+    """Restore previous CPU step cache state and release step references."""
+    global _CPU_STEP_CACHE
+    _CPU_STEP_CACHE = prev
+
+
 def rope_and_cache_write(
     query: tensorplay.Tensor,
     key: tensorplay.Tensor,
@@ -381,15 +399,70 @@ def rope_and_cache_write(
     value_cache: tensorplay.Tensor,
     active: tensorplay.Tensor | None = None,
 ) -> tensorplay.Tensor:
-    if active is None:
-        active = tensorplay.ones(
-            query.shape[0],
-            dtype=tensorplay.bool,
-            device=query.device,
-        )
     half = query.shape[-1] // 2
-    cos = cos_cache.index_select(0, positions.long()).to(query.dtype)[:, None, :]
-    sin = sin_cache.index_select(0, positions.long()).to(query.dtype)[:, None, :]
+    step_cache = _CPU_STEP_CACHE if query.device.type == "cpu" else None
+    if step_cache is not None:
+        key_id = (
+            id(cos_cache),
+            id(sin_cache),
+            id(positions),
+            id(slot_mapping),
+            id(active),
+            query.dtype,
+        )
+        cached = step_cache.get("rope")
+        if cached is not None and cached[0] == key_id:
+            cos, sin, all_active, active_slots = (
+                cached[1],
+                cached[2],
+                cached[3],
+                cached[4],
+            )
+        else:
+            pos_idx = (
+                positions if positions.dtype == tensorplay.int64 else positions.long()
+            )
+            cos = cos_cache.index_select(0, pos_idx)
+            sin = sin_cache.index_select(0, pos_idx)
+            if cos.dtype != query.dtype:
+                cos = cos.to(query.dtype)
+            if sin.dtype != query.dtype:
+                sin = sin.to(query.dtype)
+            cos = cos.unsqueeze(1)
+            sin = sin.unsqueeze(1)
+            all_active = active is None or bool(active.all().item())
+            if all_active:
+                active_slots = (
+                    slot_mapping
+                    if slot_mapping.dtype == tensorplay.int64
+                    else slot_mapping.long()
+                )
+            else:
+                assert active is not None
+                active_slots = slot_mapping[active].long()
+            step_cache["rope"] = (key_id, cos, sin, all_active, active_slots)
+    else:
+        pos_idx = positions if positions.dtype == tensorplay.int64 else positions.long()
+        cos = cos_cache.index_select(0, pos_idx)
+        sin = sin_cache.index_select(0, pos_idx)
+        if cos.dtype != query.dtype:
+            cos = cos.to(query.dtype)
+        if sin.dtype != query.dtype:
+            sin = sin.to(query.dtype)
+        cos = cos.unsqueeze(1)
+        sin = sin.unsqueeze(1)
+        all_active = active is None or (
+            query.device.type == "cpu" and bool(active.all().item())
+        )
+        if all_active:
+            active_slots = (
+                slot_mapping
+                if slot_mapping.dtype == tensorplay.int64
+                else slot_mapping.long()
+            )
+        else:
+            assert active is not None
+            active_slots = slot_mapping[active].long()
 
     query_first, query_second = query[..., :half], query[..., half:]
     key_first, key_second = key[..., :half], key[..., half:]
@@ -407,11 +480,17 @@ def rope_and_cache_write(
         ),
         dim=-1,
     )
-    active_slots = slot_mapping[active].long()
     quant = kv_quant_of(key_cache)
     page_size = key_cache.shape[1]
+    if all_active:
+        k_active = key_rotated
+        v_active = value
+    else:
+        assert active is not None
+        k_active = key_rotated[active]
+        v_active = value[active]
     quantize_cache_rows(
-        key_rotated[active],
+        k_active,
         key_cache,
         quant,
         "key",
@@ -419,13 +498,16 @@ def rope_and_cache_write(
         page_size=page_size,
     )
     quantize_cache_rows(
-        value[active],
+        v_active,
         value_cache,
         quant,
         "value",
         active_slots,
         page_size=page_size,
     )
+    if all_active:
+        return query_rotated
+    assert active is not None
     return tensorplay.where(active[:, None, None], query_rotated, 0)
 
 
@@ -441,48 +523,101 @@ def paged_decode_attention(
     num_kv_heads = key_cache.shape[-2]
     query_per_kv = num_query_heads // num_kv_heads
     pages = int(block_tables.shape[1])
-    width = pages * page_size
-    offsets = tensorplay.arange(
-        width,
-        device=query.device,
-    )
-    valid = offsets[None, :] < sequence_lengths[:, None]
-    slots = (
-        block_tables.long().unsqueeze(-1) * page_size
-        + tensorplay.arange(
-            page_size,
-            device=query.device,
-        )[None, None, :]
-    ).reshape(batch_size, width)
-    safe_slots = tensorplay.where(valid, slots, 0)
     quant = kv_quant_of(key_cache)
-    # Gather only active slots before decoding/casting so portable & DCU
-    # batched decode never copies or dequantizes idle cache pages, and keep
-    # K/V in KV-head layout (zero repeat_interleave replication).
-    flat_slots = safe_slots.reshape(-1)
-    keys = gather_cache_to_dtype(
-        key_cache, flat_slots, quant, "key", query.dtype
-    ).reshape(batch_size, width, num_kv_heads, head_dim)
-    values = gather_cache_to_dtype(
-        value_cache, flat_slots, quant, "value", query.dtype
-    ).reshape(batch_size, width, num_kv_heads, head_dim)
+    inv_valid: tensorplay.Tensor | None = None
+    if quant is None:
+        if query.device.type == "cpu":
+            step_cache = _CPU_STEP_CACHE
+            key_id = (id(block_tables), id(sequence_lengths), page_size)
+            cached = step_cache.get("decode") if step_cache is not None else None
+            if cached is not None and cached[0] == key_id:
+                width, page_ids, inv_valid = cached[1], cached[2], cached[3]
+            else:
+                max_seq = int(sequence_lengths.max().item())
+                used_pages = max(
+                    1, min(pages, (max_seq + page_size - 1) // page_size)
+                )
+                width = used_pages * page_size
+                page_ids = (
+                    block_tables[:, :used_pages].clamp(min=0).long().reshape(-1)
+                )
+                offsets = tensorplay.arange(width, device=query.device)
+                inv_valid = ~(
+                    (offsets[None, :] < sequence_lengths[:, None])[:, None, None, :]
+                )
+                if step_cache is not None:
+                    step_cache["decode"] = (key_id, width, page_ids, inv_valid)
+        else:
+            width = pages * page_size
+            page_ids = block_tables.clamp(min=0).long().reshape(-1)
+            offsets = tensorplay.arange(width, device=query.device)
+            inv_valid = ~(
+                (offsets[None, :] < sequence_lengths[:, None])[:, None, None, :]
+            )
+        keys = key_cache.index_select(0, page_ids).reshape(
+            batch_size, width, num_kv_heads, head_dim
+        )
+        values = value_cache.index_select(0, page_ids).reshape(
+            batch_size, width, num_kv_heads, head_dim
+        )
+        if keys.dtype != query.dtype:
+            keys = keys.to(query.dtype)
+        if values.dtype != query.dtype:
+            values = values.to(query.dtype)
+    else:
+        width = pages * page_size
+        offsets = tensorplay.arange(width, device=query.device)
+        valid = offsets[None, :] < sequence_lengths[:, None]
+        inv_valid = ~valid[:, None, None, :]
+        slots = (
+            block_tables.long().unsqueeze(-1) * page_size
+            + tensorplay.arange(
+                page_size,
+                device=query.device,
+            )[None, None, :]
+        ).reshape(batch_size, width)
+        safe_slots = tensorplay.where(valid, slots, 0)
+        # Gather only active slots before decoding/casting so portable & DCU
+        # batched decode never copies or dequantizes idle cache pages, and keep
+        # K/V in KV-head layout (zero repeat_interleave replication).
+        flat_slots = safe_slots.reshape(-1)
+        keys = gather_cache_to_dtype(
+            key_cache, flat_slots, quant, "key", query.dtype
+        ).reshape(batch_size, width, num_kv_heads, head_dim)
+        values = gather_cache_to_dtype(
+            value_cache, flat_slots, quant, "value", query.dtype
+        ).reshape(batch_size, width, num_kv_heads, head_dim)
     grouped_query = query.reshape(
         batch_size, num_kv_heads, query_per_kv, head_dim
     )
-    scores = tensorplay.einsum(
-        "bhgd,blhd->bhgl",
+    assert inv_valid is not None
+    if query.device.type == "cpu" and query.dtype != tensorplay.float32:
+        # Convert contiguous [B, L, H_kv, D] buffers before transposing so CPU
+        # SIMD runs on dense rows, and stay in FP32 through the V matmul.
+        keys_f = keys.float().transpose(1, 2)
+        values_f = values.float().transpose(1, 2)
+        scores = tensorplay.matmul(
+            grouped_query.float(),
+            keys_f.transpose(-2, -1),
+        ) * (head_dim**-0.5)
+        scores = scores.masked_fill(inv_valid, float("-inf"))
+        probabilities = tensorplay.softmax(scores, dim=-1)
+        return (
+            tensorplay.matmul(probabilities, values_f)
+            .to(query.dtype)
+            .reshape(batch_size, num_query_heads, head_dim)
+        )
+    keys_t = keys.transpose(1, 2)
+    values_t = values.transpose(1, 2)
+    scores = tensorplay.matmul(
         grouped_query.float(),
-        keys.float(),
-    ).masked_fill(~valid[:, None, None, :], float("-inf"))
-    probabilities = tensorplay.softmax(
-        scores * (head_dim**-0.5),
-        dim=-1,
-    ).to(values.dtype)
-    return tensorplay.einsum(
-        "bhgl,blhd->bhgd",
-        probabilities,
-        values,
-    ).reshape(batch_size, num_query_heads, head_dim)
+        keys_t.float().transpose(-2, -1),
+    ) * (head_dim**-0.5)
+    scores = scores.masked_fill(inv_valid, float("-inf"))
+    probabilities = tensorplay.softmax(scores, dim=-1).to(values_t.dtype)
+    return tensorplay.matmul(probabilities, values_t).reshape(
+        batch_size, num_query_heads, head_dim
+    )
 
 
 def routed_moe_decode(

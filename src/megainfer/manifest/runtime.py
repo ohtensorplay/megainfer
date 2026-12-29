@@ -22,6 +22,7 @@ import tensorplay
 import tensorplay.nn.functional as F
 from tensorplay import nn
 
+from megainfer.kernels import fallback as fallback_kernels
 from megainfer.kernels.bindings import KernelBindings, bind_kernel_plan
 from megainfer.kernels.ops import GroupedMoEWorkspace, KernelPolicy
 from megainfer.loading import SafetensorsSource, TensorSource, WeightLoadReport
@@ -927,29 +928,29 @@ def _mixed_attention_portable(
         v_pages = value_cache.index_select(0, page_ids).reshape(
             num_pages * page_size, num_kv_heads, -1
         )[:total_len]
-        if repeats > 1:
-            k_pages = k_pages.repeat_interleave(repeats, dim=1)
-            v_pages = v_pages.repeat_interleave(repeats, dim=1)
-        k_seq = k_pages.transpose(0, 1).unsqueeze(0)  # [1, H, KV, D]
-        v_seq = v_pages.transpose(0, 1).unsqueeze(0)
-        mask: tensorplay.Tensor | None
-        if is_causal:
-            q_pos = tensorplay.arange(
-                context_len, total_len, device=query.device
-            ).unsqueeze(1)
-            kv_pos = tensorplay.arange(total_len, device=query.device).unsqueeze(0)
-            mask = kv_pos <= q_pos
-            if sliding_window > 0:
-                mask = mask & (kv_pos > (q_pos - sliding_window))
-        elif sliding_window > 0:
-            q_pos = tensorplay.arange(
-                context_len, total_len, device=query.device
-            ).unsqueeze(1)
-            kv_pos = tensorplay.arange(total_len, device=query.device).unsqueeze(0)
-            mask = (kv_pos - q_pos).abs() < sliding_window
-        else:
-            mask = None
         if sinks is not None:
+            if repeats > 1:
+                k_pages = k_pages.repeat_interleave(repeats, dim=1)
+                v_pages = v_pages.repeat_interleave(repeats, dim=1)
+            k_seq = k_pages.transpose(0, 1).unsqueeze(0)  # [1, H, KV, D]
+            v_seq = v_pages.transpose(0, 1).unsqueeze(0)
+            mask: tensorplay.Tensor | None
+            if is_causal:
+                q_pos = tensorplay.arange(
+                    context_len, total_len, device=query.device
+                ).unsqueeze(1)
+                kv_pos = tensorplay.arange(total_len, device=query.device).unsqueeze(0)
+                mask = kv_pos <= q_pos
+                if sliding_window > 0:
+                    mask = mask & (kv_pos > (q_pos - sliding_window))
+            elif sliding_window > 0:
+                q_pos = tensorplay.arange(
+                    context_len, total_len, device=query.device
+                ).unsqueeze(1)
+                kv_pos = tensorplay.arange(total_len, device=query.device).unsqueeze(0)
+                mask = (kv_pos - q_pos).abs() < sliding_window
+            else:
+                mask = None
             # GPT-OSS attention sinks: append per-head sink logit before softmax,
             # then drop the sink column before multiplying V.
             scores = (q_seq.float() @ k_seq.float().transpose(-2, -1)) * scale
@@ -968,23 +969,124 @@ def _mixed_attention_portable(
                 tensorplay.cat((scores, sink_col), dim=-1), dim=-1
             )[..., :-1]
             attn = (probs.to(v_seq.dtype) @ v_seq)
-        elif mask is None:
-            attn = F.scaled_dot_product_attention(
-                q_seq,
-                k_seq,
-                v_seq,
-                is_causal=False,
-                scale=scale,
-            )
         else:
-            attn = F.scaled_dot_product_attention(
-                q_seq,
-                k_seq,
-                v_seq,
-                attn_mask=mask,
-                scale=scale,
+            use_cpu_fp32 = (
+                query.device.type == "cpu" and query.dtype != tensorplay.float32
             )
+            if sliding_window == 0 and query_len == 1:
+                # Single-token decode sequence inside a mixed batch: direct
+                # grouped matmul avoids SDPA dispatch and head expansion.
+                q_g = query[start:end].reshape(num_kv_heads, repeats, -1)
+                if use_cpu_fp32:
+                    k_h = k_pages.float().transpose(0, 1)
+                    v_h = v_pages.float().transpose(0, 1)
+                    sc = tensorplay.matmul(
+                        q_g.float(), k_h.transpose(-2, -1)
+                    ) * scale
+                    out_seq = (
+                        tensorplay.matmul(tensorplay.softmax(sc, dim=-1), v_h)
+                        .to(query.dtype)
+                        .reshape(1, num_query_heads, -1)
+                    )
+                else:
+                    k_h = k_pages.transpose(0, 1)
+                    v_h = v_pages.transpose(0, 1)
+                    sc = tensorplay.matmul(
+                        q_g.float(), k_h.float().transpose(-2, -1)
+                    ) * scale
+                    probs = tensorplay.softmax(sc, dim=-1).to(v_h.dtype)
+                    out_seq = tensorplay.matmul(probs, v_h).reshape(
+                        1, num_query_heads, -1
+                    )
+                outputs.append(out_seq)
+                continue
+            if query.device.type == "cpu":
+                # Grouped FP32 BMM avoids CPU SDPA GQA/mask dispatch overhead
+                # on short/medium prefill chunks.
+                head_dim_seq = query.shape[-1]
+                q_in = (
+                    query[start:end]
+                    .float()
+                    .reshape(query_len, num_kv_heads, repeats, head_dim_seq)
+                    .permute(1, 2, 0, 3)
+                    .reshape(num_kv_heads, repeats * query_len, head_dim_seq)
+                )
+                k_h = k_pages.float().transpose(0, 1)
+                v_h = v_pages.float().transpose(0, 1)
+                sc = (
+                    tensorplay.bmm(q_in, k_h.transpose(-2, -1)) * scale
+                ).reshape(num_kv_heads, repeats, query_len, total_len)
+                if is_causal or sliding_window > 0:
+                    q_pos = tensorplay.arange(
+                        context_len, total_len, device=query.device
+                    ).unsqueeze(1)
+                    kv_pos = tensorplay.arange(
+                        total_len, device=query.device
+                    ).unsqueeze(0)
+                    if is_causal:
+                        mask = kv_pos <= q_pos
+                        if sliding_window > 0:
+                            mask = mask & (kv_pos > (q_pos - sliding_window))
+                    else:
+                        mask = (kv_pos - q_pos).abs() < sliding_window
+                    sc = sc.masked_fill(~mask, float("-inf"))
+                pr = tensorplay.softmax(sc, dim=-1).reshape(
+                    num_kv_heads, repeats * query_len, total_len
+                )
+                out_seq = (
+                    tensorplay.bmm(pr, v_h)
+                    .reshape(num_kv_heads, repeats, query_len, head_dim_seq)
+                    .permute(2, 0, 1, 3)
+                    .reshape(query_len, num_query_heads, head_dim_seq)
+                )
+                if query.dtype != tensorplay.float32:
+                    out_seq = out_seq.to(query.dtype)
+                outputs.append(out_seq)
+                continue
+            q_in = q_seq
+            k_seq = k_pages.transpose(0, 1).unsqueeze(0)  # [1, H_kv, KV, D]
+            v_seq = v_pages.transpose(0, 1).unsqueeze(0)
+            use_gqa = repeats > 1
+            if sliding_window == 0 and not is_causal:
+                attn = F.scaled_dot_product_attention(
+                    q_in,
+                    k_seq,
+                    v_seq,
+                    is_causal=False,
+                    scale=scale,
+                    enable_gqa=use_gqa,
+                )
+            elif sliding_window == 0 and is_causal and context_len == 0:
+                attn = F.scaled_dot_product_attention(
+                    q_in,
+                    k_seq,
+                    v_seq,
+                    is_causal=True,
+                    scale=scale,
+                    enable_gqa=use_gqa,
+                )
+            else:
+                q_pos = tensorplay.arange(
+                    context_len, total_len, device=query.device
+                ).unsqueeze(1)
+                kv_pos = tensorplay.arange(total_len, device=query.device).unsqueeze(0)
+                if is_causal:
+                    mask = kv_pos <= q_pos
+                    if sliding_window > 0:
+                        mask = mask & (kv_pos > (q_pos - sliding_window))
+                else:
+                    mask = (kv_pos - q_pos).abs() < sliding_window
+                attn = F.scaled_dot_product_attention(
+                    q_in,
+                    k_seq,
+                    v_seq,
+                    attn_mask=mask,
+                    scale=scale,
+                    enable_gqa=use_gqa,
+                )
         outputs.append(attn.squeeze(0).transpose(0, 1))  # [Q, H, D]
+    if len(outputs) == 1:
+        return outputs[0]
     return tensorplay.cat(outputs, dim=0)
 
 
@@ -5233,7 +5335,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     _m._capture_mtp_hidden(hidden)
                 if batch.all_decode or batch.sample_indices is None:
                     return hidden
-                return hidden.index_select(0, batch.sample_indices)
+                # Chunked prefill marks non-final chunks with sentinel -1;
+                # clamp to 0 so gather stays in bounds without host sync.
+                return hidden.index_select(0, batch.sample_indices.clamp(min=0))
 
             fn = _run_sample
         elif call.op == "gather_positions":
@@ -5253,7 +5357,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     return hidden.index_select(0, idx)
                 if batch.sample_indices is None:
                     return hidden
-                return hidden.index_select(0, batch.sample_indices)
+                return hidden.index_select(0, batch.sample_indices.clamp(min=0))
 
             fn = _run_gather
         elif call.op == "reshape_slots":
@@ -5721,7 +5825,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     continue
                 head_states = hidden.index_select(0, pos_t)
             elif batch.sample_indices is not None:
-                head_states = hidden.index_select(0, batch.sample_indices)
+                head_states = hidden.index_select(
+                    0, batch.sample_indices.clamp(min=0)
+                )
             else:
                 head_states = hidden
 
@@ -5767,33 +5873,42 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 )
         slots: list[Any] = [None] * program.num_slots
         slots[program.input_slot] = batch.input_ids
-        if not program.aux_tap_by_step:
-            for step in program.steps:
-                args = tuple(slots[idx] for idx in step.in_slots)
-                result = step.fn(batch, cache, *args)
-                if len(step.out_slots) == 1:
-                    slots[step.out_slots[0]] = result
-                else:
-                    for idx, value in zip(step.out_slots, result, strict=True):
-                        slots[idx] = value
-        else:
-            tapped: list[Any] = [None] * program.aux_tap_count
-            for step_idx, step in enumerate(program.steps):
-                args = tuple(slots[idx] for idx in step.in_slots)
-                result = step.fn(batch, cache, *args)
-                if len(step.out_slots) == 1:
-                    slots[step.out_slots[0]] = result
-                else:
-                    for idx, value in zip(step.out_slots, result, strict=True):
-                        slots[idx] = value
-                tap_positions = program.aux_tap_by_step.get(step_idx)
-                if tap_positions is not None:
-                    h_val = slots[program.hidden_slot]
-                    for tap_pos in tap_positions:
-                        tapped[tap_pos] = h_val
-            if self._mtp_hidden_buffer is not None and self.mtp is not None:
-                self._capture_mtp_hidden(self.mtp.fuse_aux_hidden_states(tapped))
-        return slots[program.output_slot]
+        prev_cpu_cache = (
+            fallback_kernels.begin_cpu_step_cache()
+            if self.device.type == "cpu"
+            else None
+        )
+        try:
+            if not program.aux_tap_by_step:
+                for step in program.steps:
+                    args = tuple(slots[idx] for idx in step.in_slots)
+                    result = step.fn(batch, cache, *args)
+                    if len(step.out_slots) == 1:
+                        slots[step.out_slots[0]] = result
+                    else:
+                        for idx, value in zip(step.out_slots, result, strict=True):
+                            slots[idx] = value
+            else:
+                tapped: list[Any] = [None] * program.aux_tap_count
+                for step_idx, step in enumerate(program.steps):
+                    args = tuple(slots[idx] for idx in step.in_slots)
+                    result = step.fn(batch, cache, *args)
+                    if len(step.out_slots) == 1:
+                        slots[step.out_slots[0]] = result
+                    else:
+                        for idx, value in zip(step.out_slots, result, strict=True):
+                            slots[idx] = value
+                    tap_positions = program.aux_tap_by_step.get(step_idx)
+                    if tap_positions is not None:
+                        h_val = slots[program.hidden_slot]
+                        for tap_pos in tap_positions:
+                            tapped[tap_pos] = h_val
+                if self._mtp_hidden_buffer is not None and self.mtp is not None:
+                    self._capture_mtp_hidden(self.mtp.fuse_aux_hidden_states(tapped))
+            return slots[program.output_slot]
+        finally:
+            if self.device.type == "cpu":
+                fallback_kernels.end_cpu_step_cache(prev_cpu_cache)
 
 
 class ManifestRuntime:

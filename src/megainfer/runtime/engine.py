@@ -425,7 +425,7 @@ class EngineConfig:
     max_num_batched_tokens: int = 8192
     prefill_chunk_size: int = 8192
     mixed_prefill_chunk_size: int = 1024
-    cpu_intraop_threads: int = 16
+    cpu_intraop_threads: int | None = None
     vision_max_encode_patches: int = 8_192
     omni_admission_coalesce_wait_us: int = 5_000
     omni_light_admission_batch_size: int = 2
@@ -632,7 +632,7 @@ class EngineConfig:
                 self.max_num_batched_tokens,
                 self.prefill_chunk_size,
                 self.mixed_prefill_chunk_size,
-                self.cpu_intraop_threads,
+                self.cpu_intraop_threads if self.cpu_intraop_threads is not None else 1,
                 self.vision_max_encode_patches,
                 self.omni_light_admission_batch_size,
                 self.video_admission_defer_min_target,
@@ -1031,7 +1031,8 @@ class Engine:
         self.config = config
         self.emit_engine_events = bool(emit_engine_events)
         self.startup = StartupTracker(model_path=str(config.model_path))
-        tensorplay.set_num_threads(config.cpu_intraop_threads)
+        if config.cpu_intraop_threads is not None:
+            tensorplay.set_num_threads(config.cpu_intraop_threads)
         self.cpu_intraop_threads = tensorplay.get_num_threads()
         self.device = tensorplay.device(config.device)
         self._is_cuda = self.device.type == "cuda"
