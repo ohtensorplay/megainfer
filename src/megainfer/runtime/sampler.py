@@ -853,6 +853,109 @@ class Sampler:
         sample_indices: tensorplay.Tensor | None,
     ) -> tensorplay.Tensor:
         del sample_indices
+        resolved_params = tuple(params[index] for index in active)
+        assert all(item is not None for item in resolved_params)
+        resolved = tuple(item for item in resolved_params if item is not None)
+
+        no_penalties = all(
+            item.repetition_penalty == 1.0
+            and item.frequency_penalty == 0.0
+            and item.presence_penalty == 0.0
+            for item in resolved
+        )
+        all_rows = active == tuple(range(logits.shape[0]))
+
+        # Fast path 1 (Portable / Hygon DCU): vectorized batched greedy argmax
+        # (1 kernel launch instead of B per-row Python iterations).
+        if no_penalties and all(item.temperature == 0 for item in resolved):
+            if all_rows:
+                return tensorplay.argmax(logits, dim=-1).to(tensorplay.int64)
+            active_idx = tensorplay.tensor(
+                active, dtype=tensorplay.long, device=logits.device
+            )
+            picked = tensorplay.argmax(
+                logits.index_select(0, active_idx), dim=-1
+            ).to(tensorplay.int64)
+            output = tensorplay.full(
+                (logits.shape[0],),
+                -1,
+                dtype=tensorplay.int64,
+                device=logits.device,
+            )
+            output.index_copy_(0, active_idx, picked)
+            return output
+
+        # Fast path 2 (Portable / Hygon DCU): vectorized batched top-k / top-p
+        # sampling on GPU when all active rows are penalty-free, unseeded, and
+        # share a top-k budget (avoids B separate full-vocab sorts & copies).
+        if (
+            len(active) > 1
+            and no_penalties
+            and all(
+                item.temperature > 0
+                and item.min_p == 0.0
+                and item.seed is None
+                and 0 < item.top_k <= logits.shape[1]
+                for item in resolved
+            )
+            and len({item.top_k for item in resolved}) == 1
+        ):
+            active_idx = (
+                None
+                if all_rows
+                else tensorplay.tensor(
+                    active, dtype=tensorplay.long, device=logits.device
+                )
+            )
+            sub_logits = (
+                logits
+                if active_idx is None
+                else logits.index_select(0, active_idx)
+            )
+            k = min(resolved[0].top_k, int(sub_logits.shape[1]))
+            vals, idxs = tensorplay.topk(
+                sub_logits.float(), k, dim=-1, largest=True, sorted=True
+            )
+            temps = tensorplay.tensor(
+                [[item.temperature] for item in resolved],
+                dtype=tensorplay.float32,
+                device=logits.device,
+            )
+            probs = tensorplay.softmax(vals / temps, dim=-1)
+            if any(item.top_p < 1.0 for item in resolved):
+                top_ps = tensorplay.tensor(
+                    [[item.top_p] for item in resolved],
+                    dtype=tensorplay.float32,
+                    device=logits.device,
+                )
+                cum = tensorplay.cumsum(probs, dim=-1)
+                keep = (cum - probs) < top_ps
+                probs = tensorplay.where(
+                    keep, probs, tensorplay.zeros_like(probs)
+                )
+                totals = probs.sum(dim=-1, keepdim=True)
+                if not bool(
+                    tensorplay.all(
+                        tensorplay.isfinite(totals) & (totals > 0)
+                    ).item()
+                ):
+                    raise SamplingError("sampling filters removed every token")
+                probs = probs / totals
+            chosen = tensorplay.multinomial(probs, num_samples=1)
+            picked = tensorplay.gather(idxs, -1, chosen).squeeze(-1).to(
+                tensorplay.int64
+            )
+            if active_idx is None:
+                return picked
+            output = tensorplay.full(
+                (logits.shape[0],),
+                -1,
+                dtype=tensorplay.int64,
+                device=logits.device,
+            )
+            output.index_copy_(0, active_idx, picked)
+            return output
+
         output = tensorplay.full(
             (logits.shape[0],),
             -1,
@@ -973,13 +1076,14 @@ class Sampler:
             return None
         generator = self._generators.get(request_id)
         if generator is None:
-            # The Generator constructor only accepts a device on CUDA
-            # backends; CPU generators are device-implicit.
-            generator = (
-                tensorplay.Generator()
-                if device.type == "cpu"
-                else tensorplay.Generator(device=device)
-            )
+            try:
+                generator = (
+                    tensorplay.Generator()
+                    if device.type == "cpu"
+                    else tensorplay.Generator(device=device)
+                )
+            except TypeError:
+                generator = tensorplay.Generator()
             generator.manual_seed(seed)
             self._generators[request_id] = generator
         return generator

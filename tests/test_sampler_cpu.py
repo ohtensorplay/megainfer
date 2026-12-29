@@ -262,3 +262,51 @@ def test_top_logprobs_require_logprobs() -> None:
 
     with pytest.raises(RequestContractError, match="requires logprobs"):
         SamplingParams(top_logprobs=2)
+
+
+def test_portable_sampler_vectorized_greedy_and_topk_topp_batches(
+    sampler: Sampler,
+) -> None:
+    """Portable/DCU batched greedy and top-k/top-p fast paths handle full & partial rows."""
+    logits = tensorplay.tensor(
+        [
+            [0.1, 4.0, 0.2, 0.3],
+            [5.0, 0.1, 0.2, 0.3],
+            [0.1, 0.2, 0.3, 6.0],
+        ],
+        dtype=tensorplay.float32,
+    )
+    greedy_all = sampler.sample(
+        logits,
+        (SamplingParams(temperature=0.0),) * 3,
+        ("g0", "g1", "g2"),
+        ((), (), ()),
+    )
+    assert greedy_all.tolist() == [1, 0, 3]
+
+    greedy_partial = sampler.sample(
+        logits,
+        (SamplingParams(temperature=0.0), None, SamplingParams(temperature=0.0)),
+        ("g0", "g1", "g2"),
+        ((), (), ()),
+    )
+    assert greedy_partial.tolist() == [1, -1, 3]
+
+    # Batched unseeded top-k + top-p stochastic path selects only top-2 candidates
+    peak_logits = tensorplay.tensor(
+        [
+            [-100.0, 10.0, 9.5, -100.0],
+            [9.8, -100.0, -100.0, 10.0],
+            [-100.0, -100.0, 10.0, 9.9],
+        ],
+        dtype=tensorplay.float32,
+    )
+    stoch = sampler.sample(
+        peak_logits,
+        (SamplingParams(temperature=0.7, top_k=2, top_p=0.95),) * 3,
+        ("s0", "s1", "s2"),
+        ((), (), ()),
+    )
+    assert int(stoch[0]) in (1, 2)
+    assert int(stoch[1]) in (0, 3)
+    assert int(stoch[2]) in (2, 3)

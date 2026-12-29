@@ -13,8 +13,8 @@ import tensorplay as tp
 
 MEGAINFER_ROOT = Path(__file__).resolve().parents[1]
 MEGAINFER_SRC = MEGAINFER_ROOT / "src" / "megainfer"
-MEGAMODELS_SRC = MEGAINFER_ROOT.parent / "megaModels" / "src"
-MEGARECIPES_SRC = MEGAINFER_ROOT.parent / "megaRecipes" / "src"
+MEGAMODEL_SRC = MEGAINFER_ROOT.parent / "megaModel" / "src"
+MEGARECIPE_SRC = MEGAINFER_ROOT.parent / "megaRecipe" / "src"
 
 
 def _top_level_imports(py_file: Path) -> set[str]:
