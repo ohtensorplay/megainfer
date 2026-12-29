@@ -185,7 +185,7 @@ def capped_swiglu_cuda(
     """Apply Inkling's capped SwiGLU to separate or interleaved expert rows."""
     rows, width = gate.shape
     output = tensorplay.empty(gate.shape, dtype=gate.dtype, device=gate.device)
-    block = 128
+    block = 512 if (gate_cap <= 0 and up_cap <= 0 and width >= 512) else 128
     _capped_swiglu_kernel[(rows, triton.cdiv(width, block))](
         gate,
         up,

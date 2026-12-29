@@ -320,6 +320,8 @@ def _pick_tuning(m: int, n: int, k: int) -> dict:
         # split; the long-K down projection needs the most.
         if k >= 8192:
             block_n, block_k, split_k, warps, stages = 32, 256, 4, 4, 2
+        elif k <= 512:
+            block_n, block_k, split_k, warps, stages = 64, 128, 1, 4, 3
         elif n <= 4608:
             block_n, block_k, split_k, warps, stages = 64, 256, 2, 8, 3
         else:
@@ -411,46 +413,37 @@ def int4_dequant_gemm(
     block_m = plan["block_m"]
     if block_m < 16:
         block_m = 16
-    plan["block_m"] = block_m
+    block_n = plan["block_n"]
     block_k = int(plan["block_k"])
     while block_k > group_size and (block_k > k or k % block_k != 0):
         block_k //= 2
-    plan["block_k"] = max(group_size, block_k)
-    splits = _split_k(plan, n, k)
-    k_per_slice = triton.cdiv(k, splits)
-    k_per_slice = triton.cdiv(k_per_slice, plan["block_k"]) * plan["block_k"]
+    block_k = max(group_size, block_k)
+    splits = max(1, min(plan["split_k"], k // block_k))
+    k_per_slice = ((k + splits - 1) // splits + block_k - 1) // block_k * block_k
 
-    n_tiles = triton.cdiv(n, plan["block_n"])
-    m_tiles = triton.cdiv(m, block_m)
+    n_tiles = (n + block_n - 1) // block_n
+    m_tiles = (m + block_m - 1) // block_m
     out_cols = n // 2 if fuse_silu_pairs else n
     out = tensorplay.empty(
         (m, out_cols), dtype=x.dtype, device=x.device
     )
     if splits > 1:
-        # Partial rows are addressed as ``pid_k * BLOCK_M + m_offs`` with the
-        # global row offset, so K slice 0 of the second M tile already starts at
-        # row BLOCK_M: the buffer holds ``splits + m_tiles - 1`` blocks, not
-        # ``splits``.  Short prompts (m = 17..32) take the decode plan, which
-        # splits K with m_tiles = 2, and used to run off the end of this buffer.
         partial = tensorplay.empty(
             (splits * m_tiles * block_m, n),
             dtype=tensorplay.float32,
             device=x.device,
         )
+        counters = reserve_split_counters(x.device)
+        self_reduce = (
+            SELF_REDUCE_ENABLED
+            and m_tiles * n_tiles <= int(counters.shape[0])
+        )
+        if fuse_silu_pairs and not self_reduce:
+            raise ValueError("paired silu fusion needs the in-kernel split fold")
     else:
         partial = out
-    counters = reserve_split_counters(x.device)
-    # The in-kernel fold needs one counter per output tile; when a caller asks
-    # for a shape larger than the reserved slots, keep the separate reduce pass.
-    self_reduce = (
-        SELF_REDUCE_ENABLED
-        and splits > 1
-        and m_tiles * n_tiles <= int(counters.shape[0])
-    )
-    if fuse_silu_pairs and splits > 1 and not self_reduce:
-        # The stand-alone reduce pass writes a full-width tile and cannot apply
-        # the paired activation, so the fused path needs the in-kernel fold.
-        raise ValueError("paired silu fusion needs the in-kernel split fold")
+        counters = out
+        self_reduce = False
 
     grid = (n_tiles, m_tiles, splits)
     _int4_gemm_kernel[grid](
@@ -465,15 +458,15 @@ def int4_dequant_gemm(
         N=n,
         GROUP=group_size,
         BLOCK_M=block_m,
-        BLOCK_N=plan["block_n"],
-        BLOCK_K=plan["block_k"],
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
         K_PER_SLICE=k_per_slice,
         SPLIT_K=splits,
         NIBBLE_MAJOR=True,
         NUM_N_TILES=n_tiles,
         SELF_REDUCE=self_reduce,
         N_OUT=out_cols,
-        OUT_N=plan["block_n"] // 2 if fuse_silu_pairs else plan["block_n"],
+        OUT_N=block_n // 2 if fuse_silu_pairs else block_n,
         FUSE_SILU_PAIRS=fuse_silu_pairs,
         DEQUANT_BF16=(
             DEQUANT_BF16 and x.dtype == tensorplay.bfloat16

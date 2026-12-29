@@ -30,6 +30,73 @@ from megainfer.kernels.moe_grouped_route import _moe_route_count_kernel
 
 
 @triton.jit
+def _small_grouped_route_and_tiles_kernel(
+    flat_ids_ptr,
+    sorted_token_ptr,
+    route_to_row_ptr,
+    tiles_ptr,
+    CAPACITY: tl.constexpr,
+    CAP_BLOCK: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    EXPERT_BLOCK: tl.constexpr,
+    GRID_ROWS: tl.constexpr,
+    TILE_BLOCK: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    ADAPTIVE: tl.constexpr,
+):
+    """Fused 1-CTA count + prefix-sum + route sort + tile table for small batches."""
+    routes = tl.arange(0, CAP_BLOCK)
+    route_mask = routes < CAPACITY
+    experts = tl.arange(0, EXPERT_BLOCK)
+    expert_mask = experts < NUM_EXPERTS
+
+    e_ids = tl.load(flat_ids_ptr + routes, mask=route_mask, other=-1)
+    match = (e_ids[:, None] == experts[None, :]) & route_mask[:, None] & expert_mask[None, :]
+    match_i32 = match.to(tl.int32)
+    counts = tl.sum(match_i32, axis=0)
+    row_starts = tl.cumsum(counts, axis=0) - counts
+
+    use_grouped = tl.full((), 1, dtype=tl.int32)
+    if ADAPTIVE:
+        active_experts = tl.sum((counts > 0).to(tl.int32), axis=0)
+        use_grouped = (active_experts * 3 <= CAPACITY).to(tl.int32)
+        tl.store(tiles_ptr, use_grouped)
+
+    slots_in_expert = tl.cumsum(match_i32, axis=0) - 1
+    sorted_rows = tl.sum(tl.where(match, row_starts[None, :] + slots_in_expert, 0), axis=1)
+    if ADAPTIVE:
+        out_r2r = tl.where(use_grouped != 0, sorted_rows, routes)
+        tl.store(route_to_row_ptr + routes, out_r2r, mask=route_mask)
+        tl.store(sorted_token_ptr + sorted_rows, routes // TOP_K, mask=route_mask & (use_grouped != 0))
+    else:
+        tl.store(route_to_row_ptr + routes, sorted_rows, mask=route_mask)
+        tl.store(sorted_token_ptr + sorted_rows, routes // TOP_K, mask=route_mask)
+
+    expert_tiles = tl.cdiv(counts, BLOCK_M)
+    tile_ends = tl.cumsum(expert_tiles, axis=0)
+    tile_starts = tile_ends - expert_tiles
+    t_idx = tl.arange(0, TILE_BLOCK)
+    t_mask = t_idx < GRID_ROWS
+    owns = (
+        (t_idx[:, None] >= tile_starts[None, :])
+        & (t_idx[:, None] < tile_ends[None, :])
+        & expert_mask[None, :]
+    )
+    t_expert = tl.sum(tl.where(owns, experts[None, :] + 1, 0), axis=1) - 1
+    t_offset = (t_idx[:, None] - tile_starts[None, :]) * BLOCK_M
+    t_row_start = tl.sum(tl.where(owns, row_starts[None, :] + t_offset, 0), axis=1)
+    t_row_count = tl.minimum(
+        tl.sum(tl.where(owns, counts[None, :] - t_offset, 0), axis=1),
+        BLOCK_M,
+    )
+    base_ptrs = tiles_ptr + (t_idx + 1) * 3
+    tl.store(base_ptrs, t_expert, mask=t_mask)
+    tl.store(base_ptrs + 1, t_row_start, mask=t_mask)
+    tl.store(base_ptrs + 2, t_row_count, mask=t_mask)
+
+
+@triton.jit
 def _small_grouped_int4_tiles(
     expert_counts_ptr,
     tiles_ptr,
@@ -183,90 +250,153 @@ def _grouped_int4_gemm_kernel(
         k_begin = split_k_index * K_PER_SLICE
         k_end = tl.minimum(k_begin + K_PER_SLICE, k_size)
         k_start = k_begin
-        while k_start < k_end:
-            # Even-k codes live in the low nibbles, odd-k codes in the high
-            # nibbles of the same bytes.  Running one dot per nibble plane
-            # keeps the k order consistent between x and W without any
-            # interleave.
-            k_evens = k_start + 2 * tl.arange(0, HALF_K)
-            k_odds = k_evens + 1
-            # ``k_size`` need not be a multiple of ``BLOCK_K`` (Gemma-4's MoE
-            # down projection has K=704).  Mask the tail columns explicitly:
-            # reading past the packed row would mix in the next row's codes,
-            # scales and activations, which can poison the reduction with
-            # NaN/inf from uninitialised memory.
-            even_valid = k_evens < k_size
-            odd_valid = k_odds < k_size
-            byte_valid = even_valid | odd_valid
-            byte_tile = tl.load(
-                packed_base
-                + n_offsets[:, None] * (k_size // 2)
-                + k_evens[None, :] // 2,
-                mask=n_valid[:, None] & byte_valid[None, :],
-                other=0,
-            )
-            if BROADCAST_SCALE and group_size % BLOCK_K == 0:
-                meta = scale_base + (k_start // group_size) * n_size * 2 + n_offsets * 2
-                scale = tl.load(meta, mask=n_valid, other=0.0).to(tl.float32)[:, None]
-                zero = tl.load(meta + 1, mask=n_valid, other=0.0).to(tl.float32)[:, None]
-                weight_even = ((byte_tile & 0xF).to(tl.float32) - zero) * scale
-                weight_odd = (((byte_tile >> 4) & 0xF).to(tl.float32) - zero) * scale
-            else:
-                meta_even = (
+        if (
+            BLOCK_K % group_size == 0
+            and k_size % BLOCK_K == 0
+            and x_ptr.dtype.element_ty == tl.bfloat16
+        ):
+            NG: tl.constexpr = BLOCK_K // group_size
+            HALF_GROUP: tl.constexpr = group_size // 2
+            half_offs_local = tl.arange(0, HALF_K)
+            even_offs_local = 2 * half_offs_local
+            odd_offs_local = even_offs_local + 1
+            g_offs_local = tl.arange(0, NG)
+            while k_start < k_end:
+                byte_tile = tl.load(
+                    packed_base
+                    + n_offsets[:, None] * (k_size // 2)
+                    + (k_start // 2)
+                    + half_offs_local[None, :],
+                    mask=n_valid[:, None],
+                    other=0,
+                )
+                meta_g = (
                     scale_base
-                    + (k_evens // group_size)[None, :] * n_size * 2
+                    + (k_start // group_size + g_offs_local)[None, :] * (n_size * 2)
                     + n_offsets[:, None] * 2
                 )
-                meta_odd = (
-                    scale_base
-                    + (k_odds // group_size)[None, :] * n_size * 2
-                    + n_offsets[:, None] * 2
+                sc_g = tl.load(meta_g, mask=n_valid[:, None], other=0.0).to(tl.bfloat16)
+                zp_g = tl.load(meta_g + 1, mask=n_valid[:, None], other=0.0).to(tl.bfloat16)
+                even_codes = tl.reshape(
+                    (byte_tile & 0xF).to(tl.bfloat16), (BLOCK_N, NG, HALF_GROUP)
                 )
-                scale_even = tl.load(
-                    meta_even,
-                    mask=n_valid[:, None] & byte_valid[None, :],
+                odd_codes = tl.reshape(
+                    ((byte_tile >> 4) & 0xF).to(tl.bfloat16), (BLOCK_N, NG, HALF_GROUP)
+                )
+                weight_even = tl.reshape(
+                    (even_codes - zp_g[:, :, None]) * sc_g[:, :, None],
+                    (BLOCK_N, HALF_K),
+                )
+                weight_odd = tl.reshape(
+                    (odd_codes - zp_g[:, :, None]) * sc_g[:, :, None],
+                    (BLOCK_N, HALF_K),
+                )
+                x_even = tl.load(
+                    x_ptr + token_ids[:, None] * k_size + k_start + even_offs_local[None, :],
+                    mask=rows_valid[:, None],
                     other=0.0,
                 )
-                zero_even = tl.load(
-                    meta_even + 1,
-                    mask=n_valid[:, None] & byte_valid[None, :],
+                x_odd = tl.load(
+                    x_ptr + token_ids[:, None] * k_size + k_start + odd_offs_local[None, :],
+                    mask=rows_valid[:, None],
                     other=0.0,
                 )
-                scale_odd = tl.load(
-                    meta_odd,
+                acc = tl.dot(x_even, tl.trans(weight_even), acc)
+                acc = tl.dot(x_odd, tl.trans(weight_odd), acc)
+                k_start += BLOCK_K
+        else:
+            while k_start < k_end:
+                # Even-k codes live in the low nibbles, odd-k codes in the high
+                # nibbles of the same bytes.  Running one dot per nibble plane
+                # keeps the k order consistent between x and W without any
+                # interleave.
+                k_evens = k_start + 2 * tl.arange(0, HALF_K)
+                k_odds = k_evens + 1
+                # ``k_size`` need not be a multiple of ``BLOCK_K`` (Gemma-4's MoE
+                # down projection has K=704).  Mask the tail columns explicitly:
+                # reading past the packed row would mix in the next row's codes,
+                # scales and activations, which can poison the reduction with
+                # NaN/inf from uninitialised memory.
+                even_valid = k_evens < k_size
+                odd_valid = k_odds < k_size
+                byte_valid = even_valid | odd_valid
+                byte_tile = tl.load(
+                    packed_base
+                    + n_offsets[:, None] * (k_size // 2)
+                    + k_evens[None, :] // 2,
                     mask=n_valid[:, None] & byte_valid[None, :],
+                    other=0,
+                )
+                if BROADCAST_SCALE and group_size % BLOCK_K == 0:
+                    meta = scale_base + (k_start // group_size) * n_size * 2 + n_offsets * 2
+                    scale = tl.load(meta, mask=n_valid, other=0.0).to(tl.float32)[:, None]
+                    zero = tl.load(meta + 1, mask=n_valid, other=0.0).to(tl.float32)[:, None]
+                    weight_even = ((byte_tile & 0xF).to(tl.float32) - zero) * scale
+                    weight_odd = (((byte_tile >> 4) & 0xF).to(tl.float32) - zero) * scale
+                elif BLOCK_K % group_size == 0:
+                    NG: tl.constexpr = BLOCK_K // group_size
+                    HALF_GROUP: tl.constexpr = group_size // 2
+                    g_offs = k_start // group_size + tl.arange(0, NG)
+                    g_valid = g_offs < (k_size // group_size)
+                    meta_g = (
+                        scale_base
+                        + g_offs[None, :] * (n_size * 2)
+                        + n_offsets[:, None] * 2
+                    )
+                    g_mask = n_valid[:, None] & g_valid[None, :]
+                    sc_g = tl.load(meta_g, mask=g_mask, other=0.0).to(tl.float32)
+                    zp_g = tl.load(meta_g + 1, mask=g_mask, other=0.0).to(tl.float32)
+                    even_codes = tl.reshape(
+                        (byte_tile & 0xF).to(tl.float32), (BLOCK_N, NG, HALF_GROUP)
+                    )
+                    odd_codes = tl.reshape(
+                        ((byte_tile >> 4) & 0xF).to(tl.float32), (BLOCK_N, NG, HALF_GROUP)
+                    )
+                    weight_even = tl.reshape(
+                        (even_codes - zp_g[:, :, None]) * sc_g[:, :, None],
+                        (BLOCK_N, HALF_K),
+                    )
+                    weight_odd = tl.reshape(
+                        (odd_codes - zp_g[:, :, None]) * sc_g[:, :, None],
+                        (BLOCK_N, HALF_K),
+                    )
+                else:
+                    meta_even = (
+                        scale_base
+                        + (k_evens // group_size)[None, :] * n_size * 2
+                        + n_offsets[:, None] * 2
+                    )
+                    scale_even = tl.load(
+                        meta_even,
+                        mask=n_valid[:, None] & byte_valid[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    zero_even = tl.load(
+                        meta_even + 1,
+                        mask=n_valid[:, None] & byte_valid[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    weight_even = ((byte_tile & 0xF).to(tl.float32) - zero_even) * scale_even
+                    weight_odd = (((byte_tile >> 4) & 0xF).to(tl.float32) - zero_even) * scale_even
+                weight_even = tl.where(even_valid[None, :], weight_even, 0.0)
+                weight_odd = tl.where(odd_valid[None, :], weight_odd, 0.0)
+                x_even = tl.load(
+                    x_ptr
+                    + token_ids[:, None] * k_size
+                    + k_evens[None, :],
+                    mask=rows_valid[:, None] & even_valid[None, :],
                     other=0.0,
                 )
-                zero_odd = tl.load(
-                    meta_odd + 1,
-                    mask=n_valid[:, None] & byte_valid[None, :],
+                x_odd = tl.load(
+                    x_ptr
+                    + token_ids[:, None] * k_size
+                    + k_odds[None, :],
+                    mask=rows_valid[:, None] & odd_valid[None, :],
                     other=0.0,
                 )
-                weight_even = (
-                    (byte_tile & 0xF).to(tl.float32) - zero_even.to(tl.float32)
-                ) * scale_even.to(tl.float32)
-                weight_odd = (
-                    ((byte_tile >> 4) & 0xF).to(tl.float32) - zero_odd.to(tl.float32)
-                ) * scale_odd.to(tl.float32)
-            weight_even = tl.where(even_valid[None, :], weight_even, 0.0)
-            weight_odd = tl.where(odd_valid[None, :], weight_odd, 0.0)
-            x_even = tl.load(
-                x_ptr
-                + token_ids[:, None] * k_size
-                + k_evens[None, :],
-                mask=rows_valid[:, None] & even_valid[None, :],
-                other=0.0,
-            )
-            x_odd = tl.load(
-                x_ptr
-                + token_ids[:, None] * k_size
-                + k_odds[None, :],
-                mask=rows_valid[:, None] & odd_valid[None, :],
-                other=0.0,
-            )
-            acc = tl.dot(x_even, tl.trans(weight_even.to(x_even.dtype)), acc)
-            acc = tl.dot(x_odd, tl.trans(weight_odd.to(x_odd.dtype)), acc)
-            k_start += BLOCK_K
+                acc = tl.dot(x_even, tl.trans(weight_even.to(x_even.dtype)), acc)
+                acc = tl.dot(x_odd, tl.trans(weight_odd.to(x_odd.dtype)), acc)
+                k_start += BLOCK_K
         if SPLIT_K > 1:
             partial_ptrs = (
                 partial_ptr
@@ -292,6 +422,133 @@ def _grouped_int4_gemm_kernel(
                 acc.to(out_ptr.dtype.element_ty),
                 mask=rows_valid[:, None] & n_valid[None, :],
             )
+
+
+@triton.jit
+def _grouped_int4_gate_up_silu_kernel(
+    x_ptr,
+    sorted_token_ptr,
+    tiles_ptr,
+    packed_ptr,
+    scale_zero_ptr,
+    out_ptr,
+    group_size: tl.constexpr,
+    k_size: tl.constexpr,
+    inter_size: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    HALF_K: tl.constexpr,
+):
+    """Fused grouped INT4 gate+up projection + SwiGLU epilogue (split-half layout)."""
+    global_row_block = tl.program_id(0)
+    column_block = tl.program_id(1)
+    tile_ptr = tiles_ptr + (global_row_block + 1) * 3
+    expert_index = tl.load(tile_ptr)
+    if expert_index >= 0:
+        sorted_row_base = tl.load(tile_ptr + 1)
+        row_offsets = tl.arange(0, BLOCK_M)
+        rows_valid = row_offsets < tl.load(tile_ptr + 2)
+        token_ids = tl.load(
+            sorted_token_ptr + sorted_row_base + row_offsets,
+            mask=rows_valid,
+            other=0,
+        )
+        n_gate = column_block * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_up = n_gate + inter_size
+        n_valid = n_gate < inter_size
+        n_total: tl.constexpr = inter_size * 2
+        packed_base = packed_ptr + expert_index * n_total * (k_size // 2)
+        scale_base = scale_zero_ptr + expert_index * (k_size // group_size) * n_total * 2
+
+        NG: tl.constexpr = BLOCK_K // group_size
+        HALF_GROUP: tl.constexpr = group_size // 2
+        half_offs = tl.arange(0, HALF_K)
+        even_offs = 2 * half_offs
+        odd_offs = even_offs + 1
+        g_offs = tl.arange(0, NG)
+
+        acc_gate = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        acc_up = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+        k_start = 0
+        while k_start < k_size:
+            x_even = tl.load(
+                x_ptr + token_ids[:, None] * k_size + k_start + even_offs[None, :],
+                mask=rows_valid[:, None],
+                other=0.0,
+            )
+            x_odd = tl.load(
+                x_ptr + token_ids[:, None] * k_size + k_start + odd_offs[None, :],
+                mask=rows_valid[:, None],
+                other=0.0,
+            )
+            g_col = (k_start // group_size + g_offs)[None, :] * (n_total * 2)
+            k_byte = (k_start // 2) + half_offs[None, :]
+
+            # Gate half
+            b_g = tl.load(
+                packed_base + n_gate[:, None] * (k_size // 2) + k_byte,
+                mask=n_valid[:, None],
+                other=0,
+            )
+            m_g = scale_base + g_col + n_gate[:, None] * 2
+            sc_g = tl.load(m_g, mask=n_valid[:, None], other=0.0).to(tl.bfloat16)
+            zp_g = tl.load(m_g + 1, mask=n_valid[:, None], other=0.0).to(tl.bfloat16)
+            wg_e = tl.reshape(
+                (tl.reshape((b_g & 0xF).to(tl.bfloat16), (BLOCK_N, NG, HALF_GROUP)) - zp_g[:, :, None])
+                * sc_g[:, :, None],
+                (BLOCK_N, HALF_K),
+            )
+            wg_o = tl.reshape(
+                (
+                    tl.reshape(((b_g >> 4) & 0xF).to(tl.bfloat16), (BLOCK_N, NG, HALF_GROUP))
+                    - zp_g[:, :, None]
+                )
+                * sc_g[:, :, None],
+                (BLOCK_N, HALF_K),
+            )
+            acc_gate = tl.dot(x_even, tl.trans(wg_e), acc_gate)
+            acc_gate = tl.dot(x_odd, tl.trans(wg_o), acc_gate)
+
+            # Up half
+            b_u = tl.load(
+                packed_base + n_up[:, None] * (k_size // 2) + k_byte,
+                mask=n_valid[:, None],
+                other=0,
+            )
+            m_u = scale_base + g_col + n_up[:, None] * 2
+            sc_u = tl.load(m_u, mask=n_valid[:, None], other=0.0).to(tl.bfloat16)
+            zp_u = tl.load(m_u + 1, mask=n_valid[:, None], other=0.0).to(tl.bfloat16)
+            wu_e = tl.reshape(
+                (tl.reshape((b_u & 0xF).to(tl.bfloat16), (BLOCK_N, NG, HALF_GROUP)) - zp_u[:, :, None])
+                * sc_u[:, :, None],
+                (BLOCK_N, HALF_K),
+            )
+            wu_o = tl.reshape(
+                (
+                    tl.reshape(((b_u >> 4) & 0xF).to(tl.bfloat16), (BLOCK_N, NG, HALF_GROUP))
+                    - zp_u[:, :, None]
+                )
+                * sc_u[:, :, None],
+                (BLOCK_N, HALF_K),
+            )
+            acc_up = tl.dot(x_even, tl.trans(wu_e), acc_up)
+            acc_up = tl.dot(x_odd, tl.trans(wu_o), acc_up)
+
+            k_start += BLOCK_K
+
+        activated = acc_gate * tl.sigmoid(acc_gate) * acc_up
+        out_ptrs = (
+            out_ptr
+            + (sorted_row_base + row_offsets)[:, None] * inter_size
+            + n_gate[None, :]
+        )
+        tl.store(
+            out_ptrs,
+            activated.to(out_ptr.dtype.element_ty),
+            mask=rows_valid[:, None] & n_valid[None, :],
+        )
 
 
 @triton.jit
@@ -811,7 +1068,9 @@ def routed_moe_grouped_int4(
     # the full (interleaved gate+up) output width.
     out_width13 = w13_packed.shape[1]
     device = hidden_states.device
-    flat_ids = topk_ids.reshape(-1).long()
+    flat_ids = topk_ids.reshape(-1)
+    if flat_ids.dtype != tensorplay.int64:
+        flat_ids = flat_ids.long()
     flat_gate = topk_weights.reshape(-1)
     if flat_gate.dtype != tensorplay.float32:
         flat_gate = flat_gate.float()
@@ -918,44 +1177,64 @@ def routed_moe_grouped_int4(
         grid_rows = capacity
         up_rows = down_rows = flat_ids
     else:
-        expert_counts.zero_()
-        expert_cursors.zero_()
-        count_block = 256
-        _moe_route_count_kernel[(triton.cdiv(capacity, count_block),)](
-            flat_ids,
-            expert_counts,
-            capacity,
-            BLOCK=count_block,
-            num_warps=4,
-        )
         expert_block = triton.next_power_of_2(num_experts)
+        cap_block = triton.next_power_of_2(capacity)
         if use_tiles:
             grid_rows = _small_tile_capacity(capacity, num_experts)
-            _small_grouped_int4_tiles[(grid_rows,)](
-                expert_counts,
+        else:
+            grid_rows = triton.cdiv(capacity, _UP_BLOCK_M) + num_experts - 1
+        if use_tiles and cap_block * expert_block <= 4096 and grid_rows <= 256:
+            _small_grouped_route_and_tiles_kernel[(1,)](
+                flat_ids,
+                sorted_token,
+                route_to_row,
                 tiles,
-                capacity,
-                num_experts,
-                expert_block,
-                _SMALL_BLOCK_M,
-                adaptive,
+                CAPACITY=capacity,
+                CAP_BLOCK=cap_block,
+                NUM_EXPERTS=num_experts,
+                EXPERT_BLOCK=expert_block,
+                GRID_ROWS=grid_rows,
+                TILE_BLOCK=triton.next_power_of_2(grid_rows),
+                TOP_K=top,
+                BLOCK_M=_SMALL_BLOCK_M,
+                ADAPTIVE=adaptive,
                 num_warps=4,
             )
         else:
-            grid_rows = triton.cdiv(capacity, _UP_BLOCK_M) + num_experts - 1
-        _int4_route_index_kernel[(capacity,)](
-            flat_ids,
-            expert_counts,
-            expert_cursors,
-            sorted_token,
-            route_to_row,
-            tiles,
-            num_experts=num_experts,
-            top_k=top,
-            EXPERT_BLOCK=expert_block,
-            ADAPTIVE=adaptive,
-            num_warps=1,
-        )
+            expert_counts.zero_()
+            expert_cursors.zero_()
+            count_block = 256
+            _moe_route_count_kernel[(triton.cdiv(capacity, count_block),)](
+                flat_ids,
+                expert_counts,
+                capacity,
+                BLOCK=count_block,
+                num_warps=4,
+            )
+            if use_tiles:
+                _small_grouped_int4_tiles[(grid_rows,)](
+                    expert_counts,
+                    tiles,
+                    capacity,
+                    num_experts,
+                    expert_block,
+                    _SMALL_BLOCK_M,
+                    adaptive,
+                    num_warps=4,
+                )
+            _int4_route_index_kernel[(capacity,)](
+                flat_ids,
+                expert_counts,
+                expert_cursors,
+                sorted_token,
+                route_to_row,
+                tiles,
+                num_experts=num_experts,
+                top_k=top,
+                EXPERT_BLOCK=expert_block,
+                ADAPTIVE=adaptive,
+                num_warps=1,
+            )
         up_rows = sorted_token
         down_rows = sorted_token if use_tiles else (
             workspace.identity_rows[:capacity]
@@ -964,37 +1243,75 @@ def routed_moe_grouped_int4(
         )
 
     block_k = min(_UP_BLOCK_K, hidden_size, intermediate_size)
-    _project_int4(
-        hidden_states.contiguous(),
-        up_rows,
-        flat_ids,
-        expert_counts,
-        tiles,
-        w13_packed,
-        w13_scale_zero,
-        gate_up,
-        up_partial,
-        capacity=capacity,
-        group_size=group_size,
-        num_experts=num_experts,
-        grid_rows=grid_rows,
-        split_count=split_up,
-        block_k=block_k,
-        top_k=top,
-        route_major=route_major,
-        use_tiles=use_tiles,
-        adaptive=adaptive,
+    x_in = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+    can_fuse_swiglu = (
+        use_tiles
+        and not route_major
+        and not adaptive
+        and split_up == 1
+        and not interleaved
+        and gate_softcap == 0.0
+        and up_softcap == 0.0
+        and getattr(cap_fn, "__name__", "") == "capped_swiglu_cuda"
+        and x_in.dtype == tensorplay.bfloat16
+        and block_k % group_size == 0
+        and hidden_size % block_k == 0
     )
-    if interleaved:
-        gate = gate_up[:, 0::2]
-        up = gate_up[:, 1::2]
-    else:
+    if can_fuse_swiglu:
         half = out_width13 // 2
-        gate = gate_up[:, :half]
-        up = gate_up[:, half:]
-    hidden_act = cap_fn(gate, up, gate_softcap, up_softcap).to(
-        hidden_states.dtype
-    )
+        hidden_act = gate_up.reshape(-1)[: capacity * half].reshape(capacity, half)
+        fuse_bn = 32 if half <= 1024 else _UP_BLOCK_N
+        _grouped_int4_gate_up_silu_kernel[
+            (grid_rows, (half + fuse_bn - 1) // fuse_bn)
+        ](
+            x_in,
+            up_rows,
+            tiles,
+            w13_packed,
+            w13_scale_zero,
+            hidden_act,
+            group_size=group_size,
+            k_size=hidden_size,
+            inter_size=half,
+            BLOCK_M=_SMALL_BLOCK_M,
+            BLOCK_N=fuse_bn,
+            BLOCK_K=block_k,
+            HALF_K=block_k // 2,
+            num_warps=4,
+            num_stages=2,
+        )
+    else:
+        _project_int4(
+            x_in,
+            up_rows,
+            flat_ids,
+            expert_counts,
+            tiles,
+            w13_packed,
+            w13_scale_zero,
+            gate_up,
+            up_partial,
+            capacity=capacity,
+            group_size=group_size,
+            num_experts=num_experts,
+            grid_rows=grid_rows,
+            split_count=split_up,
+            block_k=block_k,
+            top_k=top,
+            route_major=route_major,
+            use_tiles=use_tiles,
+            adaptive=adaptive,
+        )
+        if interleaved:
+            gate = gate_up[:, 0::2]
+            up = gate_up[:, 1::2]
+        else:
+            half = out_width13 // 2
+            gate = gate_up[:, :half]
+            up = gate_up[:, half:]
+        hidden_act = cap_fn(gate, up, gate_softcap, up_softcap)
+        if hidden_act.dtype != hidden_states.dtype:
+            hidden_act = hidden_act.to(hidden_states.dtype)
 
     # Only the up projection gathers inputs by token. The down projection
     # reads the activation rows in the order established by the up pass.
