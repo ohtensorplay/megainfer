@@ -1,11 +1,11 @@
 """Triton helpers for quantized KV caches.
 
-Covers the production vLLM schemes:
+Covers the supported KV quantization schemes:
 
 * FP8 static: ``q = fp8(x / scale)`` / ``x = q * scale``.
 * FP8 per-token-head: ``scale = max(absmax / QMAX, 1e-6)``.
-* INT4 per-token-head: asymmetric [0, 15] codes with the zero point steganographically
-  stored in the low 4 bits of the fp32 scale (as vLLM does).
+* INT4 per-token-head: asymmetric [0, 15] codes with the zero point stored in
+  the low 4 bits of the fp32 scale.
 * NVFP4: E2M1 4-bit codes with one E4M3 block scale per 16 elements.
 
 The fp8 variant is a compile-time constant so a kernel only specializes on the
@@ -19,7 +19,7 @@ import triton
 import triton.language as tl
 
 # ---------------------------------------------------------------------------
-# Randomized Hadamard transform (INT4 accuracy, mirrors vLLM's single_rht)
+# Randomized Hadamard transform (INT4 quantization rotation)
 # ---------------------------------------------------------------------------
 
 _RHT_CACHE: dict[tuple[int, str], tuple[tensorplay.Tensor, tensorplay.Tensor]] = {}
@@ -35,7 +35,7 @@ def get_rht_matrices(
     is a deterministic ``±1`` diagonal.  The forward transform is
     ``H @ (signs * x)``; the inverse is ``(H @ y) * signs / d``.  Both are
     cached per ``(head_dim, device)`` so no per-call allocation is needed.
-    ``head_dim`` must be a power of two, matching vLLM's constraint.
+    ``head_dim`` must be a power of two.
     """
     if head_dim <= 0 or head_dim & (head_dim - 1):
         raise ValueError(f"RHT requires a power-of-two head_dim, got {head_dim}")
@@ -83,8 +83,7 @@ def rht_query(query: tensorplay.Tensor, quant, head_dim: int) -> tensorplay.Tens
         return query
     matrix, signs = get_rht_matrices(head_dim, query.device)
     flat = query.float().reshape(-1, head_dim)
-    # vLLM forward RHT is H @ (signs ⊙ x); in row form that is
-    # (x ⊙ signs) @ H (H is symmetric).
+    # Forward RHT is H @ (signs * x); in row form that is (x * signs) @ H (H is symmetric).
     rotated = (flat * signs) @ matrix
     return rotated.to(query.dtype).reshape(query.shape)
 
@@ -143,8 +142,8 @@ def dequantize_fp8(value, scale):
 def quantize_fp8_dynamic(values, QUANT_MAX: tl.constexpr, FP8_DTYPE: tl.constexpr):
     """Return ``(q, scale)`` with a per-vector absmax scale.
 
-    ``values`` is a 1-D fp32 tile covering one (token, head) row.  ``scale``
-    mirrors vLLM's ``max(absmax / QMAX, 1e-6)``.
+    ``values`` is a 1-D fp32 tile covering one (token, head) row, with
+    ``scale = max(absmax / QMAX, 1e-6)``.
     """
     absmax = tl.max(tl.abs(values), axis=0)
     scale = tl.maximum(absmax / QUANT_MAX, 1e-6)

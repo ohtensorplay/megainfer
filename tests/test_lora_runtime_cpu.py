@@ -90,30 +90,31 @@ def test_packed_adapter_shapes_and_scaling(tmp_path: Path) -> None:
         dtype=tensorplay.float32,
         device="cpu",
     )
-    assert tuple(adapter.weights["qkv_proj"].lora_a.shape) == (3 * RANK, HIDDEN)
-    assert tuple(adapter.weights["qkv_proj"].lora_b.shape) == (
+    layer0 = adapter.layers[0]
+    assert tuple(layer0["qkv_proj"].lora_a.shape) == (3 * RANK, HIDDEN)
+    assert tuple(layer0["qkv_proj"].lora_b.shape) == (
         Q_WIDTH + 2 * KV_WIDTH,
         3 * RANK,
     )
-    assert tuple(adapter.weights["gate_up_proj"].lora_b.shape) == (
+    assert tuple(layer0["gate_up_proj"].lora_b.shape) == (
         2 * INTERMEDIATE,
         2 * RANK,
     )
-    assert tuple(adapter.weights["down_proj"].lora_b.shape) == (
+    assert tuple(layer0["down_proj"].lora_b.shape) == (
         HIDDEN,
         RANK,
     )
     # alpha / rank is folded into B exactly once.
     q_raw_b = raw["q_proj"][1]
     assert tensorplay.allclose(
-        adapter.weights["qkv_proj"].lora_b[:Q_WIDTH, :RANK],
+        layer0["qkv_proj"].lora_b[:Q_WIDTH, :RANK],
         q_raw_b * 2.0,
         atol=1e-6,
     )
     # Block-diagonal placement keeps q/k/v slices out of each other's columns.
     assert bool(
         tensorplay.all(
-            adapter.weights["qkv_proj"].lora_b[Q_WIDTH:, :RANK] == 0
+            layer0["qkv_proj"].lora_b[Q_WIDTH:, :RANK] == 0
         )
     )
 
@@ -231,7 +232,7 @@ def test_validation_failure_does_not_evict_lru_victim(tmp_path: Path) -> None:
     # Register but do not activate B, then give it an impossible rank.
     manager.load(tmp_path / "b", name="b", activate=False)
     b_id = manager._by_name["b"]
-    bad_weight = manager._adapters[b_id].weights["qkv_proj"]
+    bad_weight = manager._adapters[b_id].layers[0]["qkv_proj"]
     object.__setattr__(bad_weight, "rank", bad_weight.rank + 1)
     with pytest.raises(LoRAValidationError):
         manager.pin(LoRARequest(lora_name="b", lora_int_id=b_id))
@@ -267,7 +268,7 @@ def test_failed_bank_write_restores_evicted_adapter(
     assert manager._adapters[a["id"]].slot == 0
     assert manager._adapters[b_id].slot == -1
     assert manager._adapters[b_id].refs == 0
-    expected = manager._adapters[a["id"]].weights["qkv_proj"].lora_b
+    expected = manager._adapters[a["id"]].layers[0]["qkv_proj"].lora_b
     bank_slot = state.banks["qkv_proj"].b[0]
     assert bool(
         tensorplay.allclose(bank_slot[:, : expected.shape[1]], expected)

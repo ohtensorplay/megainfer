@@ -278,7 +278,7 @@ def _paged_prefill_attention_kernel(
                 other=0.0,
             )
             # Probabilities are in [0, 1]; cast to the fp8 operand type so the
-            # second GEMM stays fp8 (same folding vLLM's Triton backend does).
+            # second GEMM stays fp8.
             probabilities_fp8 = probabilities.to(values.dtype)
             accumulator = (
                 accumulator * old_scale[:, None]

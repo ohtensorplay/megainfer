@@ -11,7 +11,7 @@ from megainfer.runtime.kv_connector import (
     KVConnectorError,
     KVTransferHandle,
     KVTransferParams,
-    LocalKVConnector,
+    SharedMemoryKVConnector,
 )
 
 
@@ -37,22 +37,21 @@ def test_publish_promotes_only_full_pages() -> None:
     src = _cache()
     _fill(src, 0, 1.0)
     _fill(src, 1, 2.0)
-    connector = LocalKVConnector()
-
-    handle = connector.publish(
-        src,
-        request_id="req-1",
-        src_instance="prefill",
-        dst_instance="decode",
-        published_tokens=9,  # 2 full pages + 1 tail token
-        page_ids=(0, 1, 2),
-    )
-    assert handle.page_ids == (0, 1)
-    assert handle.published_tokens == 8
-    assert handle.tail_start == 9
-    assert handle.page_size == 4
-    assert len(handle.digest) == 64
-    assert connector.verify(handle, src) is True
+    with SharedMemoryKVConnector() as connector:
+        handle = connector.publish(
+            src,
+            request_id="req-1",
+            src_instance="prefill",
+            dst_instance="decode",
+            published_tokens=9,  # 2 full pages + 1 tail token
+            page_ids=(0, 1, 2),
+        )
+        assert handle.page_ids == (0, 1)
+        assert handle.published_tokens == 8
+        assert handle.tail_start == 9
+        assert handle.page_size == 4
+        assert len(handle.digest) == 64
+        assert connector.verify(handle, src) is True
 
 
 def test_apply_copies_exact_pages_and_preserves_untouched_pages() -> None:
@@ -61,58 +60,69 @@ def test_apply_copies_exact_pages_and_preserves_untouched_pages() -> None:
     _fill(src, 0, 3.0)
     _fill(src, 1, 4.0)
     _fill(dst, 2, 99.0)
-    connector = LocalKVConnector()
-    handle = connector.publish(
-        src,
-        request_id="req-2",
-        src_instance="prefill",
-        dst_instance="decode",
-        published_tokens=8,
-        page_ids=(0, 1),
-    )
+    with SharedMemoryKVConnector() as connector:
+        handle = connector.publish(
+            src,
+            request_id="req-2",
+            src_instance="prefill",
+            dst_instance="decode",
+            published_tokens=8,
+            page_ids=(0, 1),
+        )
 
-    applied = connector.apply(handle, src, dst, (2, 0))
-    assert applied == 8
-    assert dst.key[0, 2].tolist() == src.key[0, 0].tolist()
-    assert dst.value[0, 2].tolist() == src.value[0, 0].tolist()
-    assert dst.key[0, 0].tolist() == src.key[0, 1].tolist()
-    # The tail page was never imported.
-    assert dst.key[0, 3].tolist() == src.key[0, 3].tolist()
+        applied = connector.apply(handle, src, dst, (2, 0))
+        assert applied == 8
+        assert dst.key[0, 2].tolist() == src.key[0, 0].tolist()
+        assert dst.value[0, 2].tolist() == src.value[0, 0].tolist()
+        assert dst.key[0, 0].tolist() == src.key[0, 1].tolist()
+        # The tail page was never imported.
+        assert dst.key[0, 3].tolist() == src.key[0, 3].tolist()
 
 
 def test_apply_rejects_geometry_mismatch_and_short_page_table() -> None:
     src = _cache(num_layers=2)
     other = _cache(num_layers=3)
-    connector = LocalKVConnector()
-    handle = connector.publish(
-        src,
-        request_id="req-3",
-        src_instance="prefill",
-        dst_instance="decode",
-        published_tokens=4,
-        page_ids=(0,),
-    )
-    with pytest.raises(KVConnectorError, match="geometry mismatch"):
-        connector.apply(handle, src, other, (0,))
-    with pytest.raises(KVConnectorError, match="page table is too short"):
-        connector.apply(handle, src, src, ())
+    with SharedMemoryKVConnector() as connector:
+        handle = connector.publish(
+            src,
+            request_id="req-3",
+            src_instance="prefill",
+            dst_instance="decode",
+            published_tokens=4,
+            page_ids=(0,),
+        )
+        with pytest.raises(KVConnectorError, match="geometry mismatch"):
+            connector.apply(handle, src, other, (0,))
+        with pytest.raises(KVConnectorError, match="page table is too short"):
+            connector.apply(handle, src, src, ())
 
 
-def test_digest_detects_source_drift_after_publish() -> None:
+def test_digest_detects_corrupted_handle() -> None:
     src = _cache()
     _fill(src, 0, 5.0)
-    connector = LocalKVConnector()
-    handle = connector.publish(
-        src,
-        request_id="req-4",
-        src_instance="prefill",
-        dst_instance="decode",
-        published_tokens=4,
-        page_ids=(0,),
-    )
-    assert connector.verify(handle, src)
-    _fill(src, 0, 6.0)
-    assert not connector.verify(handle, src)
+    with SharedMemoryKVConnector() as connector:
+        handle = connector.publish(
+            src,
+            request_id="req-4",
+            src_instance="prefill",
+            dst_instance="decode",
+            published_tokens=4,
+            page_ids=(0,),
+        )
+        assert connector.verify(handle, src)
+        corrupted = KVTransferHandle(
+            request_id=handle.request_id,
+            src_instance=handle.src_instance,
+            dst_instance=handle.dst_instance,
+            geometry=handle.geometry,
+            page_ids=handle.page_ids,
+            published_tokens=handle.published_tokens,
+            tail_start=handle.tail_start,
+            digest="0" * 64,
+            connector=handle.connector,
+            transport_meta=handle.transport_meta,
+        )
+        assert not connector.verify(corrupted, src)
 
 
 def test_handle_validation_and_compatibility() -> None:
@@ -189,13 +199,13 @@ def test_transfer_params_rejects_malformed_wire_objects() -> None:
 
 def test_publish_rejects_tokens_beyond_page_table() -> None:
     src = _cache()
-    connector = LocalKVConnector()
-    with pytest.raises(KVConnectorError, match="exceed the page table"):
-        connector.publish(
-            src,
-            request_id="req-7",
-            src_instance="prefill",
-            dst_instance="decode",
-            published_tokens=16,
-            page_ids=(0, 1),
-        )
+    with SharedMemoryKVConnector() as connector:
+        with pytest.raises(KVConnectorError, match="exceed the page table"):
+            connector.publish(
+                src,
+                request_id="req-7",
+                src_instance="prefill",
+                dst_instance="decode",
+                published_tokens=16,
+                page_ids=(0, 1),
+            )

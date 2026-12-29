@@ -86,12 +86,6 @@ def nvfp4_outer_scale(amax: float, denominator: float = _NVFP4_DENOMINATOR) -> f
     return amax / denominator
 
 
-def nvfp4_outer_reciprocal(amax: float, denominator: float) -> float:
-    """Deprecated alias of :func:`nvfp4_outer_scale`."""
-
-    return nvfp4_outer_scale(amax, denominator)
-
-
 def _e4m3(value: Tensor) -> Tensor:
     """Round an FP32 tensor through FP8 E4M3, as the block scales are stored."""
 
@@ -283,7 +277,6 @@ __all__ = [
     "e2m1_lut",
     "int4_weight_mm",
     "mxfp8_scale",
-    "nvfp4_outer_reciprocal",
     "nvfp4_outer_scale",
     "pack_int4_weight",
     "roundtrip_mxfp8",

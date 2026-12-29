@@ -31,7 +31,7 @@ from megainfer.gateway.protocol import (
     send_frame,
 )
 from megainfer.observability import configure_logging
-from megainfer.observability_otel import configure_telemetry
+from tp_observability.otel import configure_telemetry
 from megainfer.profiling import (
     HOP_SENT,
     PREFILL_START,
@@ -1406,8 +1406,10 @@ def main() -> None:
     configure_logging(args.log_level)
     configure_telemetry(
         service_name="megainfer-worker",
+        service_version="0.2.0",
         replica_mode="process",
         process_kind="replica_worker",
+        prefix="megainfer",
     )
     channel = socket.socket(fileno=args.fd)
     channel.set_inheritable(False)

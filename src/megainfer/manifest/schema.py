@@ -10,7 +10,7 @@ topology inside the runtime:
 * ``kernels/`` — optional target-specific kernel artifacts pinned by SHA-256;
 * weights — standard HuggingFace ``.safetensors`` shards untouched.
 
-Nothing in this module imports TensorPlay, PyTorch, or transformers so cold
+Nothing in this module imports TensorPlay or external ML runtimes so cold
 verification, inspection, and CLI packing stay completely GPU-free.
 """
 
@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
-from megainfer.contracts._canonical import canonical_digest, canonical_value
+from mega_spec._canonical import canonical_digest, canonical_value
 
 MANIFEST_FILENAME = "manifest.json"
 MANIFEST_SCHEMA_VERSION = 1

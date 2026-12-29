@@ -48,7 +48,6 @@ def test_multilayer_loader_keeps_each_layer_distinct(tmp_path) -> None:
     assert loaded.layer_count == 3
     assert set(loaded.layers) == {0, 1, 2}
     assert set(loaded.layers[0]) == {"qkv_proj", "o_proj", "gate_up_proj", "down_proj"}
-    assert loaded.weights == {}  # flat view is only for single-layer adapters
     first = loaded.layers[0]["o_proj"].lora_b
     last = loaded.layers[2]["o_proj"].lora_b
     assert float((last - first).abs().sum()) > 0

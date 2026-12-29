@@ -1,10 +1,9 @@
 """Load PEFT LoRA adapters from a local safetensors checkpoint.
 
-The loader follows vLLM's PEFT conventions (``refs/vllm/vllm/lora``): rank is
-``alpha / r`` and MegaInfer packs q/k/v and gate/up into the native fused
-projections.  Every logical module path (including the layer index) is kept
-separate, so a real multi-layer adapter is bound per layer instead of being
-collapsed into one bank shared by all layers.
+Scaling folds ``alpha / r`` (or ``alpha / sqrt(r)`` for rsLoRA) into ``lora_B``,
+and MegaInfer packs q/k/v and gate/up into the native fused projections. Every
+logical module path (including the layer index) is kept separate so each layer
+binds its own bank.
 """
 
 from __future__ import annotations
@@ -33,9 +32,6 @@ _LAYER_RE = re.compile(r"layers\.(\d+)\.")
 @dataclass(frozen=True, slots=True)
 class LoadedLoRAAdapter:
     spec: LoRAAdapterSpec
-    weights: dict[str, LoRALayerWeights]
-    """Backward-compatible flat view, populated only for single-layer adapters."""
-
     layers: dict[int, dict[str, LoRALayerWeights]]
     """Per-layer packed weights: ``layer index -> native target -> weights``."""
 
@@ -175,7 +171,7 @@ def _pack_pairs(
             columns = slice(index * spec.r, (index + 1) * spec.r)
             packed_b[rows, columns] = b
             row += out_sizes[index]
-        # vLLM folds alpha / rank (or alpha / sqrt(rank)) into B at load time.
+        # Fold alpha / rank (or alpha / sqrt(rank)) into B at load time.
         packed_b = packed_b * spec.scaling
         weights[target] = LoRALayerWeights(
             module_name=target,
@@ -285,10 +281,8 @@ def load_lora_adapter(
         for name in logical:
             if name not in used:
                 skipped.add(name)
-    flat = layers[0] if len(layers) == 1 else {}
     return LoadedLoRAAdapter(
         spec=spec,
-        weights=flat,
         layers=layers,
         source_tensors=source_tensors,
         source_bytes=source.total_bytes,

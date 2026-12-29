@@ -22,17 +22,11 @@ from megainfer.model_source import (
     model_path_from_args,
 )
 
-# Backwards-compatible default for the documented Nanbeige example.
-DEFAULT_REPO_ID = "Nanbeige/Nanbeige4.2-3B"
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "repo_id",
-        nargs="?",
-        default=DEFAULT_REPO_ID,
-        help=f"local directory or Hub repo id (default: {DEFAULT_REPO_ID})",
+        help="local directory or Hub repo id (e.g. hf:Qwen/Qwen3-8B)",
     )
     add_model_source_args(parser)
     parser.add_argument("--quiet", action="store_true", help="do not print the path")

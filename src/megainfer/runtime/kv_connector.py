@@ -7,10 +7,9 @@ decode instance applies them into its own paged arena. Unpublished tail pages
 are excluded so a partial page never affects request correctness.
 
 Supported transports:
-- :class:`LocalKVConnector`: in-process copy between two caches (CPU or CUDA).
-- :class:`CudaIpcKVConnector`: same-node CUDA IPC handle sharing.
 - :class:`SharedMemoryKVConnector`: cross-process POSIX shared memory transport
   (with optional CUDA IPC fast path) supporting CPU and CUDA caches.
+- :class:`CudaIpcKVConnector`: same-node CUDA IPC handle sharing.
 - :class:`TcpKVConnector`: cross-process / cross-node framed TCP transport with
   SHA-256 integrity verification.
 - :class:`NcclKVConnector`: coalesced GPU-to-GPU NCCL point-to-point transport.
@@ -59,7 +58,7 @@ class KVTransferParams:
     do_remote_decode: bool = False
     remote_engine_id: str | None = None
     remote_request_id: str | None = None
-    connector: str = "local"
+    connector: str = "shm"
     handle: tuple[tuple[str, str], ...] = ()
 
     @classmethod
@@ -88,7 +87,7 @@ class KVTransferParams:
                 if params.get("remote_request_id") is None
                 else str(params["remote_request_id"])
             ),
-            connector=str(params.get("connector", "local")),
+            connector=str(params.get("connector", "shm")),
             handle=tuple(
                 (str(key), str(value))
                 for key, value in params.items()
@@ -104,7 +103,7 @@ class KVTransferParams:
             body["remote_engine_id"] = self.remote_engine_id
         if self.remote_request_id is not None:
             body["remote_request_id"] = self.remote_request_id
-        if self.connector != "local":
+        if self.connector != "shm":
             body["connector"] = self.connector
         body.update(self.handle)
         return body
@@ -243,78 +242,6 @@ class KVConnector(Protocol):
     ) -> int: ...
 
     def release(self, handle: KVTransferHandle) -> None: ...
-
-
-class LocalKVConnector:
-    """In-process connector: copies published pages into a decoder arena."""
-
-    def __init__(self, *, verify_digest: bool = True) -> None:
-        self._verify_digest = bool(verify_digest)
-
-    def publish(
-        self,
-        cache: PagedKVCache,
-        *,
-        request_id: str,
-        src_instance: str,
-        dst_instance: str,
-        published_tokens: int,
-        page_ids: tuple[int, ...],
-    ) -> KVTransferHandle:
-        geometry = KVCacheGeometry.from_cache(cache)
-        full_pages = published_tokens // geometry.page_size
-        if full_pages < 0 or full_pages > len(page_ids):
-            raise KVConnectorError("published tokens exceed the page table")
-        selected = tuple(page_ids[:full_pages])
-        digest = _pages_digest(cache, selected) if self._verify_digest else ""
-        return KVTransferHandle(
-            request_id=request_id,
-            src_instance=src_instance,
-            dst_instance=dst_instance,
-            geometry=geometry,
-            page_ids=selected,
-            published_tokens=full_pages * geometry.page_size,
-            tail_start=published_tokens,
-            digest=digest,
-            connector="local",
-        )
-
-    def verify(
-        self,
-        handle: KVTransferHandle,
-        src_cache: PagedKVCache,
-    ) -> bool:
-        """Check the source pages still match the published handle digest."""
-
-        if not self._verify_digest and not handle.digest:
-            return True
-        return _pages_digest(src_cache, handle.page_ids) == handle.digest
-
-    def apply(
-        self,
-        handle: KVTransferHandle,
-        src_cache: PagedKVCache,
-        dst_cache: PagedKVCache,
-        dst_page_ids: tuple[int, ...],
-    ) -> int:
-        if not handle.compatible_with(KVCacheGeometry.from_cache(dst_cache)):
-            raise KVConnectorError("KV cache geometry mismatch")
-        if not handle.compatible_with(KVCacheGeometry.from_cache(src_cache)):
-            raise KVConnectorError("KV cache geometry mismatch")
-        if len(dst_page_ids) < len(handle.page_ids):
-            raise KVConnectorError("destination page table is too short")
-        if not self.verify(handle, src_cache):
-            raise KVConnectorError("source pages drifted since publish")
-        src_pages = handle.page_ids
-        dst_pages = dst_page_ids[: len(src_pages)]
-        for src_page, dst_page in zip(src_pages, dst_pages):
-            dst_cache.key[:, dst_page].copy_(src_cache.key[:, src_page])
-            dst_cache.value[:, dst_page].copy_(src_cache.value[:, src_page])
-        return handle.published_tokens
-
-    def release(self, handle: KVTransferHandle) -> None:
-        # In-process pages are owned by their cache; nothing to free.
-        return None
 
 
 def _resolve_tp_dtype(dtype_str: str) -> Any:
@@ -589,20 +516,6 @@ class NcclKVConnector:
         return None
 
 
-def _pages_digest(cache: PagedKVCache, page_ids: tuple[int, ...]) -> str:
-    digest = hashlib.sha256()
-    for page in page_ids:
-        for tensor in (cache.key, cache.value):
-            payload = tensor[:, page]
-            digest.update(str(payload.dtype).encode())
-            digest.update(str(tuple(payload.shape)).encode())
-            # ``tolist`` works on both CPU and CUDA tensors without a dedicated
-            # byte-export API in the tensor runtime. Transport-level checksums
-            # remain the responsibility of remote connectors.
-            digest.update(repr(payload.tolist()).encode())
-    return digest.hexdigest()
-
-
 _DTYPE_BY_NAME: dict[str, tp.dtype] = {
     "tensorplay.float16": tp.float16,
     "float16": tp.float16,
@@ -802,7 +715,8 @@ class SharedMemoryKVConnector:
             except KVConnectorError:
                 pass
 
-        raw, digest = _pack_kv_pages(cache, selected)
+        raw, full_digest = _pack_kv_pages(cache, selected)
+        digest = full_digest if self._verify_digest else ""
         nbytes = len(raw)
         shm_name = ""
         if nbytes > 0:
@@ -850,6 +764,8 @@ class SharedMemoryKVConnector:
             return False
         try:
             raw = _read_shm_bytes(shm, nbytes)
+            if not self._verify_digest and not handle.digest:
+                return True
             return hashlib.sha256(raw).hexdigest() == handle.digest
         finally:
             shm.close()
@@ -1706,7 +1622,6 @@ __all__ = [
     "KVCacheGeometry",
     "KVTransferHandle",
     "KVTransferParams",
-    "LocalKVConnector",
     "MooncakeNixlConnector",
     "NcclKVConnector",
     "RDMAKVTransferBackend",

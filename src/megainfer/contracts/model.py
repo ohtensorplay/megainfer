@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from enum import Enum
 
-from megainfer.contracts._canonical import canonical_digest
+from mega_spec._canonical import canonical_digest
 
 
 class ModelContractError(ValueError):

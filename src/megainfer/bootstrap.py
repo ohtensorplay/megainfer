@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 
-from megainfer.contracts._canonical import canonical_value
+from mega_spec._canonical import canonical_value
 from megainfer.model_source import add_model_source_args, model_path_from_args
 from megainfer.observability import configure_logging
 from megainfer.runtime.engine import Engine, EngineConfig
@@ -92,7 +92,7 @@ def main() -> None:
         "--compile-min-speedup",
         type=float,
         default=1.05,
-        help="reject a compiled region below this measured speedup (0 admits every parity-clean bucket; diagnostic only)",
+        help="reject a compiled region below this measured speedup (0 admits every numerically clean bucket; diagnostic only)",
     )
     args = parser.parse_args()
     configure_logging()

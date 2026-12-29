@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from megainfer import observability_otel as otel
+from tp_observability import otel
 
 
 @pytest.fixture(autouse=True)

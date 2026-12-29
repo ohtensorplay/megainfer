@@ -3,7 +3,7 @@
 """Declarative runtime traits and universal media-processor binding for model families.
 
 Centralizes model-family runtime capabilities so ``runtime/engine.py`` never
-branches on hardcoded ``model_type`` strings or legacy per-model modules.
+branches on hardcoded ``model_type`` strings or per-model boilerplate modules.
 """
 
 from __future__ import annotations

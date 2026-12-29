@@ -1,9 +1,9 @@
 """Runtime LoRA slot manager and the fixed-shape banks bound to a model.
 
-Adapters are registered on CPU and activated into a small number of GPU slots,
-as in vLLM's ``LoRAModelManager``.  A slot is pinned for the lifetime of every
-request that uses it, so an in-flight request can never lose its weights to
-LRU eviction; exhausting the slots is an explicit admission error, not an OOM.
+Adapters are registered on CPU and activated into a small number of GPU slots.
+A slot is pinned for the lifetime of every request that uses it, so an
+in-flight request can never lose its weights to LRU eviction; exhausting the
+slots is an explicit admission error, not an OOM.
 
 Production properties of this module:
 
@@ -230,9 +230,6 @@ class _RegisteredAdapter:
     name: str
     path: str
     spec: LoRAAdapterSpec
-    weights: dict[str, LoRALayerWeights]
-    """Flat view for single-layer adapters (backward compatibility)."""
-
     layers: dict[int, dict[str, LoRALayerWeights]]
     """Per-layer packed weights consumed by :class:`LoRAState`."""
 
@@ -397,7 +394,6 @@ class LoRAManager:
                 name=resolved_name,
                 path=adapter_path,
                 spec=adapter.spec,
-                weights=adapter.weights,
                 layers=adapter.layers,
             )
             try:

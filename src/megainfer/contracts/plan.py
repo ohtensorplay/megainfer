@@ -4,7 +4,7 @@ import hashlib
 from dataclasses import dataclass, replace
 from enum import Enum
 
-from megainfer.contracts._canonical import canonical_digest, canonical_value
+from mega_spec._canonical import canonical_digest, canonical_value
 from megainfer.contracts.model import StateKind
 
 

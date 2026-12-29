@@ -1,13 +1,13 @@
 """Quantization schemes for the paged KV cache.
 
-The schemes mirror the production ``--kv-cache-dtype`` choices of vLLM:
+Supported ``--kv-cache-dtype`` schemes:
 
 * ``FP8_PER_TENSOR`` — one static scalar per K/V tensor, ``q = fp8(x/scale)``
-  on write and ``x ≈ q*scale`` on read (the vLLM uncalibrated default).
+  on write and ``x ≈ q*scale`` on read (uncalibrated default).
 * ``FP8_PER_HEAD`` — a calibrated static scale per KV head, loaded from a
-  checkpoint (llm-compressor ``attn_head`` strategy).
+  checkpoint (``attn_head`` strategy).
 * ``FP8_PER_TOKEN_HEAD`` — a dynamic scale per (token, KV head) computed on
-  write and stored inline in the cache block (vLLM's per-token-head mode).
+  write and stored inline in the cache block.
 * ``INT4_PER_TOKEN_HEAD`` — signed 4-bit KV with an inline per-token-head
   scale, two 4-bit values packed per byte.
 * ``NVFP4`` — E2M1 4-bit KV with an inline E8M0 block scale per 16 elements.
@@ -82,7 +82,7 @@ class KVQuantConfig:
     value_scale: float | tuple[float, ...] = 1.0
     mode: KVQuantMode = KVQuantMode.FP8_PER_TENSOR
     num_kv_heads: int = 0
-    # --- Q quantization / native fp8 attention (vLLM QuantFP8) ---
+    # --- Q quantization / native fp8 attention ---
     q_dtype: tensorplay.dtype | None = None
     q_scale: float | tuple[float, ...] = 1.0
     q_group: str = "per_tensor"  # "per_tensor" | "per_kv_head"

@@ -15,8 +15,8 @@ from megainfer.runtime.engine import Engine, EngineConfig
 from megainfer.runtime.kv_connector import (
     CudaIpcKVConnector,
     KVTransferHandle,
-    LocalKVConnector,
     NcclKVConnector,
+    SharedMemoryKVConnector,
 )
 from test_cpu_portable_engine import _write_tiny_llama_checkpoint
 
@@ -60,63 +60,65 @@ def test_two_engine_kv_transfer_matches_unified_replica_and_recovers_on_drift(
         )
         (baseline,) = prefill_engine.run_until_complete((req_base,))
 
-        # 2. Publish full KV pages from prefill_engine via LocalKVConnector.
-        connector = LocalKVConnector()
-        handle = prefill_engine.publish_kv_transfer(
-            connector,
-            prompt_ids,
-            request_id="prefill-req",
-            src_instance="prefill-0",
-            dst_instance="decode-0",
-        )
-        assert handle is not None
-        assert handle.published_tokens == 8
-        assert len(handle.page_ids) == 2
-
-        # 3. Import transferred pages into decode_engine and verify prefix hit + bit-identical tokens.
-        free_before = decode_engine.cache_manager.stats().free_pages
-        imported = decode_engine.import_kv_transfer(
-            connector,
-            handle,
-            prefill_engine.cache,
-            prompt_ids,
-        )
-        assert imported == 8
-        assert decode_engine.cache_manager.stats().free_pages == free_before - 2
-
-        req_decode = decode_engine.add_request(
-            prompt_ids,
-            request_id="decode-req",
-            max_new_tokens=4,
-            sampling=SamplingParams(temperature=0.0),
-        )
-        (transferred,) = decode_engine.run_until_complete((req_decode,))
-        assert transferred.token_ids == baseline.token_ids
-        assert decode_engine.cache_manager.stats().prefix is not None
-        assert decode_engine.cache_manager.stats().prefix.cached_pages >= 2
-
-        # 4. Corrupted handle degrades cleanly to 0 (miss/recompute) without leaking pages.
-        bad_handle = type(handle)(
-            request_id=handle.request_id,
-            src_instance=handle.src_instance,
-            dst_instance=handle.dst_instance,
-            geometry=handle.geometry,
-            page_ids=handle.page_ids,
-            published_tokens=handle.published_tokens,
-            tail_start=handle.tail_start,
-            digest="0" * 64,
-        )
-        free_before_bad = decode_engine.cache_manager.stats().free_pages
-        assert (
-            decode_engine.import_kv_transfer(
+        # 2. Publish full KV pages from prefill_engine via SharedMemoryKVConnector.
+        with SharedMemoryKVConnector() as connector:
+            handle = prefill_engine.publish_kv_transfer(
                 connector,
-                bad_handle,
+                prompt_ids,
+                request_id="prefill-req",
+                src_instance="prefill-0",
+                dst_instance="decode-0",
+            )
+            assert handle is not None
+            assert handle.published_tokens == 8
+            assert len(handle.page_ids) == 2
+
+            # 3. Import transferred pages into decode_engine and verify prefix hit + bit-identical tokens.
+            free_before = decode_engine.cache_manager.stats().free_pages
+            imported = decode_engine.import_kv_transfer(
+                connector,
+                handle,
                 prefill_engine.cache,
                 prompt_ids,
             )
-            == 0
-        )
-        assert decode_engine.cache_manager.stats().free_pages == free_before_bad
+            assert imported == 8
+            assert decode_engine.cache_manager.stats().free_pages == free_before - 2
+
+            req_decode = decode_engine.add_request(
+                prompt_ids,
+                request_id="decode-req",
+                max_new_tokens=4,
+                sampling=SamplingParams(temperature=0.0),
+            )
+            (transferred,) = decode_engine.run_until_complete((req_decode,))
+            assert transferred.token_ids == baseline.token_ids
+            assert decode_engine.cache_manager.stats().prefix is not None
+            assert decode_engine.cache_manager.stats().prefix.cached_pages >= 2
+
+            # 4. Corrupted handle degrades cleanly to 0 (miss/recompute) without leaking pages.
+            bad_handle = type(handle)(
+                request_id=handle.request_id,
+                src_instance=handle.src_instance,
+                dst_instance=handle.dst_instance,
+                geometry=handle.geometry,
+                page_ids=handle.page_ids,
+                published_tokens=handle.published_tokens,
+                tail_start=handle.tail_start,
+                digest="0" * 64,
+                connector=handle.connector,
+                transport_meta=handle.transport_meta,
+            )
+            free_before_bad = decode_engine.cache_manager.stats().free_pages
+            assert (
+                decode_engine.import_kv_transfer(
+                    connector,
+                    bad_handle,
+                    prefill_engine.cache,
+                    prompt_ids,
+                )
+                == 0
+            )
+            assert decode_engine.cache_manager.stats().free_pages == free_before_bad
     finally:
         prefill_engine.close()
         decode_engine.close()
@@ -179,18 +181,18 @@ def test_kv_transfer_handle_wire_roundtrip_and_connectors(tmp_path: Path) -> Non
         restored = KVTransferHandle.from_wire(wire)
         assert restored == handle
 
-        # Fast-mode LocalKVConnector skips host digest hashing while preserving geometry.
-        fast_conn = LocalKVConnector(verify_digest=False)
-        fast_handle = engine.publish_kv_transfer(
-            fast_conn,
-            prompt_ids,
-            request_id="wire-req-fast",
-            src_instance="prefill-0",
-            dst_instance="decode-0",
-        )
-        assert fast_handle is not None
-        assert fast_handle.digest == ""
-        assert fast_conn.verify(fast_handle, engine.cache) is True
+        # Fast-mode SharedMemoryKVConnector skips host digest hashing while preserving geometry.
+        with SharedMemoryKVConnector(verify_digest=False) as fast_conn:
+            fast_handle = engine.publish_kv_transfer(
+                fast_conn,
+                prompt_ids,
+                request_id="wire-req-fast",
+                src_instance="prefill-0",
+                dst_instance="decode-0",
+            )
+            assert fast_handle is not None
+            assert fast_handle.digest == ""
+            assert fast_conn.verify(fast_handle, engine.cache) is True
 
         # CudaIpcKVConnector validates CUDA requirement cleanly.
         assert isinstance(CudaIpcKVConnector(), CudaIpcKVConnector)

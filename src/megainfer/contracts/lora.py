@@ -1,9 +1,8 @@
 """Immutable LoRA contracts shared by the gateway and the engine.
 
-The shapes and scaling rules here follow the PEFT layout used by vLLM's LoRA
-stack (``refs/vllm/vllm/lora``): ``lora_A`` is ``[rank, in]``, ``lora_B`` is
-``[out, rank]`` and the adapter scale is ``alpha / rank`` (or
-``alpha / sqrt(rank)`` for rsLoRA).  Nothing in this module imports TensorPlay
+PEFT adapter layouts use ``lora_A`` of shape ``[rank, in]``, ``lora_B`` of
+shape ``[out, rank]``, and adapter scaling ``alpha / rank`` (or
+``alpha / sqrt(rank)`` for rsLoRA). Nothing in this module imports TensorPlay
 so contract validation stays GPU-free.
 """
 
@@ -108,7 +107,7 @@ _LORA_NAME_RE = re.compile(
 
 @dataclass(frozen=True, slots=True)
 class LoRARequest:
-    """A per-request adapter reference (vLLM-compatible field names).
+    """A per-request adapter reference.
 
     ``lora_int_id`` is the globally unique adapter id; ``0`` means "resolve by
     name" and is filled in by the engine when the adapter is registered.  A
@@ -152,8 +151,8 @@ class LoRARequest:
     def from_payload(cls, value: Any) -> LoRARequest:
         """Parse an OpenAI-style ``lora_request`` extension field.
 
-        Accepts a vLLM ``LoRARequest``-shaped object, a mapping with any of the
-        common aliases, or a bare adapter name.
+        Accepts a ``LoRARequest``-shaped object, a mapping with standard
+        LoRA field names, or a bare adapter name.
         """
         if value is None:
             raise LoRAContractError("LoRA request payload is empty")

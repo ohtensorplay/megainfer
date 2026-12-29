@@ -1,4 +1,4 @@
-"""Pure Manifest-First non-generative embedding executor (zero legacy BERT model)."""
+"""Pure Manifest-First non-generative dense embedding executor."""
 
 from __future__ import annotations
 

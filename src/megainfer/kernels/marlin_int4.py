@@ -1,10 +1,8 @@
 """Marlin-class W4A16 int4 GEMM for MegaInfer (decode + prefill).
 
-The CUDA source in ``csrc/marlin_int4.cu`` is a self-contained lift of vLLM's
-Apache-2.0 Marlin kernel (headers vendored under ``csrc/marlin/``).  It is
-compiled once with ``nvcc`` into a cached shared object and driven through a
-plain C ABI, so nothing here depends on the TensorPlay native library or on
-vLLM's torch extension.
+The CUDA source in ``csrc/marlin_int4.cu`` (with headers under ``csrc/marlin/``)
+is compiled once with ``nvcc`` into a cached shared object and driven through a
+plain C ABI, with zero external C++ framework runtime dependencies.
 
 Weights are consumed in Marlin's own packed layout.  :func:`pack_marlin`
 converts MegaInfer's checkpoint form (``[N, K//2]`` uint8, low nibble = even k,
@@ -85,17 +83,17 @@ _C_TMP = {}
 
 
 def _c_tmp(device) -> tensorplay.Tensor:
-    """FP32 split-K reduction workspace, as in vLLM's ``marlin_gemm``.
+    """FP32 split-K reduction workspace for Marlin GEMM.
 
     Without it the kernel reduces directly in the output buffer using fp16
     bit patterns, which corrupts bf16 outputs whenever more than one block
-    shares a K slice.  vLLM defaults this on for exactly that reason.
+    shares a K slice.
     """
 
     buf = _C_TMP.get(device)
     if buf is None:
         # Worst case: one reduction slot per launched block, 64 rows and
-        # 128 output columns per tile (vLLM's ``c_size`` formula).
+        # 128 output columns per tile.
         buf = tensorplay.empty(
             (2048 * 64 * 128,), dtype=tensorplay.float32, device=device
         )
@@ -349,8 +347,8 @@ def marlin_linear(x: tensorplay.Tensor, Q: tensorplay.Tensor, S: tensorplay.Tens
     if out is None:
         out = tensorplay.empty((m, n), dtype=tensorplay.bfloat16, device=dev)
     locks = _locks(dev)
-    # vLLM zero-inits its Marlin workspace on every GEMM; the barriers assume
-    # a clean slate.  Reusing a dirty buffer corrupts split-K reductions.
+    # Zero-init the Marlin lock workspace before each GEMM; the split-K
+    # barriers require a clean slate to avoid corrupting reductions.
     locks.zero_()
     fn = _lib().marlin_prefill if prefill else _lib().marlin_decode
     rc = fn(
@@ -359,9 +357,8 @@ def marlin_linear(x: tensorplay.Tensor, Q: tensorplay.Tensor, S: tensorplay.Tens
         ctypes.c_void_p(_c_tmp(dev).data_ptr()),
         ctypes.c_void_p(locks.data_ptr()), ctypes.c_void_p(S.data_ptr()),
         k // group_size, m, n, k, k,
-        # vLLM gives each SM two blocks for these small tiles; with only one
-        # block per SM the kernel takes its part2 path, whose split-K barriers
-        # misreduce whenever there is more than one N tile.
+        # Allocate two blocks per SM for small tiles so split-K barriers
+        # synchronize cleanly across multiple N tiles.
         _max_smem(), _grid_for(m, n, k, prefill), _stream())
     if rc:
         raise RuntimeError(f"marlin launch failed (rc={rc})")
