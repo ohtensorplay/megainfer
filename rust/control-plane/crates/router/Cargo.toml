@@ -6,6 +6,8 @@ license = "Apache-2.0"
 description = "Shared admission control, staleness budgets, model-version registry, data-plane leases, and worker-pool routing"
 
 [dependencies]
+mega-cp-protocol = { path = "../protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["full"] }
 tracing = "0.1"

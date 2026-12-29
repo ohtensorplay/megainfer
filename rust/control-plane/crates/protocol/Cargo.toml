@@ -8,5 +8,6 @@ description = "Shared IPC framing (MGLM/MGRL) and tensor-graph HTTP protocol typ
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }

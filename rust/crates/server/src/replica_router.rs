@@ -246,6 +246,110 @@ pub async fn router_status(State(state): State<crate::app::SharedState>) -> Resp
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RadixReplicaIdRequest {
+    pub replica_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RadixPlanRequest {
+    #[serde(default)]
+    pub prefix_hashes: Vec<String>,
+    #[serde(default)]
+    pub has_multimodal: bool,
+}
+
+pub async fn radix_register(
+    State(state): State<crate::app::SharedState>,
+    Json(spec): Json<mega_cp_router::radix_router::RadixReplicaSpec>,
+) -> Response {
+    match state.radix_router.register(spec) {
+        Ok(()) => Json(json!({"ok": true, "status": state.radix_router.snapshot()})).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": err}))).into_response(),
+    }
+}
+
+pub async fn radix_heartbeat(
+    State(state): State<crate::app::SharedState>,
+    Json(hb): Json<mega_cp_router::radix_router::ReplicaHeartbeat>,
+) -> Response {
+    if state.radix_router.heartbeat(hb) {
+        Json(json!({"ok": true})).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": "unknown replica_id"})),
+        )
+            .into_response()
+    }
+}
+
+pub async fn radix_drain(
+    State(state): State<crate::app::SharedState>,
+    Json(req): Json<RadixReplicaIdRequest>,
+) -> Response {
+    if state.radix_router.drain(&req.replica_id) {
+        Json(json!({"ok": true, "replica_id": req.replica_id, "draining": true})).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": "unknown replica_id"})),
+        )
+            .into_response()
+    }
+}
+
+pub async fn radix_activate(
+    State(state): State<crate::app::SharedState>,
+    Json(req): Json<RadixReplicaIdRequest>,
+) -> Response {
+    if state.radix_router.activate(&req.replica_id) {
+        Json(json!({"ok": true, "replica_id": req.replica_id, "draining": false})).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": "unknown replica_id"})),
+        )
+            .into_response()
+    }
+}
+
+pub async fn radix_deregister(
+    State(state): State<crate::app::SharedState>,
+    Json(req): Json<RadixReplicaIdRequest>,
+) -> Response {
+    if state.radix_router.deregister(&req.replica_id) {
+        Json(json!({"ok": true, "replica_id": req.replica_id})).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": "unknown replica_id"})),
+        )
+            .into_response()
+    }
+}
+
+pub async fn radix_plan(
+    State(state): State<crate::app::SharedState>,
+    Json(req): Json<RadixPlanRequest>,
+) -> Response {
+    match state
+        .radix_router
+        .plan_route(&req.prefix_hashes, req.has_multimodal)
+    {
+        Ok(plan) => Json(json!({"ok": true, "plan": plan})).into_response(),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn radix_status(State(state): State<crate::app::SharedState>) -> Response {
+    Json(state.radix_router.snapshot()).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +475,87 @@ mod tests {
         let worker = &snapshot["workers"][0];
         assert_eq!(worker["inflight"], 0, "failed relay must not leak capacity");
         assert_eq!(worker["failures"], 1);
+    }
+
+    #[test]
+    fn distributed_radix_router_plans_epd_and_respects_drain() {
+        use mega_cp_router::radix_router::{
+            DistributedRadixRouter, RadixReplicaSpec, ReplicaHeartbeat, ReplicaRole,
+        };
+
+        let router = DistributedRadixRouter::default();
+        router
+            .register(RadixReplicaSpec {
+                replica_id: "enc-0".into(),
+                url: "http://127.0.0.1:9100".into(),
+                role: ReplicaRole::Encoder,
+                capacity: 16,
+                kv_total_blocks: 64,
+                prefixes: vec![],
+            })
+            .unwrap();
+        router
+            .register(RadixReplicaSpec {
+                replica_id: "pf-warm".into(),
+                url: "http://127.0.0.1:9101".into(),
+                role: ReplicaRole::Prefill,
+                capacity: 32,
+                kv_total_blocks: 1024,
+                prefixes: vec!["h0".into(), "h1".into()],
+            })
+            .unwrap();
+        router
+            .register(RadixReplicaSpec {
+                replica_id: "pf-cold".into(),
+                url: "http://127.0.0.1:9102".into(),
+                role: ReplicaRole::Prefill,
+                capacity: 32,
+                kv_total_blocks: 1024,
+                prefixes: vec![],
+            })
+            .unwrap();
+        router
+            .register(RadixReplicaSpec {
+                replica_id: "dec-0".into(),
+                url: "http://127.0.0.1:9103".into(),
+                role: ReplicaRole::Decode,
+                capacity: 64,
+                kv_total_blocks: 2048,
+                prefixes: vec![],
+            })
+            .unwrap();
+
+        assert!(router.heartbeat(ReplicaHeartbeat {
+            replica_id: "dec-0".into(),
+            inflight: 2,
+            queue_depth: 1,
+            kv_used_blocks: 256,
+            kv_total_blocks: None,
+            prefixes: None,
+            healthy: Some(true),
+        }));
+
+        let epd = router
+            .plan_route(&["h0".into(), "h1".into()], true)
+            .unwrap();
+        assert_eq!(epd.mode, "epd");
+        assert_eq!(epd.encoder.as_ref().unwrap().replica_id, "enc-0");
+        assert_eq!(epd.prefill.as_ref().unwrap().replica_id, "pf-warm");
+        assert_eq!(epd.decode.replica_id, "dec-0");
+
+        // Draining pf-warm forces failover to pf-cold.
+        assert!(router.drain("pf-warm"));
+        let pd = router
+            .plan_route(&["h0".into(), "h1".into()], false)
+            .unwrap();
+        assert_eq!(pd.mode, "pd");
+        assert!(pd.encoder.is_none());
+        assert_eq!(pd.prefill.as_ref().unwrap().replica_id, "pf-cold");
+
+        assert!(router.activate("pf-warm"));
+        assert!(router.deregister("pf-cold"));
+        let snap = router.snapshot();
+        assert_eq!(snap["replica_count"], 3);
+        assert_eq!(snap["indexed_prefixes"], 2);
     }
 }

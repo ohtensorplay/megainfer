@@ -39,6 +39,8 @@ pub struct AppState {
     pub lease_tracker: crate::control_plane::LeaseTracker,
     pub weight_update: Option<Arc<crate::control_plane::WeightUpdateCoordinator>>,
     pub replica_router: Option<Arc<crate::replica_router::ReplicaRouter>>,
+    /// Distributed Radix / KV-aware multi-replica router and EPD/PD route planner.
+    pub radix_router: Arc<mega_cp_router::radix_router::DistributedRadixRouter>,
     pub stage_graph: Option<Arc<crate::stage_graph::StageGraphRuntime>>,
     /// Optional stateless tensor-graph / vision runtime mounted onto `/v1/vision/infer`
     /// and `/v1/graph/infer` on this same gateway.
@@ -101,6 +103,7 @@ impl AppState {
             lease_tracker: crate::control_plane::LeaseTracker::default(),
             weight_update: None,
             replica_router: None,
+            radix_router: Arc::new(mega_cp_router::radix_router::DistributedRadixRouter::default()),
             stage_graph: None,
             graph_backend: mega_cp_gateway::HttpGraphBackend::from_env().ok().flatten(),
         }

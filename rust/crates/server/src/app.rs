@@ -142,6 +142,31 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/router/ready", get(crate::replica_router::router_ready))
         .route("/router/status", get(crate::replica_router::router_status))
+        .route(
+            "/router/radix/register",
+            post(crate::replica_router::radix_register),
+        )
+        .route(
+            "/router/radix/heartbeat",
+            post(crate::replica_router::radix_heartbeat),
+        )
+        .route(
+            "/router/radix/drain",
+            post(crate::replica_router::radix_drain),
+        )
+        .route(
+            "/router/radix/activate",
+            post(crate::replica_router::radix_activate),
+        )
+        .route(
+            "/router/radix/deregister",
+            post(crate::replica_router::radix_deregister),
+        )
+        .route("/router/radix/plan", post(crate::replica_router::radix_plan))
+        .route(
+            "/router/radix/status",
+            get(crate::replica_router::radix_status),
+        )
         // In-process stage graph (opt-in via MEGAINFER_STAGE_TOPOLOGY).
         .route(
             "/stage/submit",

@@ -4,4 +4,6 @@
 pub mod admission;
 pub mod lease;
 pub mod pool;
+pub mod radix_router;
 pub mod registry;
+pub mod transport;
