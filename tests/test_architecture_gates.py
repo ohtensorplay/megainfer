@@ -247,3 +247,35 @@ def test_vlm_5d_conv3d_vision_tower_and_graph_runtime_embedding(tmp_path: Path) 
     model.wake_multimodal_towers()
     out2 = model.encode_images(packed, grid)
     assert tuple(out2.shape) == (4, 32)
+
+
+def test_all_12_canonical_backends_declared_and_wired() -> None:
+    """ProviderRegistry declares all 12 TensorPlay backends (8 in-tree + 4 plugins)."""
+    from megainfer.providers.registry import ALL_CANONICAL_BACKENDS, DEFAULT_REGISTRY
+
+    expected = {
+        "cpu",
+        "cuda",
+        "rocm",
+        "metax",
+        "corex",
+        "dcu",
+        "vulkan",
+        "mps",
+        "mlu",
+        "npu",
+        "musa",
+        "gcu",
+    }
+    assert len(ALL_CANONICAL_BACKENDS) == 12
+    assert set(ALL_CANONICAL_BACKENDS) == expected
+    assert expected.issubset(set(DEFAULT_REGISTRY.available))
+    for backend in ALL_CANONICAL_BACKENDS:
+        prov = DEFAULT_REGISTRY.select(device=f"{backend}:0")
+        assert prov.accelerator == backend
+        assert prov.effective_backends()
+    # Alias normalization checks.
+    assert DEFAULT_REGISTRY.select(device="hip:0").accelerator == "rocm"
+    assert DEFAULT_REGISTRY.select(provider="maca").accelerator == "metax"
+    assert DEFAULT_REGISTRY.select(provider="iluvatar").accelerator == "corex"
+    assert DEFAULT_REGISTRY.select(provider="cambricon").accelerator == "mlu"

@@ -5492,3 +5492,33 @@ class Engine:
             input_embeddings=input_embeddings,
             deepstack_embeddings=deepstack_embeddings,
         )
+
+    def verify_eagle3_tree_batch(
+        self,
+        *,
+        tree_tokens: tensorplay.Tensor,
+        target_logits: tensorplay.Tensor,
+        tree_spec: Any,
+        target_hidden: tensorplay.Tensor | None = None,
+        temperature: float = 0.0,
+        draft_probs: tensorplay.Tensor | None = None,
+    ) -> Any:
+        """Verify a batched ``[B, T]`` EAGLE-3 draft tree and update speculative metrics."""
+        from megainfer.manifest.mtp import verify_draft_tree_batched
+
+        result = verify_draft_tree_batched(
+            tree_tokens=tree_tokens,
+            target_logits=target_logits,
+            tree_spec=tree_spec,
+            target_hidden=target_hidden,
+            temperature=temperature,
+            draft_probs=draft_probs,
+        )
+        batch_size = int(tree_tokens.shape[0])
+        draft_nodes = max(0, int(tree_tokens.shape[1]) - 1)
+        self.metrics.speculative_draft_attempts += batch_size
+        self.metrics.speculative_draft_tokens += batch_size * draft_nodes
+        self.metrics.speculative_accepted_tokens += int(
+            result.accepted_lengths.sum().item()
+        )
+        return result

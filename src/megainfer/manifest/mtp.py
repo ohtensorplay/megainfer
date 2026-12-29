@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -479,9 +480,180 @@ class ManifestMultiTokenPredictor(nn.Module):
                 )
 
     def fuse_aux_hidden_states(self, tapped: Sequence[tp.Tensor]) -> tp.Tensor:
-        """EAGLE-3 multi-layer feature fusion: project concatenated layer taps to (T, H)."""
+        """EAGLE-3 multi-layer feature fusion: project concatenated layer taps to (..., H)."""
 
         return F.linear(tp.cat(tuple(tapped), dim=-1), self.fc_weight)
+
+    def rollout_draft_tree_batched(
+        self,
+        *,
+        root_tokens: tp.Tensor,
+        initial_hidden: tp.Tensor,
+        tree_spec: SpeculativeTreeSpec,
+        lm_head_weight: tp.Tensor,
+        context_lengths: tp.Tensor | None = None,
+        block_tables: tp.Tensor | None = None,
+        page_size: int = 16,
+        cache: PagedKVCache | None = None,
+        temperature: float = 0.0,
+    ) -> tuple[tp.Tensor, tp.Tensor, tp.Tensor]:
+        """Expand a batched EAGLE-3 draft tree for ``B >= 1`` sequences in parallel.
+
+        Each depth level expands all active parent nodes across the batch in a
+        single vectorized projection + tree-masked attention pass, selecting
+        top-k sibling branches per parent node according to ``tree_spec``.
+
+        Returns:
+            ``(tree_tokens, tree_draft_probs, tree_hidden)`` with shapes
+            ``[B, T]`` (int64), ``[B, T]`` (float32), and ``[B, T, H]``.
+        """
+
+        if root_tokens.ndim != 1:
+            raise ValueError("root_tokens must have shape [B]")
+        batch_size = int(root_tokens.shape[0])
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        device = self.device
+        tree_size = tree_spec.size
+        hidden_size = self.meta.hidden_size
+
+        if initial_hidden.ndim == 3 and self.eagle3:
+            # Accept [B, K, H] multi-layer taps directly.
+            taps = [initial_hidden[:, i, :] for i in range(int(initial_hidden.shape[1]))]
+            root_hidden = self.fuse_aux_hidden_states(taps)
+        elif initial_hidden.ndim == 2:
+            root_hidden = initial_hidden.to(device=device, dtype=self.dtype)
+        else:
+            raise ValueError(
+                "initial_hidden must have shape [B, H] or [B, num_taps, H]"
+            )
+
+        tree_tokens = tp.zeros((batch_size, tree_size), dtype=tp.int64, device=device)
+        tree_draft_probs = tp.ones(
+            (batch_size, tree_size), dtype=tp.float32, device=device
+        )
+        tree_hidden = tp.zeros(
+            (batch_size, tree_size, hidden_size), dtype=self.dtype, device=device
+        )
+        tree_tokens[:, 0].copy_(root_tokens.to(device=device, dtype=tp.int64))
+        tree_hidden[:, 0, :].copy_(root_hidden)
+
+        # Accumulate draft KV along the tree for exact tree-masked self-attention.
+        tree_k = tp.zeros(
+            (batch_size, tree_size, self.num_kv_heads, self.head_dim),
+            dtype=self.dtype,
+            device=device,
+        )
+        tree_v = tp.zeros_like(tree_k)
+        full_tree_mask = tree_spec.tree_mask_tensor(device=device)
+
+        # Expand level by level in topological order: parents at depth d produce
+        # children at depth d + 1.
+        for depth in range(tree_spec.max_depth):
+            parent_nodes = tuple(
+                node
+                for node in range(tree_size)
+                if tree_spec.depths[node] == depth and tree_spec.children[node]
+            )
+            if not parent_nodes:
+                continue
+            p_idx = tp.tensor(parent_nodes, dtype=tp.int64, device=device)
+            p_tokens = tree_tokens.index_select(1, p_idx)  # [B, P]
+            p_hidden = tree_hidden.index_select(1, p_idx)  # [B, P, H]
+            num_parents = len(parent_nodes)
+            flat_tokens = p_tokens.reshape(-1)
+            flat_hidden = p_hidden.reshape(-1, hidden_size)
+
+            emb = F.embedding(flat_tokens, self.embed_weight)
+            if self.meta.embedding_multiplier != 1.0:
+                emb = emb * self.meta.embedding_multiplier
+            if self.eagle3:
+                residual = flat_hidden
+                emb_normed = self._rms(emb, self.input_layernorm)
+                tgt_normed = (
+                    self._rms(flat_hidden, self.hidden_norm)
+                    if self.hidden_norm is not None
+                    else flat_hidden
+                )
+                normed = tp.cat((emb_normed, tgt_normed), dim=-1)
+            else:
+                if self.pre_fc_norm_embedding is not None:
+                    emb = self._rms(emb, self.pre_fc_norm_embedding)
+                tgt = (
+                    self._rms(flat_hidden, self.pre_fc_norm_hidden)
+                    if self.pre_fc_norm_hidden is not None
+                    else flat_hidden
+                )
+                fused = F.linear(tp.cat((emb, tgt), dim=-1), self.fc_weight)
+                residual = fused
+                normed = self._rms(fused, self.input_layernorm)
+
+            qkv = (
+                F.linear(normed, self.qkv_weight, self.qkv_bias)
+                if self.qkv_bias is not None
+                else F.linear(normed, self.qkv_weight)
+            )
+            q, k, v = qkv.split((self.q_width, self.kv_width, self.kv_width), dim=-1)
+            q = q.view(batch_size, num_parents, self.num_heads, self.head_dim)
+            k = k.view(batch_size, num_parents, self.num_kv_heads, self.head_dim)
+            v = v.view(batch_size, num_parents, self.num_kv_heads, self.head_dim)
+            if self.q_norm is not None and self.k_norm is not None:
+                qw = self.q_norm + 1.0 if self.offset_rms_norm else self.q_norm
+                kw = self.k_norm + 1.0 if self.offset_rms_norm else self.k_norm
+                q = F.rms_norm(q, (self.head_dim,), qw, self.eps)
+                k = F.rms_norm(k, (self.head_dim,), kw, self.eps)
+
+            # Write parent KV into tree_k/tree_v at parent node slots.
+            for slot_i, node_id in enumerate(parent_nodes):
+                tree_k[:, node_id].copy_(k[:, slot_i])
+                tree_v[:, node_id].copy_(v[:, slot_i])
+
+            # Attend to ancestor tree nodes (+ optional paged prefix KV cache).
+            sub_mask = full_tree_mask.index_select(0, p_idx)  # [P, T]
+            attn_out = batched_tree_attention(
+                q,
+                tree_k,
+                tree_v,
+                tree_mask=sub_mask,
+                scale=self.scale,
+                key_cache=None if cache is None else cache.layer(0)[0],
+                value_cache=None if cache is None else cache.layer(0)[1],
+                block_tables=block_tables,
+                context_lengths=context_lengths,
+                page_size=page_size,
+            )
+            proj = F.linear(
+                attn_out.reshape(batch_size * num_parents, -1),
+                self.o_proj_weight,
+            )
+            h_mid = residual + proj * self.meta.residual_multiplier
+            normed_mlp = self._rms(h_mid, self.post_attention_layernorm)
+            gu = F.linear(normed_mlp, self.gate_up_weight)
+            gate, up = gu.chunk(2, dim=-1)
+            mlp_out = F.linear(F.silu(gate) * up, self.down_proj_weight)
+            h_next_pre = h_mid + mlp_out * self.meta.residual_multiplier
+            h_next_norm = self._rms(h_next_pre, self.norm)
+            logits = self.compute_logits(h_next_norm, lm_head_weight).view(
+                batch_size, num_parents, -1
+            )
+            carry_mat = (h_next_pre if self.eagle3 else h_next_norm).view(
+                batch_size, num_parents, hidden_size
+            )
+            probs = tp.softmax(
+                logits.float() / (temperature if temperature > 0.0 else 1.0),
+                dim=-1,
+            )
+
+            for slot_i, node_id in enumerate(parent_nodes):
+                children = tree_spec.children[node_id]
+                fanout = len(children)
+                top_probs, top_ids = tp.topk(probs[:, slot_i, :], k=fanout, dim=-1)
+                for branch_k, child_id in enumerate(children):
+                    tree_tokens[:, child_id].copy_(top_ids[:, branch_k])
+                    tree_draft_probs[:, child_id].copy_(top_probs[:, branch_k])
+                    tree_hidden[:, child_id, :].copy_(carry_mat[:, slot_i, :])
+
+        return tree_tokens, tree_draft_probs, tree_hidden
 
     def _rms(self, x: tp.Tensor, weight: nn.Parameter) -> tp.Tensor:
         w = weight + 1.0 if self.offset_rms_norm else weight
@@ -697,4 +869,354 @@ def _read_eagle_aux_layers(source: Path) -> tuple[int, ...] | None:
     return None
 
 
-__all__ = ["ManifestMultiTokenPredictor"]
+@dataclass(frozen=True, slots=True)
+class SpeculativeTreeSpec:
+    """Static speculative draft tree topology for batched EAGLE-3 verification.
+
+    Node ``0`` is always the root (last verified token); every other node ``i``
+    has ``0 <= parents[i] < i`` in strict topological order.
+    """
+
+    parents: tuple[int, ...]
+    depths: tuple[int, ...]
+    children: tuple[tuple[int, ...], ...]
+    paths: tuple[tuple[int, ...], ...]
+
+    @property
+    def size(self) -> int:
+        return len(self.parents)
+
+    @property
+    def max_depth(self) -> int:
+        return max(self.depths) if self.depths else 0
+
+    @classmethod
+    def from_parents(cls, parents: Sequence[int]) -> SpeculativeTreeSpec:
+        p = tuple(int(v) for v in parents)
+        if not p or p[0] != -1:
+            raise ValueError("speculative tree must start with root parent -1")
+        n = len(p)
+        depths: list[int] = [0] * n
+        child_lists: list[list[int]] = [[] for _ in range(n)]
+        paths: list[tuple[int, ...]] = [(0,)]
+        for i in range(1, n):
+            parent = p[i]
+            if not (0 <= parent < i):
+                raise ValueError(
+                    f"node {i} has invalid parent {parent}; parents must be topological"
+                )
+            depths[i] = depths[parent] + 1
+            child_lists[parent].append(i)
+            paths.append((*paths[parent], i))
+        return cls(
+            parents=p,
+            depths=tuple(depths),
+            children=tuple(tuple(c) for c in child_lists),
+            paths=tuple(paths),
+        )
+
+    @classmethod
+    def chain(cls, length: int) -> SpeculativeTreeSpec:
+        if length < 1:
+            raise ValueError("chain tree length must be >= 1")
+        return cls.from_parents([-1, *range(length - 1)])
+
+    @classmethod
+    def eagle3_default(cls, *, width: int = 2, depth: int = 3) -> SpeculativeTreeSpec:
+        """Build a balanced EAGLE-3 fanout tree (root + depth levels)."""
+        if width < 1 or depth < 1:
+            raise ValueError("tree width and depth must be >= 1")
+        parents: list[int] = [-1]
+        frontier = [0]
+        for level in range(depth):
+            next_frontier: list[int] = []
+            # Keep deeper levels compact so total nodes stay graph-friendly.
+            branch_w = width if level < 2 else max(1, width // 2)
+            for parent in frontier:
+                for _ in range(branch_w):
+                    node_id = len(parents)
+                    parents.append(parent)
+                    next_frontier.append(node_id)
+            frontier = next_frontier
+        return cls.from_parents(parents)
+
+    def tree_mask_tensor(self, *, device: str | tp.device = "cpu") -> tp.Tensor:
+        """Return ``[T, T]`` bool mask where ``mask[i, j]`` iff ``j`` is an ancestor of ``i``."""
+        n = self.size
+        rows = [[False] * n for _ in range(n)]
+        for i, path in enumerate(self.paths):
+            for anc in path:
+                rows[i][anc] = True
+        return tp.tensor(rows, dtype=tp.bool, device=device)
+
+    def position_offsets_tensor(
+        self, *, device: str | tp.device = "cpu"
+    ) -> tp.Tensor:
+        return tp.tensor(self.depths, dtype=tp.int64, device=device)
+
+
+@dataclass(slots=True)
+class TreeVerificationResult:
+    """Result of batched EAGLE-3 tree verification across ``B`` sequences."""
+
+    accepted_tokens: tuple[tuple[int, ...], ...]
+    accepted_node_paths: tuple[tuple[int, ...], ...]
+    accepted_lengths: tp.Tensor
+    bonus_tokens: tp.Tensor
+    committed_hidden: tp.Tensor | None = None
+
+
+def batched_tree_attention(
+    query: tp.Tensor,
+    tree_k: tp.Tensor,
+    tree_v: tp.Tensor,
+    *,
+    tree_mask: tp.Tensor,
+    scale: float,
+    key_cache: tp.Tensor | None = None,
+    value_cache: tp.Tensor | None = None,
+    block_tables: tp.Tensor | None = None,
+    context_lengths: tp.Tensor | None = None,
+    page_size: int = 16,
+) -> tp.Tensor:
+    """Batched tree-masked GQA/MHA attention over paged prefix KV + candidate tree KV.
+
+    Args:
+        query: ``[B, Q, num_heads, head_dim]`` query states for tree nodes.
+        tree_k: ``[B, T, num_kv_heads, head_dim]`` candidate tree keys.
+        tree_v: ``[B, T, num_kv_heads, head_dim]`` candidate tree values.
+        tree_mask: ``[Q, T]`` boolean ancestor mask (True = visible).
+        scale: attention logit scale (``head_dim**-0.5``).
+        key_cache / value_cache: optional ``[num_pages, page_size, num_kv_heads, head_dim]``.
+        block_tables: optional ``[B, max_blocks]`` int32 page table.
+        context_lengths: optional ``[B]`` int32/int64 prefix lengths before root node.
+    """
+
+    batch_size, num_q, num_heads, head_dim = query.shape
+    num_kv_heads = int(tree_k.shape[2])
+    q_per_kv = num_heads // num_kv_heads
+    dtype = query.dtype
+    device = query.device
+
+    k_tree_exp = (
+        tree_k.repeat_interleave(q_per_kv, dim=2) if q_per_kv > 1 else tree_k
+    )
+    v_tree_exp = (
+        tree_v.repeat_interleave(q_per_kv, dim=2) if q_per_kv > 1 else tree_v
+    )
+
+    q_f = query.float().permute(0, 2, 1, 3)  # [B, H, Q, D]
+    kt_f = k_tree_exp.float().permute(0, 2, 1, 3)  # [B, H, T, D]
+    vt_f = v_tree_exp.float().permute(0, 2, 1, 3)  # [B, H, T, D]
+
+    tree_scores = tp.matmul(q_f, kt_f.transpose(-2, -1)) * float(scale)
+    mask_bc = tree_mask.to(device=device, dtype=tp.bool).unsqueeze(0).unsqueeze(0)
+    tree_scores = tree_scores.masked_fill(~mask_bc, -1e9)
+
+    has_prefix = (
+        key_cache is not None
+        and value_cache is not None
+        and block_tables is not None
+        and context_lengths is not None
+        and int(block_tables.shape[1]) > 0
+    )
+    if not has_prefix:
+        probs = tp.softmax(tree_scores, dim=-1)
+        out = tp.matmul(probs, vt_f)
+        return out.permute(0, 2, 1, 3).to(dtype)
+
+    assert key_cache is not None
+    assert value_cache is not None
+    assert block_tables is not None
+    assert context_lengths is not None
+
+    max_blocks = int(block_tables.shape[1])
+    max_prefix = max_blocks * int(page_size)
+    # Vectorized paged gather without host sync (graph-capture safe!).
+    flat_pages = block_tables.long().clamp(min=0)  # [B, max_blocks]
+    k_prefix = key_cache.index_select(0, flat_pages.reshape(-1)).view(
+        batch_size, max_prefix, num_kv_heads, head_dim
+    )
+    v_prefix = value_cache.index_select(0, flat_pages.reshape(-1)).view(
+        batch_size, max_prefix, num_kv_heads, head_dim
+    )
+    if q_per_kv > 1:
+        k_prefix = k_prefix.repeat_interleave(q_per_kv, dim=2)
+        v_prefix = v_prefix.repeat_interleave(q_per_kv, dim=2)
+    kp_f = k_prefix.float().permute(0, 2, 1, 3)  # [B, H, P, D]
+    vp_f = v_prefix.float().permute(0, 2, 1, 3)  # [B, H, P, D]
+
+    prefix_scores = tp.matmul(q_f, kp_f.transpose(-2, -1)) * float(scale)
+    pos_range = tp.arange(max_prefix, device=device, dtype=tp.int64).unsqueeze(0)
+    prefix_mask = pos_range < context_lengths.to(device=device, dtype=tp.int64).unsqueeze(1)
+    prefix_scores = prefix_scores.masked_fill(
+        ~prefix_mask[:, None, None, :], -1e9
+    )
+
+    all_scores = tp.cat((prefix_scores, tree_scores), dim=-1)
+    all_v = tp.cat((vp_f, vt_f), dim=-2)
+    probs = tp.softmax(all_scores, dim=-1)
+    out = tp.matmul(probs, all_v)
+    return out.permute(0, 2, 1, 3).to(dtype)
+
+
+def verify_draft_tree_batched(
+    *,
+    tree_tokens: tp.Tensor,
+    target_logits: tp.Tensor,
+    tree_spec: SpeculativeTreeSpec,
+    target_hidden: tp.Tensor | None = None,
+    temperature: float = 0.0,
+    draft_probs: tp.Tensor | None = None,
+    uniform_samples: tp.Tensor | None = None,
+) -> TreeVerificationResult:
+    """Verify batched ``[B, T]`` EAGLE-3 candidate trees against target logits ``[B, T, V]``.
+
+    Supports both exact greedy verification (``temperature == 0.0``, matching
+    autoregressive greedy decoding token-for-token) and lossless speculative
+    rejection sampling (``temperature > 0.0``) across arbitrary batch sizes
+    ``B >= 1``.
+    """
+
+    if tree_tokens.ndim != 2 or target_logits.ndim != 3:
+        raise ValueError("tree_tokens must be [B, T] and target_logits [B, T, V]")
+    batch_size, tree_size = int(tree_tokens.shape[0]), int(tree_tokens.shape[1])
+    if tree_size != tree_spec.size:
+        raise ValueError("tree_tokens width does not match tree_spec.size")
+    device = tree_tokens.device
+
+    tokens_cpu = tree_tokens.detach().to("cpu").tolist()
+    accepted_tokens_list: list[tuple[int, ...]] = []
+    accepted_paths_list: list[tuple[int, ...]] = []
+    accepted_lengths_list: list[int] = []
+    bonus_tokens_list: list[int] = []
+    leaf_nodes: list[int] = []
+
+    if temperature <= 0.0:
+        target_argmax = tp.argmax(target_logits, dim=-1).detach().to("cpu").tolist()
+        for b in range(batch_size):
+            cur = 0
+            path: list[int] = [0]
+            emitted: list[int] = []
+            while True:
+                pred = int(target_argmax[b][cur])
+                matched_child: int | None = None
+                for child in tree_spec.children[cur]:
+                    if int(tokens_cpu[b][child]) == pred:
+                        matched_child = child
+                        break
+                if matched_child is None:
+                    emitted.append(pred)
+                    bonus_tokens_list.append(pred)
+                    break
+                emitted.append(pred)
+                path.append(matched_child)
+                cur = matched_child
+            accepted_tokens_list.append(tuple(emitted))
+            accepted_paths_list.append(tuple(path))
+            accepted_lengths_list.append(len(path) - 1)
+            leaf_nodes.append(cur)
+    else:
+        target_probs = tp.softmax(target_logits.float() / float(temperature), dim=-1)
+        if draft_probs is None:
+            raise ValueError("draft_probs is required when temperature > 0.0")
+        draft_probs_cpu = draft_probs.detach().to("cpu").tolist()
+        if uniform_samples is None:
+            uniform_samples = tp.rand(
+                (batch_size, tree_size), dtype=tp.float32, device="cpu"
+            )
+        u_cpu = uniform_samples.detach().to("cpu").tolist()
+
+        for b in range(batch_size):
+            cur = 0
+            path = [0]
+            emitted = []
+            while True:
+                children = tree_spec.children[cur]
+                p_row = target_probs[b, cur].detach().to("cpu")
+                accepted_child: int | None = None
+                for child in children:
+                    tok = int(tokens_cpu[b][child])
+                    p_tgt = float(p_row[tok].item())
+                    p_drf = max(float(draft_probs_cpu[b][child]), 1e-12)
+                    if float(u_cpu[b][child]) <= min(1.0, p_tgt / p_drf):
+                        accepted_child = child
+                        emitted.append(tok)
+                        path.append(child)
+                        cur = child
+                        break
+                if accepted_child is None:
+                    # Residual / bonus token from target distribution at current leaf.
+                    bonus = int(tp.argmax(p_row, dim=-1).item())
+                    emitted.append(bonus)
+                    bonus_tokens_list.append(bonus)
+                    break
+            accepted_tokens_list.append(tuple(emitted))
+            accepted_paths_list.append(tuple(path))
+            accepted_lengths_list.append(len(path) - 1)
+            leaf_nodes.append(cur)
+
+    committed_hidden: tp.Tensor | None = None
+    if target_hidden is not None:
+        batch_idx = tp.arange(batch_size, dtype=tp.int64, device=target_hidden.device)
+        leaf_idx = tp.tensor(leaf_nodes, dtype=tp.int64, device=target_hidden.device)
+        committed_hidden = target_hidden[batch_idx, leaf_idx]
+
+    return TreeVerificationResult(
+        accepted_tokens=tuple(accepted_tokens_list),
+        accepted_node_paths=tuple(accepted_paths_list),
+        accepted_lengths=tp.tensor(
+            accepted_lengths_list, dtype=tp.int64, device=device
+        ),
+        bonus_tokens=tp.tensor(bonus_tokens_list, dtype=tp.int64, device=device),
+        committed_hidden=committed_hidden,
+    )
+
+
+def commit_tree_kv_to_paged_cache(
+    *,
+    tree_k: tp.Tensor,
+    tree_v: tp.Tensor,
+    accepted_node_paths: Sequence[Sequence[int]],
+    context_lengths: Sequence[int],
+    block_tables: tp.Tensor,
+    key_cache: tp.Tensor,
+    value_cache: tp.Tensor,
+    page_size: int,
+) -> tuple[int, ...]:
+    """Compact only accepted tree-path KV entries into sequential paged KV slots.
+
+    ``tree_k`` / ``tree_v`` have shape ``[B, T, num_kv_heads, head_dim]`` for one
+    layer (or ``[L, B, T, num_kv_heads, head_dim]`` for all layers). Rejected
+    sibling branches are never committed into the paged cache.
+
+    Returns the updated context length per sequence.
+    """
+
+    batched_layers = tree_k.ndim == 5
+    new_lengths: list[int] = []
+    for b, (path, ctx_len) in enumerate(zip(accepted_node_paths, context_lengths)):
+        base_pos = int(ctx_len)
+        for step, node_id in enumerate(path):
+            pos = base_pos + step
+            page_idx = pos // page_size
+            slot_in_page = pos % page_size
+            phys_page = int(block_tables[b, page_idx].item())
+            if batched_layers:
+                key_cache[:, phys_page, slot_in_page].copy_(tree_k[:, b, node_id])
+                value_cache[:, phys_page, slot_in_page].copy_(tree_v[:, b, node_id])
+            else:
+                key_cache[phys_page, slot_in_page].copy_(tree_k[b, node_id])
+                value_cache[phys_page, slot_in_page].copy_(tree_v[b, node_id])
+        new_lengths.append(base_pos + len(path))
+    return tuple(new_lengths)
+
+
+__all__ = [
+    "ManifestMultiTokenPredictor",
+    "SpeculativeTreeSpec",
+    "TreeVerificationResult",
+    "batched_tree_attention",
+    "commit_tree_kv_to_paged_cache",
+    "verify_draft_tree_batched",
+]

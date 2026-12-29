@@ -1008,3 +1008,183 @@ def _graph_features(
     if inputs is None or hidden is None:
         return None
     return inputs[:count], hidden[:count]
+
+
+@dataclass(slots=True)
+class _BatchedTreeVerifyBucket:
+    batch_size: int
+    tree_size: int
+    tree_tokens: tensorplay.Tensor
+    context_lengths: tensorplay.Tensor
+    block_tables: tensorplay.Tensor
+    graph: Any
+    target_logits: tensorplay.Tensor
+    target_argmax: tensorplay.Tensor
+    target_hidden: tensorplay.Tensor | None
+
+
+class BatchedTreeVerifyGraphRunner:
+    """Static-address ``tp.accelerator.Graph`` runner for batched EAGLE-3 tree verification.
+
+    Captures bucketed batch sizes (e.g. ``(1, 2, 4, 8, 16)``) for a fixed
+    :class:`SpeculativeTreeSpec`, replaying parallel ``[B, T]`` tree-masked
+    target forward + argmax in a single host graph launch.
+    """
+
+    def __init__(
+        self,
+        tree_forward: Callable[
+            [
+                tensorplay.Tensor,
+                tensorplay.Tensor,
+                tensorplay.Tensor,
+                tensorplay.Tensor,
+                tensorplay.Tensor,
+            ],
+            tuple[tensorplay.Tensor, tensorplay.Tensor | None],
+        ],
+        *,
+        tree_mask: tensorplay.Tensor,
+        position_offsets: tensorplay.Tensor,
+        batch_sizes: tuple[int, ...],
+        max_blocks_per_sequence: int,
+        device: tensorplay.device | str,
+        stream_priority: int = 0,
+        strict: bool = True,
+    ) -> None:
+        self.device = tensorplay.device(device)
+        if not tensorplay.accelerator.is_graph_supported(self.device):
+            raise CUDAGraphError(
+                f"Accelerator graph capture is not supported on device {self.device}"
+            )
+        normalized = tuple(sorted(set(int(b) for b in batch_sizes)))
+        if not normalized or any(b <= 0 for b in normalized):
+            raise CUDAGraphError("batched tree graph buckets must be positive")
+        self.tree_forward = tree_forward
+        self.tree_mask = tree_mask.to(device=self.device, dtype=tensorplay.bool).contiguous()
+        self.position_offsets = position_offsets.to(
+            device=self.device, dtype=tensorplay.int64
+        ).contiguous()
+        self.tree_size = int(self.tree_mask.shape[0])
+        self.max_blocks_per_sequence = int(max_blocks_per_sequence)
+        self.stream_priority = int(stream_priority)
+        self.strict = strict
+        self.replays = 0
+        self._buckets: dict[int, _BatchedTreeVerifyBucket] = {}
+
+        allocated_before = _device_memory_allocated(self.device)
+        shared_pool = tensorplay.accelerator.graph_pool_handle(self.device)
+        self._capture(normalized, shared_pool)
+        self.memory_bytes = max(
+            0,
+            _device_memory_allocated(self.device) - allocated_before,
+        )
+
+    @property
+    def batch_sizes(self) -> tuple[int, ...]:
+        return tuple(self._buckets)
+
+    def bucket_size_for(self, batch_size: int) -> int | None:
+        return next((size for size in self._buckets if size >= batch_size), None)
+
+    def _capture(
+        self,
+        batch_sizes: tuple[int, ...],
+        shared_pool: tuple[int, int],
+    ) -> None:
+        capture_stream = tensorplay.cuda.Stream(
+            device=self.device,
+            priority=self.stream_priority,
+        )
+        current_stream = tensorplay.cuda.current_stream(self.device)
+        capture_stream.wait_stream(current_stream)
+
+        for batch_size in batch_sizes:
+            tree_tokens = tensorplay.zeros(
+                (batch_size, self.tree_size),
+                dtype=tensorplay.int64,
+                device=self.device,
+            )
+            context_lengths = tensorplay.ones(
+                (batch_size,),
+                dtype=tensorplay.int32,
+                device=self.device,
+            )
+            block_tables = tensorplay.zeros(
+                (batch_size, self.max_blocks_per_sequence),
+                dtype=tensorplay.int32,
+                device=self.device,
+            )
+
+            def _run() -> tuple[tensorplay.Tensor, tensorplay.Tensor, tensorplay.Tensor | None]:
+                logits, hidden = self.tree_forward(
+                    tree_tokens,
+                    self.position_offsets,
+                    self.tree_mask,
+                    context_lengths,
+                    block_tables,
+                )
+                return logits, tensorplay.argmax(logits, dim=-1), hidden
+
+            try:
+                with tensorplay.cuda.stream(capture_stream), tensorplay.inference_mode():
+                    for _ in range(2):
+                        target_logits, target_argmax, target_hidden = _run()
+                capture_stream.synchronize()
+                current_stream.wait_stream(capture_stream)
+                graph = tensorplay.accelerator.Graph(device=self.device)
+                with tensorplay.accelerator.graph(
+                    graph,
+                    pool=shared_pool,
+                    stream=capture_stream,
+                ), tensorplay.inference_mode():
+                    target_logits, target_argmax, target_hidden = _run()
+                with tensorplay.cuda.stream(capture_stream):
+                    graph.replay()
+                capture_stream.synchronize()
+            except Exception as exc:
+                if self.strict:
+                    raise CUDAGraphError(
+                        f"failed to capture batched tree verify bucket B={batch_size} T={self.tree_size}"
+                    ) from exc
+                continue
+            self._buckets[batch_size] = _BatchedTreeVerifyBucket(
+                batch_size=batch_size,
+                tree_size=self.tree_size,
+                tree_tokens=tree_tokens,
+                context_lengths=context_lengths,
+                block_tables=block_tables,
+                graph=graph,
+                target_logits=target_logits,
+                target_argmax=target_argmax,
+                target_hidden=target_hidden,
+            )
+        if not self._buckets:
+            raise CUDAGraphError("no batched tree verify graph bucket was captured")
+
+    def run(
+        self,
+        tree_tokens: tensorplay.Tensor,
+        context_lengths: tensorplay.Tensor,
+        block_tables: tensorplay.Tensor,
+    ) -> tuple[tensorplay.Tensor, tensorplay.Tensor, tensorplay.Tensor | None]:
+        """Replay the smallest fitting bucket and slice to the live batch size ``B``."""
+        live_b = int(tree_tokens.shape[0])
+        bucket_size = self.bucket_size_for(live_b)
+        if bucket_size is None:
+            raise CUDAGraphError(
+                f"no batched tree verify graph bucket covers batch size {live_b}"
+            )
+        bucket = self._buckets[bucket_size]
+        bucket.tree_tokens[:live_b].copy_(tree_tokens)
+        bucket.context_lengths[:live_b].copy_(context_lengths)
+        cols = min(int(block_tables.shape[1]), self.max_blocks_per_sequence)
+        bucket.block_tables[:live_b, :cols].copy_(block_tables[:, :cols])
+        if live_b < bucket_size:
+            bucket.tree_tokens[live_b:].zero_()
+            bucket.context_lengths[live_b:].fill_(1)
+            bucket.block_tables[live_b:].zero_()
+        bucket.graph.replay()
+        self.replays += 1
+        hidden = None if bucket.target_hidden is None else bucket.target_hidden[:live_b]
+        return bucket.target_logits[:live_b], bucket.target_argmax[:live_b], hidden

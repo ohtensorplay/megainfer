@@ -441,6 +441,26 @@ class GCUProvider(_TensorPlayBackendProvider):
 
 
 @dataclass(frozen=True, slots=True)
+class MetaXProvider(_TensorPlayBackendProvider):
+    """MetaX (MACA / C500 / C550) accelerator provider."""
+
+    name: str = "metax"
+    accelerator: str = "metax"
+    module_attr: str = "cuda"
+    supported_dtypes: tuple[str, ...] = _PORTABLE_DTYPES_FP16_BF16
+
+
+@dataclass(frozen=True, slots=True)
+class MLUProvider(_TensorPlayBackendProvider):
+    """Cambricon MLU accelerator provider."""
+
+    name: str = "mlu"
+    accelerator: str = "mlu"
+    module_attr: str = "mlu"
+    supported_dtypes: tuple[str, ...] = _PORTABLE_DTYPES_FP16_BF16
+
+
+@dataclass(frozen=True, slots=True)
 class NPUProvider(_TensorPlayBackendProvider):
     """Ascend NPU accelerator provider."""
 
@@ -480,6 +500,18 @@ class CUDAProvider(_ProviderBase):
         )
 
 
+_PROVIDER_ALIASES: dict[str, str] = {
+    "hip": "rocm",
+    "maca": "metax",
+    "iluvatar": "corex",
+    "ix": "corex",
+    "ascend": "npu",
+    "cambricon": "mlu",
+    "enflame": "gcu",
+    "moore": "musa",
+}
+
+
 class ProviderRegistry:
     """Factories + disabled set; selects exactly one provider cold."""
 
@@ -507,10 +539,10 @@ class ProviderRegistry:
         self, *, device: str = "cuda", provider: str | None = None
     ) -> HardwareProvider:
         if provider:
-            name = provider
+            raw_name = provider.strip().lower()
         else:
-            prefix = device.split(":", 1)[0].strip().lower()
-            name = "rocm" if prefix == "hip" else (prefix or "cpu")
+            raw_name = device.split(":", 1)[0].strip().lower() or "cpu"
+        name = _PROVIDER_ALIASES.get(raw_name, raw_name)
         if name in self._disabled:
             raise ProviderError(f"hardware provider {name!r} is disabled")
         factory = self._factories.get(name)
@@ -539,18 +571,36 @@ def _disabled_from_env() -> tuple[str, ...]:
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
+ALL_CANONICAL_BACKENDS: tuple[str, ...] = (
+    "cpu",
+    "cuda",
+    "rocm",
+    "metax",
+    "corex",
+    "dcu",
+    "vulkan",
+    "mps",
+    "mlu",
+    "npu",
+    "musa",
+    "gcu",
+)
+
+
 DEFAULT_REGISTRY = ProviderRegistry(
     {
         "cpu": CPUProvider,
         "cuda": CUDAProvider,
-        "dcu": DCUProvider,
         "rocm": ROCmProvider,
-        "mps": MPSProvider,
-        "vulkan": VulkanProvider,
-        "musa": MUSAProvider,
+        "metax": MetaXProvider,
         "corex": CoreXProvider,
-        "gcu": GCUProvider,
+        "dcu": DCUProvider,
+        "vulkan": VulkanProvider,
+        "mps": MPSProvider,
+        "mlu": MLUProvider,
         "npu": NPUProvider,
+        "musa": MUSAProvider,
+        "gcu": GCUProvider,
     },
     disabled=_disabled_from_env(),
 )
@@ -565,6 +615,7 @@ def probe_hardware(
 
 
 __all__ = [
+    "ALL_CANONICAL_BACKENDS",
     "CPUProvider",
     "CUDAProvider",
     "CoreXProvider",
@@ -572,8 +623,10 @@ __all__ = [
     "DEFAULT_REGISTRY",
     "GCUProvider",
     "HardwareProvider",
+    "MLUProvider",
     "MPSProvider",
     "MUSAProvider",
+    "MetaXProvider",
     "NPUProvider",
     "ProviderError",
     "ProviderEvidence",

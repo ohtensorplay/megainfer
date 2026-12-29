@@ -1,26 +1,41 @@
-"""KV transfer connector plugin for prefill/decode disaggregation (G3).
+"""KV and multimodal embedding transfer connectors for PD and EPD disaggregation.
 
-This module owns only the *transfer channel and staged-promotion semantics*;
-it does not change the Engine or Scheduler. A prefill instance publishes full
-KV pages behind a small handle; a decode instance applies them into its own
-paged arena. Unpublished tail pages are deliberately excluded — the decode
-side recomputes them, so a partial page can never decide request correctness.
+This module owns the transfer channels and staged-promotion semantics for
+Prefill/Decode (PD) and Encoder/Prefill/Decode (EPD) disaggregation. A prefill
+instance publishes full KV pages behind a small wire-serializable handle; a
+decode instance applies them into its own paged arena. Unpublished tail pages
+are excluded so a partial page never affects request correctness.
 
-The default :class:`LocalKVConnector` copies pages between two caches in one
-process (CPU or CUDA). Multi-instance transport (CUDA IPC / RDMA) plugs in via
-the :class:`KVConnector` protocol without touching this module's callers.
-
-Full acceptance (bit-identical outputs across two live engines) requires two
-engine instances and a transport channel and is not locally verifiable here.
+Supported transports:
+- :class:`LocalKVConnector`: in-process copy between two caches (CPU or CUDA).
+- :class:`CudaIpcKVConnector`: same-node CUDA IPC handle sharing.
+- :class:`SharedMemoryKVConnector`: cross-process POSIX shared memory transport
+  (with optional CUDA IPC fast path) supporting CPU and CUDA caches.
+- :class:`TcpKVConnector`: cross-process / cross-node framed TCP transport with
+  SHA-256 integrity verification.
+- :class:`NcclKVConnector`: coalesced GPU-to-GPU NCCL point-to-point transport.
+- :class:`MooncakeNixlConnector`: pluggable RDMA adapter for Mooncake / NIXL
+  transfer engines (requires an RDMA-capable cluster library or injected
+  backend).
+- :class:`SharedMemoryEmbeddingConnector` and :class:`TcpEmbeddingConnector`:
+  Encoder-to-Prefill (EPD) multimodal embedding transport carrying encoded
+  visual/audio embeddings alongside ``grid_thw`` and ``feature_counts``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import importlib
 import json
+from multiprocessing import shared_memory
+import socket
+import struct
+import threading
 from typing import Any, Protocol
+import uuid
 
+import numpy as np
 import tensorplay as tp
 from megainfer.runtime.cache import PagedKVCache
 
@@ -588,13 +603,1115 @@ def _pages_digest(cache: PagedKVCache, page_ids: tuple[int, ...]) -> str:
     return digest.hexdigest()
 
 
+_DTYPE_BY_NAME: dict[str, tp.dtype] = {
+    "tensorplay.float16": tp.float16,
+    "float16": tp.float16,
+    "tensorplay.bfloat16": tp.bfloat16,
+    "bfloat16": tp.bfloat16,
+    "tensorplay.float32": tp.float32,
+    "float32": tp.float32,
+    "tensorplay.float64": tp.float64,
+    "float64": tp.float64,
+    "tensorplay.int8": tp.int8,
+    "int8": tp.int8,
+    "tensorplay.uint8": tp.uint8,
+    "uint8": tp.uint8,
+    "tensorplay.int32": tp.int32,
+    "int32": tp.int32,
+    "tensorplay.int64": tp.int64,
+    "int64": tp.int64,
+}
+
+
+def _dtype_from_name(name: str) -> tp.dtype:
+    dtype = _DTYPE_BY_NAME.get(name)
+    if dtype is None:
+        raise KVConnectorError(f"unsupported tensor dtype in transfer handle: {name}")
+    return dtype
+
+
+def _tensor_to_raw_bytes(tensor: tp.Tensor) -> bytes:
+    cpu_contig = tensor.detach().contiguous().to("cpu")
+    if cpu_contig.numel() == 0:
+        return b""
+    return bytes(cpu_contig.reshape(-1).view(tp.uint8).numpy().tobytes())
+
+
+def _raw_bytes_to_tensor(
+    raw: bytes | memoryview,
+    shape: tuple[int, ...],
+    dtype: tp.dtype,
+    device: str | tp.device = "cpu",
+) -> tp.Tensor:
+    numel = 1
+    for dim in shape:
+        numel *= int(dim)
+    if numel == 0:
+        return tp.empty(shape, dtype=dtype, device=device)
+    arr = np.frombuffer(raw, dtype=np.uint8)
+    # Make a writable copy when backed by immutable bytes so from_numpy stays safe.
+    if not arr.flags.writeable:
+        arr = np.array(arr, dtype=np.uint8, copy=True)
+    cpu_tensor = tp.from_numpy(arr).view(dtype).reshape(shape)
+    dev = tp.device(device)
+    if dev.type == "cpu":
+        return cpu_tensor.clone()
+    return cpu_tensor.to(dev)
+
+
+def _pack_kv_pages(cache: PagedKVCache, page_ids: tuple[int, ...]) -> tuple[bytes, str]:
+    if not page_ids:
+        empty_digest = hashlib.sha256(b"").hexdigest()
+        return b"", empty_digest
+    idx = tp.tensor(list(page_ids), dtype=tp.int64, device=cache.key.device)
+    k_sel = cache.key.index_select(1, idx)
+    v_sel = cache.value.index_select(1, idx)
+    stacked = tp.stack((k_sel, v_sel), dim=0).contiguous()
+    raw = _tensor_to_raw_bytes(stacked)
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def _unpack_kv_pages(
+    raw: bytes | memoryview,
+    geom: KVCacheGeometry,
+    dst_cache: PagedKVCache,
+    dst_page_ids: tuple[int, ...],
+    num_pages: int,
+) -> None:
+    if num_pages == 0:
+        return
+    payload_shape = (
+        2,
+        geom.num_layers,
+        num_pages,
+        geom.page_size,
+        geom.num_kv_heads,
+        geom.head_dim,
+    )
+    payload = _raw_bytes_to_tensor(
+        raw,
+        payload_shape,
+        dst_cache.key.dtype,
+        device=dst_cache.key.device,
+    )
+    for i, dst_p in enumerate(dst_page_ids[:num_pages]):
+        dst_cache.key[:, dst_p].copy_(payload[0, :, i])
+        dst_cache.value[:, dst_p].copy_(payload[1, :, i])
+
+
+def _open_existing_shm(name: str) -> shared_memory.SharedMemory:
+    try:
+        return shared_memory.SharedMemory(name=name, create=False, track=False)
+    except TypeError:
+        return shared_memory.SharedMemory(name=name, create=False)
+
+
+def _read_shm_bytes(shm: shared_memory.SharedMemory, nbytes: int) -> bytes:
+    view = shm.buf[:nbytes]
+    try:
+        return bytes(view)
+    finally:
+        view.release()
+
+
+def _recv_exact(sock: socket.socket, size: int) -> bytearray:
+    buf = bytearray(size)
+    view = memoryview(buf)
+    received = 0
+    while received < size:
+        chunk = sock.recv_into(view[received:], size - received)
+        if chunk == 0:
+            raise KVConnectorError(
+                f"TCP transfer closed prematurely ({received}/{size} bytes)"
+            )
+        received += chunk
+    return buf
+
+
+class SharedMemoryKVConnector:
+    """Cross-process KV connector backed by POSIX shared memory.
+
+    Works seamlessly between independent OS processes (including ``spawn``
+    workers) for both CPU and CUDA :class:`PagedKVCache` arenas. When
+    ``prefer_cuda_ipc=True`` and the source cache resides on CUDA with working
+    storage IPC export, ``publish()`` transparently upgrades to
+    :class:`CudaIpcKVConnector` and records ``mode=cuda_ipc`` in
+    ``transport_meta``; otherwise it writes a coalesced payload into a named
+    POSIX shared memory segment with a SHA-256 digest.
+    """
+
+    def __init__(
+        self,
+        *,
+        prefer_cuda_ipc: bool = False,
+        verify_digest: bool = True,
+        name_prefix: str = "mi_kv_",
+    ) -> None:
+        self._prefer_cuda_ipc = bool(prefer_cuda_ipc)
+        self._verify_digest = bool(verify_digest)
+        self._name_prefix = str(name_prefix)
+        self._cuda_ipc = CudaIpcKVConnector() if self._prefer_cuda_ipc else None
+        self._owned_shm: dict[str, shared_memory.SharedMemory] = {}
+        self._lock = threading.Lock()
+
+    def publish(
+        self,
+        cache: PagedKVCache,
+        *,
+        request_id: str,
+        src_instance: str,
+        dst_instance: str,
+        published_tokens: int,
+        page_ids: tuple[int, ...],
+    ) -> KVTransferHandle:
+        geometry = KVCacheGeometry.from_cache(cache)
+        full_pages = published_tokens // geometry.page_size
+        if full_pages < 0 or full_pages > len(page_ids):
+            raise KVConnectorError("published tokens exceed the page table")
+        selected = tuple(page_ids[:full_pages])
+
+        if (
+            self._cuda_ipc is not None
+            and cache.key.device.type == "cuda"
+            and full_pages > 0
+        ):
+            try:
+                ipc_handle = self._cuda_ipc.publish(
+                    cache,
+                    request_id=request_id,
+                    src_instance=src_instance,
+                    dst_instance=dst_instance,
+                    published_tokens=published_tokens,
+                    page_ids=page_ids,
+                )
+                return KVTransferHandle(
+                    request_id=ipc_handle.request_id,
+                    src_instance=ipc_handle.src_instance,
+                    dst_instance=ipc_handle.dst_instance,
+                    geometry=ipc_handle.geometry,
+                    page_ids=ipc_handle.page_ids,
+                    published_tokens=ipc_handle.published_tokens,
+                    tail_start=ipc_handle.tail_start,
+                    digest=ipc_handle.digest,
+                    connector="shm",
+                    transport_meta=(
+                        ("mode", "cuda_ipc"),
+                        *ipc_handle.transport_meta,
+                    ),
+                )
+            except KVConnectorError:
+                pass
+
+        raw, digest = _pack_kv_pages(cache, selected)
+        nbytes = len(raw)
+        shm_name = ""
+        if nbytes > 0:
+            shm_name = f"{self._name_prefix}{uuid.uuid4().hex[:16]}"
+            shm = shared_memory.SharedMemory(name=shm_name, create=True, size=nbytes)
+            shm.buf[:nbytes] = raw
+            with self._lock:
+                self._owned_shm[shm_name] = shm
+        return KVTransferHandle(
+            request_id=request_id,
+            src_instance=src_instance,
+            dst_instance=dst_instance,
+            geometry=geometry,
+            page_ids=selected,
+            published_tokens=full_pages * geometry.page_size,
+            tail_start=published_tokens,
+            digest=digest,
+            connector="shm",
+            transport_meta=(
+                ("mode", "posix_shm"),
+                ("shm_name", shm_name),
+                ("nbytes", str(nbytes)),
+            ),
+        )
+
+    def verify(
+        self,
+        handle: KVTransferHandle,
+        src_cache: PagedKVCache | None = None,
+    ) -> bool:
+        if handle.connector != "shm":
+            return False
+        meta = handle.meta_dict()
+        if meta.get("mode") == "cuda_ipc":
+            return "key_ipc" in meta and "value_ipc" in meta
+        nbytes = int(meta.get("nbytes", "0"))
+        if nbytes == 0:
+            return handle.digest == hashlib.sha256(b"").hexdigest()
+        shm_name = meta.get("shm_name", "")
+        if not shm_name:
+            return False
+        try:
+            shm = _open_existing_shm(shm_name)
+        except FileNotFoundError:
+            return False
+        try:
+            raw = _read_shm_bytes(shm, nbytes)
+            return hashlib.sha256(raw).hexdigest() == handle.digest
+        finally:
+            shm.close()
+
+    def apply(
+        self,
+        handle: KVTransferHandle,
+        src_cache: PagedKVCache | None,
+        dst_cache: PagedKVCache,
+        dst_page_ids: tuple[int, ...],
+    ) -> int:
+        if not handle.compatible_with(KVCacheGeometry.from_cache(dst_cache)):
+            raise KVConnectorError("KV cache geometry mismatch")
+        num_pages = len(handle.page_ids)
+        if num_pages == 0:
+            return 0
+        if len(dst_page_ids) < num_pages:
+            raise KVConnectorError("destination page table is too short")
+        meta = handle.meta_dict()
+        if meta.get("mode") == "cuda_ipc":
+            ipc_proxy = CudaIpcKVConnector()
+            return ipc_proxy.apply(handle, src_cache, dst_cache, dst_page_ids)
+        shm_name = meta.get("shm_name", "")
+        nbytes = int(meta.get("nbytes", "0"))
+        if not shm_name or nbytes <= 0:
+            raise KVConnectorError("shared memory handle is missing segment metadata")
+        try:
+            shm = _open_existing_shm(shm_name)
+        except FileNotFoundError as exc:
+            raise KVConnectorError(
+                f"shared memory segment {shm_name!r} no longer exists"
+            ) from exc
+        try:
+            raw = _read_shm_bytes(shm, nbytes)
+        finally:
+            shm.close()
+        if self._verify_digest and handle.digest:
+            actual = hashlib.sha256(raw).hexdigest()
+            if actual != handle.digest:
+                raise KVConnectorError(
+                    "shared memory KV payload digest mismatch"
+                )
+        _unpack_kv_pages(raw, handle.geometry, dst_cache, dst_page_ids, num_pages)
+        return handle.published_tokens
+
+    def release(self, handle: KVTransferHandle) -> None:
+        meta = handle.meta_dict()
+        if meta.get("mode") == "cuda_ipc":
+            return
+        shm_name = meta.get("shm_name", "")
+        if not shm_name:
+            return
+        with self._lock:
+            owned = self._owned_shm.pop(shm_name, None)
+        if owned is not None:
+            try:
+                owned.close()
+            finally:
+                try:
+                    owned.unlink()
+                except FileNotFoundError:
+                    pass
+            return
+        try:
+            shm = shared_memory.SharedMemory(name=shm_name, create=False)
+        except FileNotFoundError:
+            return
+        try:
+            shm.close()
+        finally:
+            try:
+                shm.unlink()
+            except FileNotFoundError:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            items = list(self._owned_shm.items())
+            self._owned_shm.clear()
+        for _, shm in items:
+            try:
+                shm.close()
+            finally:
+                try:
+                    shm.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def __enter__(self) -> SharedMemoryKVConnector:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+class _FramedTcpPayloadServer:
+    """Lightweight length-prefixed binary payload server for TCP connectors."""
+
+    def __init__(self, *, host: str = "127.0.0.1", port: int = 0) -> None:
+        self._lock = threading.Lock()
+        self._store: dict[str, bytes] = {}
+        self._closed = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind((host, port))
+        self._sock.listen(64)
+        self._sock.settimeout(0.2)
+        bound_host, bound_port = self._sock.getsockname()
+        self.host = str(bound_host)
+        self.port = int(bound_port)
+        self._thread = threading.Thread(
+            target=self._serve_loop,
+            name=f"megainfer-tcp-kv-{self.port}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def put(self, token: str, payload: bytes) -> None:
+        with self._lock:
+            self._store[token] = payload
+
+    def get(self, token: str) -> bytes | None:
+        with self._lock:
+            return self._store.get(token)
+
+    def delete(self, token: str) -> bool:
+        with self._lock:
+            return self._store.pop(token, None) is not None
+
+    def _serve_loop(self) -> None:
+        while not self._closed.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            worker = threading.Thread(
+                target=self._handle_client,
+                args=(conn,),
+                daemon=True,
+            )
+            worker.start()
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(30.0)
+            try:
+                header = _recv_exact(conn, 4)
+                (req_len,) = struct.unpack("!I", header)
+                req_raw = _recv_exact(conn, req_len)
+                req = json.loads(req_raw.decode("utf-8"))
+                op = req.get("op")
+                token = str(req.get("token", ""))
+                if op == "fetch":
+                    payload = self.get(token)
+                    if payload is None:
+                        err = b"unknown transfer token"
+                        conn.sendall(struct.pack("!BQ", 1, len(err)) + err)
+                    else:
+                        conn.sendall(struct.pack("!BQ", 0, len(payload)))
+                        if payload:
+                            conn.sendall(payload)
+                elif op == "release":
+                    self.delete(token)
+                    conn.sendall(struct.pack("!BQ", 0, 0))
+                else:
+                    err = f"unsupported op {op!r}".encode("utf-8")
+                    conn.sendall(struct.pack("!BQ", 1, len(err)) + err)
+            except Exception:  # noqa: BLE001
+                return
+
+    @staticmethod
+    def client_request(
+        host: str,
+        port: int,
+        payload: dict[str, Any],
+        *,
+        timeout: float = 30.0,
+    ) -> bytes:
+        req_bytes = json.dumps(payload).encode("utf-8")
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(struct.pack("!I", len(req_bytes)) + req_bytes)
+            resp_hdr = _recv_exact(sock, 9)
+            status, body_len = struct.unpack("!BQ", resp_hdr)
+            body = bytes(_recv_exact(sock, body_len)) if body_len > 0 else b""
+            if status != 0:
+                msg = body.decode("utf-8", errors="replace")
+                raise KVConnectorError(f"TCP transfer server error: {msg}")
+            return body
+
+    def close(self) -> None:
+        self._closed.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        with self._lock:
+            self._store.clear()
+
+
+class TcpKVConnector:
+    """Cross-process / cross-node KV connector over framed TCP sockets.
+
+    A publisher starts a lightweight daemon listener (``serve=True``) and hands
+    out wire-serializable handles pointing at ``(host, port, token)``. Remote
+    decode processes can instantiate ``TcpKVConnector(serve=False)`` and call
+    ``apply()`` / ``verify()`` / ``release()`` directly against the publisher's
+    endpoint without shared filesystem or shared memory.
+    """
+
+    def __init__(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        serve: bool = True,
+        timeout: float = 30.0,
+        verify_digest: bool = True,
+    ) -> None:
+        self._timeout = float(timeout)
+        self._verify_digest = bool(verify_digest)
+        self._server: _FramedTcpPayloadServer | None = (
+            _FramedTcpPayloadServer(host=host, port=port) if serve else None
+        )
+
+    @property
+    def endpoint(self) -> tuple[str, int]:
+        if self._server is None:
+            raise KVConnectorError("TcpKVConnector was initialized with serve=False")
+        return (self._server.host, self._server.port)
+
+    def publish(
+        self,
+        cache: PagedKVCache,
+        *,
+        request_id: str,
+        src_instance: str,
+        dst_instance: str,
+        published_tokens: int,
+        page_ids: tuple[int, ...],
+    ) -> KVTransferHandle:
+        if self._server is None:
+            raise KVConnectorError("cannot publish on a client-only TcpKVConnector")
+        geometry = KVCacheGeometry.from_cache(cache)
+        full_pages = published_tokens // geometry.page_size
+        if full_pages < 0 or full_pages > len(page_ids):
+            raise KVConnectorError("published tokens exceed the page table")
+        selected = tuple(page_ids[:full_pages])
+        raw, digest = _pack_kv_pages(cache, selected)
+        token = uuid.uuid4().hex
+        self._server.put(token, raw)
+        return KVTransferHandle(
+            request_id=request_id,
+            src_instance=src_instance,
+            dst_instance=dst_instance,
+            geometry=geometry,
+            page_ids=selected,
+            published_tokens=full_pages * geometry.page_size,
+            tail_start=published_tokens,
+            digest=digest,
+            connector="tcp",
+            transport_meta=(
+                ("host", self._server.host),
+                ("port", str(self._server.port)),
+                ("token", token),
+                ("nbytes", str(len(raw))),
+            ),
+        )
+
+    def _fetch(self, handle: KVTransferHandle) -> bytes:
+        meta = handle.meta_dict()
+        host = meta.get("host", "")
+        port = int(meta.get("port", "0"))
+        token = meta.get("token", "")
+        if not host or port <= 0 or not token:
+            raise KVConnectorError("TCP handle is missing host/port/token")
+        return _FramedTcpPayloadServer.client_request(
+            host,
+            port,
+            {"op": "fetch", "token": token},
+            timeout=self._timeout,
+        )
+
+    def verify(
+        self,
+        handle: KVTransferHandle,
+        src_cache: PagedKVCache | None = None,
+    ) -> bool:
+        if handle.connector != "tcp":
+            return False
+        try:
+            raw = self._fetch(handle)
+        except (KVConnectorError, OSError):
+            return False
+        return hashlib.sha256(raw).hexdigest() == handle.digest
+
+    def apply(
+        self,
+        handle: KVTransferHandle,
+        src_cache: PagedKVCache | None,
+        dst_cache: PagedKVCache,
+        dst_page_ids: tuple[int, ...],
+    ) -> int:
+        if not handle.compatible_with(KVCacheGeometry.from_cache(dst_cache)):
+            raise KVConnectorError("KV cache geometry mismatch")
+        num_pages = len(handle.page_ids)
+        if num_pages == 0:
+            return 0
+        if len(dst_page_ids) < num_pages:
+            raise KVConnectorError("destination page table is too short")
+        raw = self._fetch(handle)
+        if self._verify_digest and handle.digest:
+            actual = hashlib.sha256(raw).hexdigest()
+            if actual != handle.digest:
+                raise KVConnectorError("TCP KV payload digest mismatch")
+        _unpack_kv_pages(raw, handle.geometry, dst_cache, dst_page_ids, num_pages)
+        return handle.published_tokens
+
+    def release(self, handle: KVTransferHandle) -> None:
+        meta = handle.meta_dict()
+        token = meta.get("token", "")
+        if not token:
+            return
+        if self._server is not None and self._server.delete(token):
+            return
+        host = meta.get("host", "")
+        port = int(meta.get("port", "0"))
+        if host and port > 0:
+            try:
+                _FramedTcpPayloadServer.client_request(
+                    host,
+                    port,
+                    {"op": "release", "token": token},
+                    timeout=self._timeout,
+                )
+            except (KVConnectorError, OSError):
+                pass
+
+    def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            self._server = None
+
+    def __enter__(self) -> TcpKVConnector:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+class RDMAKVTransferBackend(Protocol):
+    """Pluggable transfer-engine contract for Mooncake / NIXL RDMA backends."""
+
+    @property
+    def backend_name(self) -> str: ...
+
+    def put_pages(
+        self,
+        request_id: str,
+        payload: bytes,
+        *,
+        src_instance: str,
+        dst_instance: str,
+    ) -> dict[str, str]: ...
+
+    def get_pages(self, remote_meta: dict[str, str]) -> bytes: ...
+
+    def release_pages(self, remote_meta: dict[str, str]) -> None: ...
+
+
+class MooncakeNixlConnector:
+    """Pluggable RDMA KV connector adapter for Mooncake and NIXL engines.
+
+    On clusters equipped with InfiniBand/RoCE NICs and native ``nixl`` or
+    ``mooncake.engine`` bindings (or when a custom :class:`RDMAKVTransferBackend`
+    is injected), this connector delegates zero-copy page transfers to the
+    configured RDMA transfer engine while preserving the standard
+    :class:`KVTransferHandle` wire contract.
+
+    On single-node hosts without RDMA libraries, attempting a transfer fails
+    explicitly with :class:`KVConnectorError` instead of faking RDMA.
+    """
+
+    def __init__(
+        self,
+        *,
+        engine: str = "auto",
+        backend: RDMAKVTransferBackend | None = None,
+        verify_digest: bool = True,
+    ) -> None:
+        if engine not in {"auto", "mooncake", "nixl"}:
+            raise KVConnectorError(
+                f"MooncakeNixlConnector engine must be auto, mooncake, or nixl; got {engine!r}"
+            )
+        self._engine = engine
+        self._backend = backend
+        self._verify_digest = bool(verify_digest)
+
+    @staticmethod
+    def probe_native_engine(engine: str = "auto") -> str | None:
+        candidates = (
+            ("nixl", "mooncake.engine")
+            if engine == "auto"
+            else ("nixl",) if engine == "nixl" else ("mooncake.engine",)
+        )
+        for mod_name in candidates:
+            try:
+                importlib.import_module(mod_name)
+                return mod_name
+            except ImportError:
+                continue
+        return None
+
+    def _require_backend(self) -> RDMAKVTransferBackend:
+        if self._backend is not None:
+            return self._backend
+        found = self.probe_native_engine(self._engine)
+        if found is None:
+            raise KVConnectorError(
+                "Mooncake/NIXL RDMA transport is unavailable on this host "
+                "(no native 'nixl' or 'mooncake.engine' module installed and "
+                "no transfer backend injected; use SharedMemoryKVConnector or "
+                "TcpKVConnector for local multi-process disaggregation)"
+            )
+        raise KVConnectorError(
+            f"native module {found!r} detected but requires an initialized "
+            "RDMAKVTransferBackend adapter bound to the cluster NIC/metadata server"
+        )
+
+    def publish(
+        self,
+        cache: PagedKVCache,
+        *,
+        request_id: str,
+        src_instance: str,
+        dst_instance: str,
+        published_tokens: int,
+        page_ids: tuple[int, ...],
+    ) -> KVTransferHandle:
+        backend = self._require_backend()
+        geometry = KVCacheGeometry.from_cache(cache)
+        full_pages = published_tokens // geometry.page_size
+        if full_pages < 0 or full_pages > len(page_ids):
+            raise KVConnectorError("published tokens exceed the page table")
+        selected = tuple(page_ids[:full_pages])
+        raw, digest = _pack_kv_pages(cache, selected)
+        remote_meta = backend.put_pages(
+            request_id,
+            raw,
+            src_instance=src_instance,
+            dst_instance=dst_instance,
+        )
+        transport_meta = (
+            ("rdma_engine", str(backend.backend_name)),
+            ("nbytes", str(len(raw))),
+            *tuple((str(k), str(v)) for k, v in remote_meta.items()),
+        )
+        return KVTransferHandle(
+            request_id=request_id,
+            src_instance=src_instance,
+            dst_instance=dst_instance,
+            geometry=geometry,
+            page_ids=selected,
+            published_tokens=full_pages * geometry.page_size,
+            tail_start=published_tokens,
+            digest=digest,
+            connector="mooncake_nixl",
+            transport_meta=transport_meta,
+        )
+
+    def verify(
+        self,
+        handle: KVTransferHandle,
+        src_cache: PagedKVCache | None = None,
+    ) -> bool:
+        if handle.connector != "mooncake_nixl":
+            return False
+        try:
+            backend = self._require_backend()
+            raw = backend.get_pages(handle.meta_dict())
+        except KVConnectorError:
+            return False
+        return hashlib.sha256(raw).hexdigest() == handle.digest
+
+    def apply(
+        self,
+        handle: KVTransferHandle,
+        src_cache: PagedKVCache | None,
+        dst_cache: PagedKVCache,
+        dst_page_ids: tuple[int, ...],
+    ) -> int:
+        if not handle.compatible_with(KVCacheGeometry.from_cache(dst_cache)):
+            raise KVConnectorError("KV cache geometry mismatch")
+        num_pages = len(handle.page_ids)
+        if num_pages == 0:
+            return 0
+        if len(dst_page_ids) < num_pages:
+            raise KVConnectorError("destination page table is too short")
+        backend = self._require_backend()
+        raw = backend.get_pages(handle.meta_dict())
+        if self._verify_digest and handle.digest:
+            actual = hashlib.sha256(raw).hexdigest()
+            if actual != handle.digest:
+                raise KVConnectorError("RDMA KV payload digest mismatch")
+        _unpack_kv_pages(raw, handle.geometry, dst_cache, dst_page_ids, num_pages)
+        return handle.published_tokens
+
+    def release(self, handle: KVTransferHandle) -> None:
+        if self._backend is not None:
+            self._backend.release_pages(handle.meta_dict())
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingTransferHandle:
+    """Wire-serializable handle for Encoder -> Prefill (EPD) multimodal embeddings."""
+
+    request_id: str
+    src_instance: str
+    dst_instance: str
+    shape: tuple[int, ...]
+    dtype: str
+    grid_thw: tuple[tuple[int, int, int], ...]
+    feature_counts: tuple[int, ...]
+    digest: str
+    connector: str = "shm_epd"
+    transport_meta: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.request_id or not self.src_instance or not self.dst_instance:
+            raise KVConnectorError("embedding transfer handle identity is incomplete")
+        if not self.shape or any(int(dim) < 0 for dim in self.shape):
+            raise KVConnectorError("embedding transfer handle shape is invalid")
+
+    def meta_dict(self) -> dict[str, str]:
+        return dict(self.transport_meta)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "src_instance": self.src_instance,
+            "dst_instance": self.dst_instance,
+            "shape": list(self.shape),
+            "dtype": self.dtype,
+            "grid_thw": [list(g) for g in self.grid_thw],
+            "feature_counts": list(self.feature_counts),
+            "digest": self.digest,
+            "connector": self.connector,
+            "transport_meta": dict(self.transport_meta),
+        }
+
+    @classmethod
+    def from_wire(cls, data: dict[str, Any]) -> EmbeddingTransferHandle:
+        return cls(
+            request_id=str(data["request_id"]),
+            src_instance=str(data["src_instance"]),
+            dst_instance=str(data["dst_instance"]),
+            shape=tuple(int(d) for d in data["shape"]),
+            dtype=str(data["dtype"]),
+            grid_thw=tuple(
+                (int(g[0]), int(g[1]), int(g[2])) for g in data.get("grid_thw", ())
+            ),
+            feature_counts=tuple(int(c) for c in data.get("feature_counts", ())),
+            digest=str(data["digest"]),
+            connector=str(data.get("connector", "shm_epd")),
+            transport_meta=tuple(
+                (str(k), str(v))
+                for k, v in (data.get("transport_meta") or {}).items()
+            ),
+        )
+
+
+class EmbeddingConnector(Protocol):
+    """Encoder -> Prefill (EPD) multimodal embedding transport contract."""
+
+    def publish_embeddings(
+        self,
+        embeddings: tp.Tensor,
+        *,
+        request_id: str,
+        src_instance: str,
+        dst_instance: str,
+        grid_thw: tuple[tuple[int, int, int], ...] = (),
+        feature_counts: tuple[int, ...] = (),
+    ) -> EmbeddingTransferHandle: ...
+
+    def fetch_embeddings(
+        self,
+        handle: EmbeddingTransferHandle,
+        *,
+        device: str | tp.device = "cpu",
+    ) -> tp.Tensor: ...
+
+    def release(self, handle: EmbeddingTransferHandle) -> None: ...
+
+
+class SharedMemoryEmbeddingConnector:
+    """POSIX shared-memory connector for Encoder -> Prefill (EPD) embeddings."""
+
+    def __init__(
+        self,
+        *,
+        verify_digest: bool = True,
+        name_prefix: str = "mi_epd_",
+    ) -> None:
+        self._verify_digest = bool(verify_digest)
+        self._name_prefix = str(name_prefix)
+        self._owned_shm: dict[str, shared_memory.SharedMemory] = {}
+        self._lock = threading.Lock()
+
+    def publish_embeddings(
+        self,
+        embeddings: tp.Tensor,
+        *,
+        request_id: str,
+        src_instance: str,
+        dst_instance: str,
+        grid_thw: tuple[tuple[int, int, int], ...] = (),
+        feature_counts: tuple[int, ...] = (),
+    ) -> EmbeddingTransferHandle:
+        raw = _tensor_to_raw_bytes(embeddings)
+        digest = hashlib.sha256(raw).hexdigest()
+        nbytes = len(raw)
+        shm_name = ""
+        if nbytes > 0:
+            shm_name = f"{self._name_prefix}{uuid.uuid4().hex[:16]}"
+            shm = shared_memory.SharedMemory(name=shm_name, create=True, size=nbytes)
+            shm.buf[:nbytes] = raw
+            with self._lock:
+                self._owned_shm[shm_name] = shm
+        return EmbeddingTransferHandle(
+            request_id=request_id,
+            src_instance=src_instance,
+            dst_instance=dst_instance,
+            shape=tuple(int(d) for d in embeddings.shape),
+            dtype=str(embeddings.dtype),
+            grid_thw=tuple((int(g[0]), int(g[1]), int(g[2])) for g in grid_thw),
+            feature_counts=tuple(int(c) for c in feature_counts),
+            digest=digest,
+            connector="shm_epd",
+            transport_meta=(
+                ("shm_name", shm_name),
+                ("nbytes", str(nbytes)),
+            ),
+        )
+
+    def fetch_embeddings(
+        self,
+        handle: EmbeddingTransferHandle,
+        *,
+        device: str | tp.device = "cpu",
+    ) -> tp.Tensor:
+        dtype = _dtype_from_name(handle.dtype)
+        meta = handle.meta_dict()
+        nbytes = int(meta.get("nbytes", "0"))
+        if nbytes == 0:
+            return tp.empty(handle.shape, dtype=dtype, device=device)
+        shm_name = meta.get("shm_name", "")
+        if not shm_name:
+            raise KVConnectorError("EPD shared memory handle is missing shm_name")
+        try:
+            shm = _open_existing_shm(shm_name)
+        except FileNotFoundError as exc:
+            raise KVConnectorError(
+                f"EPD shared memory segment {shm_name!r} no longer exists"
+            ) from exc
+        try:
+            raw = _read_shm_bytes(shm, nbytes)
+        finally:
+            shm.close()
+        if self._verify_digest and handle.digest:
+            actual = hashlib.sha256(raw).hexdigest()
+            if actual != handle.digest:
+                raise KVConnectorError(
+                    "EPD shared memory embedding digest mismatch"
+                )
+        return _raw_bytes_to_tensor(raw, handle.shape, dtype, device=device)
+
+    def release(self, handle: EmbeddingTransferHandle) -> None:
+        shm_name = handle.meta_dict().get("shm_name", "")
+        if not shm_name:
+            return
+        with self._lock:
+            owned = self._owned_shm.pop(shm_name, None)
+        if owned is not None:
+            try:
+                owned.close()
+            finally:
+                try:
+                    owned.unlink()
+                except FileNotFoundError:
+                    pass
+            return
+        try:
+            shm = shared_memory.SharedMemory(name=shm_name, create=False)
+        except FileNotFoundError:
+            return
+        try:
+            shm.close()
+        finally:
+            try:
+                shm.unlink()
+            except FileNotFoundError:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            items = list(self._owned_shm.items())
+            self._owned_shm.clear()
+        for _, shm in items:
+            try:
+                shm.close()
+            finally:
+                try:
+                    shm.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def __enter__(self) -> SharedMemoryEmbeddingConnector:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+class TcpEmbeddingConnector:
+    """Framed TCP connector for cross-process / cross-node EPD embeddings."""
+
+    def __init__(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        serve: bool = True,
+        timeout: float = 30.0,
+        verify_digest: bool = True,
+    ) -> None:
+        self._timeout = float(timeout)
+        self._verify_digest = bool(verify_digest)
+        self._server: _FramedTcpPayloadServer | None = (
+            _FramedTcpPayloadServer(host=host, port=port) if serve else None
+        )
+
+    @property
+    def endpoint(self) -> tuple[str, int]:
+        if self._server is None:
+            raise KVConnectorError(
+                "TcpEmbeddingConnector was initialized with serve=False"
+            )
+        return (self._server.host, self._server.port)
+
+    def publish_embeddings(
+        self,
+        embeddings: tp.Tensor,
+        *,
+        request_id: str,
+        src_instance: str,
+        dst_instance: str,
+        grid_thw: tuple[tuple[int, int, int], ...] = (),
+        feature_counts: tuple[int, ...] = (),
+    ) -> EmbeddingTransferHandle:
+        if self._server is None:
+            raise KVConnectorError(
+                "cannot publish on a client-only TcpEmbeddingConnector"
+            )
+        raw = _tensor_to_raw_bytes(embeddings)
+        digest = hashlib.sha256(raw).hexdigest()
+        token = uuid.uuid4().hex
+        self._server.put(token, raw)
+        return EmbeddingTransferHandle(
+            request_id=request_id,
+            src_instance=src_instance,
+            dst_instance=dst_instance,
+            shape=tuple(int(d) for d in embeddings.shape),
+            dtype=str(embeddings.dtype),
+            grid_thw=tuple((int(g[0]), int(g[1]), int(g[2])) for g in grid_thw),
+            feature_counts=tuple(int(c) for c in feature_counts),
+            digest=digest,
+            connector="tcp_epd",
+            transport_meta=(
+                ("host", self._server.host),
+                ("port", str(self._server.port)),
+                ("token", token),
+                ("nbytes", str(len(raw))),
+            ),
+        )
+
+    def fetch_embeddings(
+        self,
+        handle: EmbeddingTransferHandle,
+        *,
+        device: str | tp.device = "cpu",
+    ) -> tp.Tensor:
+        dtype = _dtype_from_name(handle.dtype)
+        meta = handle.meta_dict()
+        host = meta.get("host", "")
+        port = int(meta.get("port", "0"))
+        token = meta.get("token", "")
+        if not host or port <= 0 or not token:
+            raise KVConnectorError("EPD TCP handle is missing host/port/token")
+        raw = _FramedTcpPayloadServer.client_request(
+            host,
+            port,
+            {"op": "fetch", "token": token},
+            timeout=self._timeout,
+        )
+        if self._verify_digest and handle.digest:
+            actual = hashlib.sha256(raw).hexdigest()
+            if actual != handle.digest:
+                raise KVConnectorError("EPD TCP embedding digest mismatch")
+        return _raw_bytes_to_tensor(raw, handle.shape, dtype, device=device)
+
+    def release(self, handle: EmbeddingTransferHandle) -> None:
+        meta = handle.meta_dict()
+        token = meta.get("token", "")
+        if not token:
+            return
+        if self._server is not None and self._server.delete(token):
+            return
+        host = meta.get("host", "")
+        port = int(meta.get("port", "0"))
+        if host and port > 0:
+            try:
+                _FramedTcpPayloadServer.client_request(
+                    host,
+                    port,
+                    {"op": "release", "token": token},
+                    timeout=self._timeout,
+                )
+            except (KVConnectorError, OSError):
+                pass
+
+    def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            self._server = None
+
+    def __enter__(self) -> TcpEmbeddingConnector:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
 __all__ = [
     "CudaIpcKVConnector",
+    "EmbeddingConnector",
+    "EmbeddingTransferHandle",
     "KVConnector",
     "KVConnectorError",
     "KVCacheGeometry",
     "KVTransferHandle",
     "KVTransferParams",
     "LocalKVConnector",
+    "MooncakeNixlConnector",
     "NcclKVConnector",
+    "RDMAKVTransferBackend",
+    "SharedMemoryEmbeddingConnector",
+    "SharedMemoryKVConnector",
+    "TcpEmbeddingConnector",
+    "TcpKVConnector",
 ]
