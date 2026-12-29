@@ -3187,9 +3187,6 @@ class Engine:
                 # physical KV mapping in place until those refs drain.
                 kv_vmm_unmapped = False
         self.vision_cache.reset()
-        sleep_mm = getattr(self.model, "sleep_multimodal_towers", None)
-        if callable(sleep_mm):
-            sleep_mm(offload_weights=(level >= 2))
         before_version = self.weight_version
         self.weight_version = before_version + 1
         self.weight_digest = digest
