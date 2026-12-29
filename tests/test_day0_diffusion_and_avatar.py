@@ -230,10 +230,10 @@ def test_dit_and_avatar_gpu_cuda_graph_and_flow_grpo_rl() -> None:
     assert len(streamed) == 2
     assert all(c.used_cuda_graph for c in streamed)
 
-    # megaRL Flow-GRPO step on Avatar DiT!
-    from megarl.dllm.algorithms.continuous.batching import FlowBatch
-    from megarl.dllm.algorithms.continuous.config import FlowConfig
-    from megarl.dllm.algorithms.continuous.trainer import FlowTrainer
+    # Flow-GRPO step on Avatar DiT via mega_recipes.dllm!
+    from mega_recipes.dllm.algorithms.continuous.batching import FlowBatch
+    from mega_recipes.dllm.algorithms.continuous.config import FlowConfig
+    from mega_recipes.dllm.algorithms.continuous.trainer import FlowTrainer
     from megarl.trainer import TrainerConfig
 
     dh_train = AvatarFlowModel(dh_cfg, device="cuda", dtype=tp.float32)
