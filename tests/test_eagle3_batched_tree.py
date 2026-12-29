@@ -387,8 +387,8 @@ def test_batched_tree_verify_accelerator_graph_capture_and_replay() -> None:
     )
     k_cache, v_cache = cache.layer(0)
 
-    def _tree_fwd(tree_tokens, pos_offsets, tree_mask, ctx_lens, bt):
-        logits, hidden, _, _ = target_lm.forward_tree(
+    def _tree_fwd(tree_tokens, pos_offsets, tree_mask, ctx_lens, bt, _lm=target_lm):
+        logits, hidden, _, _ = _lm.forward_tree(
             tree_tokens,
             pos_offsets,
             tree_mask,

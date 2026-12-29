@@ -4233,6 +4233,15 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     and swiglu_limit == 0.0
                 )
                 if use_marlin or use_grouped_int4:
+                    use_gelu = (
+                        self.manifest.metadata.hidden_act
+                        in {"gelu", "gelu_tanh", "gelu_new", "gelu_fast"}
+                        or (
+                            "gelu" in str(attrs.get("act", ""))
+                            and "tanh" in str(attrs.get("act", ""))
+                        )
+                    )
+
                     def _run_cuda_int4_moe(
                         batch: ExecutionBatch,
                         cache: PagedKVCache,
@@ -4248,6 +4257,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         _mk=moe_kernels,
                         _lf=linear_fn,
                         _um=use_marlin,
+                        _ug=use_gelu,
                     ) -> tensorplay.Tensor:
                         router_logits = _lf(x, _gw)
                         if _sf == "sigmoid" or _sb is not None:
@@ -4282,11 +4292,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                                 _gu.marlin_s,
                                 _dn.marlin_q,
                                 _dn.marlin_s,
-                                use_gelu=(
-                                    self.manifest.metadata.hidden_act
-                                    in {"gelu", "gelu_tanh", "gelu_new", "gelu_fast"}
-                                    or ("gelu" in str(spec.get("act", "")) and "tanh" in str(spec.get("act", "")))
-                                ),
+                                use_gelu=_ug,
                             )
                         else:
                             from megainfer.kernels.moe_grouped_int4 import (
