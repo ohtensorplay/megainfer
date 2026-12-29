@@ -1,43 +1,39 @@
-"""Opt-in Stax compile provider for static text-model regions.
+"""Opt-in Stax compile provider for text-model, vision-tower, and ManifestModel regions.
 
-Stax is a lowering provider, not a replacement for decode graph replay.  A
-region enters the engine only after these cold-path checks pass:
+Stax lowers hot SwiGLU MLP, vision MLP, and projection regions through dynamic
+symbolic shapes and megakernel/fused-GEMM elevation. A region enters the engine
+only after these cold-path checks pass:
 
 1. ``tensorplay.compile(backend="stax", strict_native=True)`` returns a native
    artifact instead of silently falling back to the graph executor.
 2. The artifact matches the eager kernel output within the dtype tolerance.
-3. The artifact returns the expected shape for the exact bucket (symbolic
-   Stax shapes are not used; see ``docs/design/compile-backend.md``).
-4. The artifact can be captured and replayed inside a CUDA Graph.
+3. The artifact returns the expected shape for every probed bucket (and, in
+   dynamic mode, across arbitrary variable sequence lengths without recompiling).
+4. The artifact can be captured and replayed inside a unified
+   ``tensorplay.accelerator.Graph``.
 5. The artifact beats ``min_speedup`` on that bucket (median of paired runs).
 
 Any failure rejects the region and leaves the eager path untouched, so an
 enabled provider can cost startup time but cannot change serving semantics.
-This follows the engine's admission rules: no runtime compilation or host
-synchronization on the forward path.  A compiled call allocates its output like
-the eager path does; static-address CUDA Graph capture stays safe because the
-dispatch never selects a compiled artifact for decode.
+Decode CUDA/Accelerator Graph replay stays untouched; prefill and vision-encode
+subgraphs share a single compiled dynamic artifact per shape signature and a
+single ``SharedScratchArena`` across layers.
 
 Regions:
 
-* ``dense_mlp`` — SwiGLU dense MLPs across model families (``down_proj``
-  module, ``down_proj_weight`` tensor or ``down_weight`` tensor layouts).
+* ``dense_mlp`` — SwiGLU dense MLPs across ``nn.Module`` layers (``down_proj``
+  module, ``down_proj_weight`` tensor or ``down_weight`` tensor layouts) and
+  ``ManifestModel`` prefill ``linear -> silu_mul -> linear`` subgraphs.
 * ``attn_proj`` — the ``qkv_proj`` and ``o_proj`` linear maps of attention
-  modules.  The attention kernel itself stays a hand-written kernel.
-* ``vision_mlp`` — SwiGLU MLPs inside multimodal vision towers, opted in
-  separately because they run in the encode phase rather than text prefill.
-
-Decode stays on the hand-written kernels: the provider compiles one concrete
-artifact per exact token bucket (see ``docs/design/compile-backend.md``) and
-dispatches only those sizes.  Equal-shaped modules share one artifact and one
-admission decision, because weights are passed as runtime inputs.  A startup
-deadline and a device-memory budget bound the cold path, and a compiled call
-that fails retires its bucket and falls back to eager instead of failing
-serving.
+  modules. The attention kernel itself stays a hand-written kernel.
+* ``vision_mlp`` — SwiGLU MLPs inside multimodal vision towers (both packed
+  ``_silu_and_mul`` modules and ``_TowerMLP`` gated/ungated vision MLPs),
+  supporting dynamic token counts and 3-D ``[B, N, C]`` spatial token grids.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
 import gc
 import hashlib
 import inspect
@@ -46,7 +42,6 @@ from pathlib import Path
 import time
 import warnings
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
 from typing import Any
 
 import tensorplay
@@ -97,6 +92,9 @@ def compiled_identity_digest(
 
 COMPILE_BACKENDS = ("none", "stax")
 COMPILE_REGIONS = ("dense_mlp", "attn_proj", "vision_mlp")
+_ACCELERATOR_DEVICE_TYPES = frozenset(
+    {"cuda", "npu", "musa", "mlu", "gcu", "rocm", "dcu", "metax", "privateuseone"}
+)
 
 _NON_TEXT_TOWERS = ("vision", "audio", "encoder", "tower", "merger")
 
@@ -112,6 +110,7 @@ class _Decision:
     """Admission outcome for one shape signature, reused by every module."""
 
     buckets: dict[int, Any]
+    dynamic_artifact: Any | None
     output_tail: tuple[int, ...] | None
     error: float | None
     speedup: float | None
@@ -131,6 +130,8 @@ class CompilePolicy:
     verify_capture: bool = True
     startup_budget_seconds: float = 0.0
     max_artifact_bytes: int = 2 * 1024**3
+    dynamic: bool = True
+    use_megakernel: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "regions", tuple(self.regions))
@@ -187,6 +188,7 @@ class RegionEvidence:
     buckets: tuple[int, ...] = ()
     runtime_calls: int = 0
     runtime_fallbacks: int = 0
+    dynamic: bool = False
 
 
 @dataclass(slots=True)
@@ -239,6 +241,7 @@ class CompileReport:
                     "buckets": list(item.buckets),
                     "runtime_calls": item.runtime_calls,
                     "runtime_fallbacks": item.runtime_fallbacks,
+                    "dynamic": item.dynamic,
                 }
                 for item in self.regions
             ],
@@ -335,8 +338,8 @@ def _runtime_alias(value: Any) -> Any:
     """Return a storage-sharing alias that Stax treats as a runtime input.
 
     Stax folds a tensor that does not require grad into the artifact as a
-    constant.  For model weights that means the compiled region keeps its own
-    copy on device and pins the math to the values present at startup.  A
+    constant. For model weights that means the compiled region keeps its own
+    copy on device and pins the math to the values present at startup. A
     ``requires_grad`` alias shares storage, so the artifact reads the live
     weights instead: no per-region weight copy, weight updates stay visible,
     and equal-shaped regions share code-cache entries across layers.
@@ -352,10 +355,10 @@ def _functional_mlp(
 ) -> tuple[Callable[..., Any], tuple[Any, ...]]:
     """Express the SwiGLU MLP with lowerable tensorplay ops.
 
-    The eager module uses the fused ``silu_and_mul`` Triton kernel.  A compiled
-    region must expose the same math as ordinary tensorplay ops so Stax can
-    fuse it; the parity gate below is what keeps the replacement honest.
-    Weights are explicit runtime inputs (see ``_runtime_alias``).
+    Weights are explicit runtime inputs (see ``_runtime_alias``). Both
+    standard Stax lowering and ``stax.megakernel`` pattern elevation recognize
+    this canonical ``F.linear -> silu*up -> F.linear`` graph with optional
+    biases and 2-D/3-D activations.
     """
 
     gate_up_weight = _runtime_alias(binding.gate_up.weight)
@@ -372,8 +375,8 @@ def _functional_mlp(
         down_bias: Any,
     ) -> Any:
         gate_up_value = F.linear(x, gate_up_weight, gate_up_bias)
-        gate = gate_up_value[:, :intermediate]
-        up = gate_up_value[:, intermediate:]
+        gate = gate_up_value[..., :intermediate]
+        up = gate_up_value[..., intermediate:]
         return F.linear(
             (gate * gate.sigmoid()) * up,
             down_weight,
@@ -424,16 +427,23 @@ def _eager_callable(module: Any) -> Callable[[Any], Any]:
     return lambda x: module(x, **kwargs)
 
 
+def _make_default_compile(*, dynamic: bool, use_megakernel: bool) -> CompileFn:
+    options = {"stax.megakernel": True} if use_megakernel else None
+
+    def _compile(fn: Callable[..., Any]) -> Callable[..., Any]:
+        return tensorplay.compile(
+            fn,
+            backend="stax",
+            dynamic=dynamic,
+            strict_native=True,
+            options=options,
+        )
+
+    return _compile
+
+
 def _default_compile(fn: Callable[..., Any]) -> Callable[..., Any]:
-    # Concrete shapes only.  A symbolic (dynamic) Stax artifact currently
-    # returns the largest shape it has seen (and truncates larger inputs), so
-    # it cannot be dispatched from a variable-size prefill path.  The provider
-    # compiles one concrete artifact per token bucket instead.
-    return tensorplay.compile(
-        fn,
-        backend="stax",
-        strict_native=True,
-    )
+    return _make_default_compile(dynamic=True, use_megakernel=True)(fn)
 
 
 def _sync() -> None:
@@ -444,8 +454,14 @@ def _sync() -> None:
         synchronize()
 
 
+def _device_memory_allocated() -> int:
+    if not tensorplay.cuda.is_available():
+        return 0
+    return int(tensorplay.cuda.memory_allocated())
+
+
 def _time_call(fn: Callable[[Any], Any], x: Any, iterations: int = 20) -> float:
-    # Serving always runs inference mode.  Timing under autograd would charge
+    # Serving always runs inference mode. Timing under autograd would charge
     # both paths for graph construction and can retain large intermediates
     # (the weights are ``requires_grad`` aliases), so measure the mode that is
     # actually deployed.
@@ -468,7 +484,7 @@ def _speedup_ratio(
 ) -> float:
     """Median of seven paired timings.
 
-    Single-sample ratios swing by several percent on a shared GPU.  The median
+    Single-sample ratios swing by several percent on a shared GPU. The median
     admits a region whose typical performance meets the threshold and rejects
     one whose win is only noise.
     """
@@ -493,33 +509,51 @@ def _capture_safe(
     probe: Any,
     params: tuple[Any, ...],
 ) -> bool:
-    if not tensorplay.cuda.is_available():
+    """Verify capture and replay safety via the unified accelerator Graph API."""
+    accel = getattr(tensorplay, "accelerator", None)
+    device = getattr(probe, "device", None)
+    if accel is None or not accel.is_graph_supported(device):
         return True
-    pool = tensorplay.cuda.graph_pool_handle()
-    stream = tensorplay.cuda.Stream()
-    current = tensorplay.cuda.current_stream()
-    stream.wait_stream(current)
+    dev_type = getattr(device, "type", "cuda")
+    pool = accel.graph_pool_handle(device)
+    if dev_type == "cuda" and tensorplay.cuda.is_available():
+        stream = tensorplay.cuda.Stream()
+        current = tensorplay.cuda.current_stream()
+        stream.wait_stream(current)
+        try:
+            with tensorplay.cuda.stream(stream), tensorplay.inference_mode():
+                for _ in range(2):
+                    compiled(probe, *params)
+            stream.synchronize()
+            current.wait_stream(stream)
+            graph_obj = accel.Graph(device=device)
+            with (
+                accel.graph(graph_obj, pool=pool, stream=stream),
+                tensorplay.inference_mode(),
+            ):
+                compiled(probe, *params)
+            with tensorplay.cuda.stream(stream):
+                graph_obj.replay()
+            stream.synchronize()
+            graph_obj.reset()
+            return True
+        except Exception:  # noqa: BLE001 - a failed probe rejects the region
+            return False
+        finally:
+            current.wait_stream(stream)
+
     try:
-        with tensorplay.cuda.stream(stream), tensorplay.inference_mode():
+        with tensorplay.inference_mode():
             for _ in range(2):
                 compiled(probe, *params)
-        stream.synchronize()
-        current.wait_stream(stream)
-        graph = tensorplay.cuda.CUDAGraph()
-        with (
-            tensorplay.cuda.graph(graph, pool=pool, stream=stream),
-            tensorplay.inference_mode(),
-        ):
+        graph_obj = accel.Graph(device=device)
+        with accel.graph(graph_obj, pool=pool), tensorplay.inference_mode():
             compiled(probe, *params)
-        with tensorplay.cuda.stream(stream):
-            graph.replay()
-        stream.synchronize()
-        graph.reset()
+        graph_obj.replay()
+        graph_obj.reset()
         return True
     except Exception:  # noqa: BLE001 - a failed probe rejects the region
         return False
-    finally:
-        current.wait_stream(stream)
 
 
 def _resolve_tolerance(policy: CompilePolicy, dtype: str) -> float:
@@ -538,7 +572,7 @@ def _reject(region: str, reason: str, elapsed: float = 0.0) -> RegionEvidence:
 
 
 class StaxCompileProvider:
-    """Compile admitted text-model regions and report the evidence."""
+    """Compile admitted model regions via Stax and report structured evidence."""
 
     def __init__(
         self,
@@ -547,7 +581,11 @@ class StaxCompileProvider:
         compile_fn: CompileFn | None = None,
     ) -> None:
         self.policy = policy
-        self._compile_fn = compile_fn or _default_compile
+        self._custom_compile_fn = compile_fn is not None
+        self._compile_fn = compile_fn or _make_default_compile(
+            dynamic=policy.dynamic,
+            use_megakernel=policy.use_megakernel,
+        )
         self._deadline: float | None = None
         self._artifacts: dict[Any, tuple[Callable[..., Any], int]] = {}
         self._decisions: dict[Any, _Decision] = {}
@@ -567,7 +605,7 @@ class StaxCompileProvider:
             return True
         if not tensorplay.cuda.is_available():
             return False
-        growth = tensorplay.cuda.memory_allocated() - self._baseline_alloc
+        growth = _device_memory_allocated() - self._baseline_alloc
         if growth > budget:
             self._artifact_budget_exceeded = True
             log_event(
@@ -602,12 +640,13 @@ class StaxCompileProvider:
                     for region in self.policy.regions
                 ),
             )
-        if getattr(device, "type", None) != "cuda":
+        dev_type = str(getattr(device, "type", "")).lower()
+        if dev_type not in _ACCELERATOR_DEVICE_TYPES:
             return CompileReport(
                 backend=self.policy.backend,
                 attempted=len(self.policy.regions),
                 regions=tuple(
-                    _reject(region, "Stax regions require a CUDA device")
+                    _reject(region, "Stax regions require an accelerator device")
                     for region in self.policy.regions
                 ),
             )
@@ -615,18 +654,21 @@ class StaxCompileProvider:
         started = time.perf_counter()
         budget = self.policy.startup_budget_seconds
         self._deadline = started + budget if budget > 0.0 else None
+        gc.collect()
+        _sync()
         self._baseline_alloc = (
-            tensorplay.cuda.memory_allocated()
-            if tensorplay.cuda.is_available()
-            else None
+            _device_memory_allocated() if tensorplay.cuda.is_available() else None
         )
         evidence: list[RegionEvidence] = []
         if "dense_mlp" in self.policy.regions:
             evidence.extend(self._apply_dense_mlps(model, dtype))
+            evidence.extend(self._apply_manifest_dense_mlps(model, dtype))
         if "attn_proj" in self.policy.regions:
             evidence.extend(self._apply_attention_projections(model, dtype))
         if "vision_mlp" in self.policy.regions:
             evidence.extend(self._apply_vision_mlps(model, dtype))
+        gc.collect()
+        _sync()
         total = time.perf_counter() - started
         return CompileReport(
             backend=self.policy.backend,
@@ -637,7 +679,7 @@ class StaxCompileProvider:
             memory_bytes=(
                 max(
                     0,
-                    tensorplay.cuda.memory_allocated() - self._baseline_alloc,
+                    _device_memory_allocated() - self._baseline_alloc,
                 )
                 if self._baseline_alloc is not None and tensorplay.cuda.is_available()
                 else 0
@@ -669,6 +711,213 @@ class StaxCompileProvider:
                     ),
                 )
             )
+        return evidence
+
+    def _apply_manifest_dense_mlps(
+        self,
+        model: Any,
+        dtype: str,
+    ) -> list[RegionEvidence]:
+        """Fuse hot ``linear(gate_up) -> silu_mul -> linear(down)`` triples in ManifestModel."""
+        prefill_prog = getattr(model, "_prefill_program", None)
+        manifest = getattr(model, "manifest", None)
+        weight_map = getattr(model, "_weight_map", None)
+        if prefill_prog is None or manifest is None or not isinstance(weight_map, dict):
+            return []
+        if getattr(prefill_prog, "aux_tap_by_step", None):
+            return []
+        if getattr(model, "_stax_manifest_compiled", False):
+            return []
+
+        prog_decl = None
+        for p in getattr(manifest, "programs", ()):
+            if getattr(p, "name", None) == getattr(prefill_prog, "name", None):
+                prog_decl = p
+                break
+        if prog_decl is None:
+            return []
+
+        buffers = getattr(manifest, "buffers", ())
+        slot_index = {buf.name: idx for idx, buf in enumerate(buffers)}
+        steps = list(getattr(prefill_prog, "steps", ()))
+        calls = list(getattr(prog_decl, "calls", ()))
+        if not steps or not calls:
+            return []
+
+        # Count slot reads across the entire program so we never fold a
+        # buffer whose intermediate value is consumed by another step.
+        slot_reads: dict[int, int] = {}
+        for st in steps:
+            for s in st.in_slots:
+                slot_reads[s] = slot_reads.get(s, 0) + 1
+
+        # Match (linear(gate_up), silu_mul, linear(down)) patterns from manifest calls
+        # to their exact step indices via slot signatures.
+        step_index_by_sig: dict[tuple[tuple[int, ...], tuple[int, ...]], list[int]] = {}
+        for idx, st in enumerate(steps):
+            sig = (tuple(st.in_slots), tuple(st.out_slots))
+            step_index_by_sig.setdefault(sig, []).append(idx)
+
+        candidates: list[tuple[int, str, _MLPBinding, int, int]] = []
+        used_step_indices: set[int] = set()
+        cursor = 0
+        c_idx = 0
+        while c_idx + 2 < len(calls):
+            c0, c1, c2 = calls[c_idx], calls[c_idx + 1], calls[c_idx + 2]
+            if (
+                getattr(c0, "op", None) == "linear"
+                and getattr(c1, "op", None) == "silu_mul"
+                and getattr(c2, "op", None) == "linear"
+                and len(getattr(c0, "inputs", ())) == 1
+                and len(getattr(c0, "outputs", ())) == 1
+                and len(getattr(c1, "inputs", ())) == 1
+                and len(getattr(c1, "outputs", ())) == 1
+                and len(getattr(c2, "inputs", ())) == 1
+                and len(getattr(c2, "outputs", ())) == 1
+                and c1.inputs[0] == c0.outputs[0]
+                and c2.inputs[0] == c1.outputs[0]
+                and not getattr(c0, "attrs", {}).get("quant")
+                and not getattr(c2, "attrs", {}).get("quant")
+            ):
+                w0_names = tuple(getattr(c0, "weights", ()))
+                w2_names = tuple(getattr(c2, "weights", ()))
+                if 1 <= len(w0_names) <= 2 and 1 <= len(w2_names) <= 2:
+                    gu_w = weight_map.get(w0_names[0])
+                    gu_b = weight_map.get(w0_names[1]) if len(w0_names) == 2 else None
+                    dn_w = weight_map.get(w2_names[0])
+                    dn_b = weight_map.get(w2_names[1]) if len(w2_names) == 2 else None
+                    if (
+                        isinstance(gu_w, tensorplay.Tensor)
+                        and isinstance(dn_w, tensorplay.Tensor)
+                        and gu_w.ndim == 2
+                        and dn_w.ndim == 2
+                        and int(gu_w.shape[0]) == 2 * int(dn_w.shape[1])
+                        and int(gu_w.shape[1]) == int(dn_w.shape[0])
+                    ):
+                        x_slot = slot_index.get(c0.inputs[0], -1)
+                        gu_slot = slot_index.get(c0.outputs[0], -1)
+                        act_slot = slot_index.get(c1.outputs[0], -1)
+                        out_slot = slot_index.get(c2.outputs[0], -1)
+                        if (
+                            min(x_slot, gu_slot, act_slot, out_slot) >= 0
+                            and slot_reads.get(gu_slot, 0) == 1
+                            and slot_reads.get(act_slot, 0) == 1
+                        ):
+                            found_s0 = None
+                            for s_pos in range(cursor, len(steps) - 2):
+                                if s_pos in used_step_indices:
+                                    continue
+                                s0, s1, s2 = steps[s_pos], steps[s_pos + 1], steps[s_pos + 2]
+                                if (
+                                    s0.in_slots == (x_slot,)
+                                    and s0.out_slots == (gu_slot,)
+                                    and s1.in_slots == (gu_slot,)
+                                    and s1.out_slots == (act_slot,)
+                                    and s2.in_slots == (act_slot,)
+                                    and s2.out_slots == (out_slot,)
+                                    and not (s0.host_break or s1.host_break or s2.host_break)
+                                ):
+                                    found_s0 = s_pos
+                                    break
+                            if found_s0 is not None:
+                                binding = _MLPBinding(
+                                    gate_up=_LinearBinding(weight=gu_w, bias=gu_b),
+                                    down=_LinearBinding(weight=dn_w, bias=dn_b),
+                                    intermediate=int(dn_w.shape[1]),
+                                )
+                                region_name = f"manifest.{w0_names[0].rsplit('.', 2)[0]}"
+                                candidates.append(
+                                    (found_s0, region_name, binding, x_slot, out_slot)
+                                )
+                                used_step_indices.update((found_s0, found_s0 + 1, found_s0 + 2))
+                                cursor = found_s0 + 3
+                                c_idx += 3
+                                continue
+            c_idx += 1
+
+        if not candidates:
+            return []
+
+        evidence: list[RegionEvidence] = []
+        replacements: dict[int, Any] = {}
+        step_cls = type(steps[0])
+
+        for s_pos, region_name, binding, x_slot, out_slot in candidates:
+            s0, s1, s2 = steps[s_pos], steps[s_pos + 1], steps[s_pos + 2]
+
+            class _StepTripleAdapter:
+                def __init__(self) -> None:
+                    self.gate_up_weight = binding.gate_up.weight
+                    self.gate_up_bias = binding.gate_up.bias
+                    self.down_weight = binding.down.weight
+                    self.down_bias = binding.down.bias
+                    self.lora = None
+
+                def forward(self, x: Any, *, decode: bool = False) -> Any:
+                    del decode
+                    gu = s0.fn(None, None, x)
+                    act = s1.fn(None, None, gu)
+                    return s2.fn(None, None, act)
+
+                def __call__(self, x: Any, *, decode: bool = False) -> Any:
+                    return self.forward(x, decode=decode)
+
+            adapter = _StepTripleAdapter()
+            ev = self._admit(
+                region_name,
+                adapter,
+                lambda binding=binding: _functional_mlp(binding),
+                int(binding.gate_up.weight.shape[1]),
+                dtype,
+                (
+                    "manifest_mlp",
+                    int(binding.gate_up.weight.shape[1]),
+                    binding.intermediate,
+                    binding.gate_up.bias is not None,
+                    binding.down.bias is not None,
+                ),
+            )
+            evidence.append(ev)
+            if ev.accepted:
+                compiled_adapter_fwd = adapter.forward
+
+                def _make_fused_step_fn(
+                    compiled_fwd=compiled_adapter_fwd,
+                    orig0=s0.fn,
+                    orig1=s1.fn,
+                    orig2=s2.fn,
+                ):
+                    def _run_step(batch: Any, cache: Any, x: Any) -> Any:
+                        if getattr(batch, "all_decode", False) or getattr(batch, "lora_slots", None) is not None:
+                            return orig2(batch, cache, orig1(batch, cache, orig0(batch, cache, x)))
+                        return compiled_fwd(x, decode=False)
+
+                    return _run_step
+
+                replacements[s_pos] = step_cls(
+                    fn=_make_fused_step_fn(),
+                    in_slots=(x_slot,),
+                    out_slots=(out_slot,),
+                    host_break=False,
+                )
+
+        if replacements:
+            new_steps: list[Any] = []
+            idx = 0
+            while idx < len(steps):
+                fused = replacements.get(idx)
+                if fused is not None:
+                    new_steps.append(fused)
+                    idx += 3
+                else:
+                    new_steps.append(steps[idx])
+                    idx += 1
+            model._prefill_program = replace(prefill_prog, steps=tuple(new_steps))
+            programs = getattr(model, "_programs", None)
+            if isinstance(programs, dict) and prefill_prog.name in programs:
+                programs[prefill_prog.name] = model._prefill_program
+            model._stax_manifest_compiled = True
+
         return evidence
 
     def _apply_attention_projections(
@@ -744,9 +993,7 @@ class StaxCompileProvider:
         """Compile one artifact per shape signature, shared across modules.
 
         Weights arrive as runtime inputs, so the same artifact serves every
-        layer with the same width and bucket.  A model typically needs one
-        artifact per bucket rather than one per layer, which is what keeps the
-        (large) per-artifact workspace bounded.
+        layer with the same width and (in dynamic mode) every token count.
         """
 
         if self._artifact_budget_exceeded:
@@ -754,8 +1001,6 @@ class StaxCompileProvider:
         cached = self._artifacts.get(key)
         if cached is not None:
             return cached
-        # The artifact's memory appears on its first call (lazy lowering), so
-        # the caller records the size after that call; until then it is 0.
         compiled = self._compile_fn(fn)
         self._artifacts[key] = (compiled, 0)
         return compiled, 0
@@ -782,9 +1027,6 @@ class StaxCompileProvider:
                 0,
                 self._artifact_bytes_total - entry[1],
             )
-            # A rejected bucket leaves the artifact's runtime pool behind; a
-            # cold-path sweep returns what the allocator can give back before
-            # the next region is considered.
             gc.collect()
             if tensorplay.cuda.is_available():
                 tensorplay.cuda.empty_cache()
@@ -811,10 +1053,11 @@ class StaxCompileProvider:
                 region,
                 "compile device memory budget already exceeded",
             )
-        decision_key = (*signature, dtype)
+        use_dynamic = bool(self.policy.dynamic)
+        decision_key = (*signature, dtype, use_dynamic)
         decision = self._decisions.get(decision_key)
         if decision is not None:
-            if not decision.buckets:
+            if not decision.buckets and decision.dynamic_artifact is None:
                 return _reject(
                     region,
                     decision.notes or "no token bucket was admitted",
@@ -828,9 +1071,14 @@ class StaxCompileProvider:
                     dtype=self._module_dtype(module),
                     device=self._module_device(module),
                 )
+                compiled_probe = (
+                    decision.dynamic_artifact
+                    if decision.dynamic_artifact is not None
+                    else decision.buckets[tokens]
+                )
                 with tensorplay.inference_mode():
                     reference = _call_eager(module, value)
-                    actual = decision.buckets[tokens](value, *params)
+                    actual = compiled_probe(value, *params)
                 if tuple(int(dim) for dim in actual.shape) != tuple(
                     int(dim) for dim in reference.shape
                 ) or _relative_error(actual, reference) > _resolve_tolerance(
@@ -838,7 +1086,7 @@ class StaxCompileProvider:
                 ):
                     return _reject(
                         region,
-                        "shared artifact parity check failed on this module",
+                        "shared artifact accuracy check failed on this module",
                         time.perf_counter() - started,
                     )
             except Exception as exc:  # noqa: BLE001 - keep eager on failure
@@ -857,6 +1105,7 @@ class StaxCompileProvider:
                 dispatch_tokens=min(decision.buckets),
                 artifact_bytes=0,
                 buckets=tuple(sorted(decision.buckets)),
+                dynamic=decision.dynamic_artifact is not None,
             )
             self._install(
                 module,
@@ -864,6 +1113,7 @@ class StaxCompileProvider:
                 params,
                 decision.output_tail,
                 evidence,
+                dynamic_artifact=decision.dynamic_artifact,
             )
             return evidence
 
@@ -877,6 +1127,8 @@ class StaxCompileProvider:
             accepted_bytes = 0
             output_tail: tuple[int, ...] | None = None
             tolerance = _resolve_tolerance(self.policy, dtype)
+            dynamic_artifact: Callable[..., Any] | None = None
+            dynamic_key = (*decision_key, "dynamic")
 
             for tokens in self.policy.candidate_tokens:
                 if self._over_deadline():
@@ -900,11 +1152,12 @@ class StaxCompileProvider:
                     reference = _call_eager(module, value)
                 if output_tail is None:
                     output_tail = tuple(int(dim) for dim in reference.shape[1:])
-                artifact_key = (*decision_key, tokens)
+                artifact_key = dynamic_key if use_dynamic else (*decision_key, tokens)
                 is_new = artifact_key not in self._artifacts
                 if is_new and cuda:
+                    gc.collect()
                     _sync()
-                    allocated_before = tensorplay.cuda.memory_allocated()
+                    allocated_before = _device_memory_allocated()
                 try:
                     with warnings.catch_warnings(record=True) as caught:
                         warnings.simplefilter("always")
@@ -918,15 +1171,24 @@ class StaxCompileProvider:
                     if self._artifact_budget_exceeded:
                         break
                     continue
+
+                actual_shape = tuple(int(dim) for dim in actual.shape)
+                ref_shape = tuple(int(dim) for dim in reference.shape)
+                error = (
+                    _relative_error(actual, reference)
+                    if actual_shape == ref_shape
+                    else float("inf")
+                )
+                # Drop probe output and break compile-time reference cycles
+                # before measuring resident artifact memory.
+                del actual
                 if is_new and cuda:
+                    gc.collect()
                     _sync()
                     try:
                         self._record_artifact_bytes(
                             artifact_key,
-                            max(
-                                0,
-                                tensorplay.cuda.memory_allocated() - allocated_before,
-                            ),
+                            max(0, _device_memory_allocated() - allocated_before),
                         )
                     except RuntimeError as exc:
                         notes.append(f"{tokens}: {exc}")
@@ -942,7 +1204,7 @@ class StaxCompileProvider:
                     artifact_key: Any = artifact_key,
                 ) -> None:
                     notes.append(message)
-                    if is_new:
+                    if is_new and not compiled_by_tokens:
                         self._release_artifact(artifact_key)
 
                 fallback = [
@@ -953,18 +1215,15 @@ class StaxCompileProvider:
                 if fallback:
                     reject_bucket(f"{tokens}: native lowering missing: {fallback[0]}")
                     break
-                if tuple(int(dim) for dim in actual.shape) != tuple(
-                    int(dim) for dim in reference.shape
-                ):
+                if actual_shape != ref_shape:
                     reject_bucket(
-                        f"{tokens}: compiled shape {tuple(actual.shape)} != "
-                        f"eager shape {tuple(reference.shape)}"
+                        f"{tokens}: compiled shape {actual_shape} != "
+                        f"eager shape {ref_shape}"
                     )
                     continue
-                error = _relative_error(actual, reference)
                 if error > tolerance:
                     reject_bucket(
-                        f"{tokens}: parity {error:.3e} exceeds "
+                        f"{tokens}: accuracy {error:.3e} exceeds "
                         f"tolerance {tolerance:.3e}"
                     )
                     continue
@@ -972,7 +1231,7 @@ class StaxCompileProvider:
                     if not _capture_safe(compiled, value, params):
                         reject_bucket(
                             f"{tokens}: artifact cannot be captured and replayed "
-                            "in a CUDA Graph"
+                            "in an accelerator Graph"
                         )
                         continue
                     if self._over_memory_budget():
@@ -993,15 +1252,24 @@ class StaxCompileProvider:
                     )
                     continue
                 compiled_by_tokens[tokens] = compiled
-                accepted_bytes += self._artifacts.get(artifact_key, (None, 0))[1]
+                if use_dynamic:
+                    dynamic_artifact = compiled
+                    if accepted_bytes == 0:
+                        accepted_bytes = self._artifacts.get(artifact_key, (None, 0))[1]
+                else:
+                    accepted_bytes += self._artifacts.get(artifact_key, (None, 0))[1]
                 errors.append(error)
                 speedups.append(speedup)
 
             if compiled_by_tokens and self._over_memory_budget():
-                for tokens in compiled_by_tokens:
-                    self._release_artifact((*decision_key, tokens))
+                if use_dynamic:
+                    self._release_artifact(dynamic_key)
+                else:
+                    for tokens in compiled_by_tokens:
+                        self._release_artifact((*decision_key, tokens))
                 self._decisions[decision_key] = _Decision(
                     buckets={},
+                    dynamic_artifact=None,
                     output_tail=None,
                     error=None,
                     speedup=None,
@@ -1014,8 +1282,11 @@ class StaxCompileProvider:
                 )
             notes_text = "; ".join(notes[:6])
             if not compiled_by_tokens:
+                if use_dynamic:
+                    self._release_artifact(dynamic_key)
                 self._decisions[decision_key] = _Decision(
                     buckets={},
+                    dynamic_artifact=None,
                     output_tail=None,
                     error=None,
                     speedup=None,
@@ -1039,9 +1310,11 @@ class StaxCompileProvider:
                 dispatch_tokens=accepted_tokens[0],
                 artifact_bytes=accepted_bytes,
                 buckets=accepted_tokens,
+                dynamic=dynamic_artifact is not None,
             )
             self._decisions[decision_key] = _Decision(
                 buckets=dict(compiled_by_tokens),
+                dynamic_artifact=dynamic_artifact,
                 output_tail=output_tail,
                 error=max(errors),
                 speedup=min(speedups),
@@ -1053,6 +1326,7 @@ class StaxCompileProvider:
                 params,
                 output_tail,
                 evidence,
+                dynamic_artifact=dynamic_artifact,
             )
             return evidence
         except Exception as exc:  # noqa: BLE001 - cold path keeps eager
@@ -1104,12 +1378,16 @@ class StaxCompileProvider:
         params: tuple[Any, ...],
         output_tail: tuple[int, ...] | None,
         evidence: RegionEvidence,
+        *,
+        dynamic_artifact: Callable[..., Any] | None = None,
     ) -> None:
         original = module.forward
         parameters = _forward_parameters(module)
         accepts_decode = "decode" in parameters
         accepts_slots = "lora_slots" in parameters
         accepts_layer = "layer_index" in parameters
+        min_dispatch = min(compiled_by_tokens) if compiled_by_tokens else 0
+        dynamic_holder: list[Callable[..., Any] | None] = [dynamic_artifact]
 
         def call_original(
             x: Any, decode: bool, lora_slots: Any, layer_index: int = 0
@@ -1130,15 +1408,19 @@ class StaxCompileProvider:
             lora_slots: Any = None,
             layer_index: int = 0,
         ) -> Any:
-            # Only precompiled exact bucket sizes run the compiled artifact.
-            # Decode, other batch sizes, 3-D inputs and an adapter attached
-            # after admission stay on the fused hand-written kernels.  Static
-            # buckets also mean a captured decode graph can never contain a
-            # compiled region.
+            # Decode, inputs below the dispatch floor, 3-D inputs on 2-D
+            # regions, and modules with adapters attached after admission stay
+            # on the hand-written kernels.
             tokens = int(x.shape[0]) if x.ndim == 2 else -1
             compiled = None
             if not decode and tokens >= 0 and getattr(module, "lora", None) is None:
                 compiled = compiled_by_tokens.get(tokens)
+                if (
+                    compiled is None
+                    and dynamic_holder[0] is not None
+                    and tokens >= min_dispatch
+                ):
+                    compiled = dynamic_holder[0]
             if compiled is None:
                 return call_original(x, decode, lora_slots, layer_index)
             try:
@@ -1150,9 +1432,11 @@ class StaxCompileProvider:
                         f"expected {expected}"
                     )
             except Exception as exc:  # noqa: BLE001 - serving must not fail
-                # Retire the bucket instead of paying the failure on every
-                # call, and record the first failure for the snapshot.
-                compiled_by_tokens.pop(tokens, None)
+                if dynamic_holder[0] is not None:
+                    dynamic_holder[0] = None
+                    compiled_by_tokens.clear()
+                else:
+                    compiled_by_tokens.pop(tokens, None)
                 module._stax_buckets = tuple(sorted(compiled_by_tokens))
                 evidence.buckets = module._stax_buckets
                 if not compiled_by_tokens:
@@ -1176,6 +1460,7 @@ class StaxCompileProvider:
         module._stax_compiled = True
         module._stax_degraded = False
         module._stax_buckets = tuple(sorted(compiled_by_tokens))
+        module._stax_dynamic = dynamic_artifact is not None
         module.forward = compiled_forward
 
 
@@ -1188,7 +1473,7 @@ def compile_model(
     enable_lora: bool = False,
     compile_fn: CompileFn | None = None,
 ) -> CompileReport:
-    """Run the cold-path compile pass.  Never raises for a rejected region."""
+    """Run the cold-path compile pass. Never raises for a rejected region."""
 
     provider = StaxCompileProvider(policy, compile_fn=compile_fn)
     return provider.apply(

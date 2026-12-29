@@ -85,7 +85,7 @@ def _identity_compile(fn):
 
 def test_policy_rejects_unknown_backend_and_region() -> None:
     with pytest.raises(CompileBackendError):
-        CompilePolicy(backend="torch")
+        CompilePolicy(backend="unknown")
     with pytest.raises(CompileBackendError):
         CompilePolicy(backend="stax", regions=("attention",))
     with pytest.raises(CompileBackendError):
@@ -94,7 +94,7 @@ def test_policy_rejects_unknown_backend_and_region() -> None:
 
 def test_engine_config_validates_compile_backend() -> None:
     with pytest.raises(EngineError):
-        EngineConfig(model_path="model", compile_backend="torch")
+        EngineConfig(model_path="model", compile_backend="unknown")
     with pytest.raises(EngineError):
         EngineConfig(
             model_path="model",
@@ -140,7 +140,7 @@ def test_engine_buckets_default_to_the_prefill_chunk() -> None:
     assert explicit.compile_buckets == (1024, 2048)
 
 
-def test_accepted_region_replaces_forward_and_keeps_parity() -> None:
+def test_accepted_region_replaces_forward_and_keeps_accuracy() -> None:
     model = _Model(_MLP(hidden=32, intermediate=64))
     x = tp.randn((8, 32))
     expected = model(x)
@@ -166,7 +166,7 @@ def test_accepted_region_replaces_forward_and_keeps_parity() -> None:
     assert _close(model(x), expected)
 
 
-def test_parity_mismatch_rejects_region() -> None:
+def test_accuracy_mismatch_rejects_region() -> None:
     model = _Model(_MLP(hidden=32, intermediate=64))
     x = tp.randn((8, 32))
     expected = model(x)
@@ -192,7 +192,7 @@ def test_parity_mismatch_rejects_region() -> None:
     )
 
     assert report.accepted == 0
-    assert "parity" in report.regions[0].reason
+    assert "accuracy" in report.regions[0].reason
     assert not hasattr(model.mlp, "_stax_compiled")
     assert _close(model(x), expected)
 
@@ -889,6 +889,7 @@ def test_multiple_buckets_dispatch_only_matching_shapes() -> None:
             min_tokens=8,
             candidate_tokens=(8, 16),
             min_speedup=0.0,
+            dynamic=False,
         ),
         dtype="float32",
         device=_CudaShaped(),
@@ -1031,3 +1032,202 @@ def test_module_device_and_dtype_inspect_linear_submodules() -> None:
     nested = _NestedParams()
     assert StaxCompileProvider._module_device(nested) == tp.device("cpu")
     assert StaxCompileProvider._module_dtype(nested) == tp.float16
+
+
+def test_dynamic_mode_shares_one_artifact_and_dispatches_arbitrary_lengths() -> None:
+    mlp = _MLP(hidden=32, intermediate=64)
+    model = _Model(mlp)
+    calls = {"count": 0}
+
+    def counting(fn):
+        calls["count"] += 1
+        return fn
+
+    report = compile_model(
+        model,
+        policy=CompilePolicy(
+            backend="stax",
+            verify_capture=False,
+            min_tokens=8,
+            candidate_tokens=(8, 16),
+            min_speedup=0.0,
+            dynamic=True,
+        ),
+        dtype="float32",
+        device=_CudaShaped(),
+        compile_fn=counting,
+    )
+
+    assert report.accepted == 1
+    assert report.regions[0].dynamic is True
+    assert report.regions[0].buckets == (8, 16)
+    # One shared dynamic artifact serves every probed bucket.
+    assert calls["count"] == 1
+
+    # Arbitrary unlisted token count >= dispatch_tokens hits the dynamic artifact.
+    unlisted = tp.randn((13, 32))
+    assert _close(mlp(unlisted), mlp._eager_forward(unlisted, decode=False))
+    assert report.regions[0].runtime_calls == 1
+
+    # Below dispatch_tokens stays on the eager path.
+    small = tp.randn((4, 32))
+    assert _close(mlp(small), mlp._eager_forward(small, decode=False))
+    assert report.regions[0].runtime_calls == 1
+
+
+def test_manifest_model_prefill_dense_mlp_subgraph_lowering() -> None:
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _Buf:
+        name: str
+
+    @dataclass(frozen=True)
+    class _Call:
+        op: str
+        inputs: tuple[str, ...]
+        outputs: tuple[str, ...]
+        weights: tuple[str, ...] = ()
+        attrs: dict[str, object] = None  # type: ignore[assignment]
+
+        def __post_init__(self) -> None:
+            if self.attrs is None:
+                object.__setattr__(self, "attrs", {})
+
+    @dataclass(frozen=True)
+    class _ProgDecl:
+        name: str
+        calls: tuple[_Call, ...]
+
+    @dataclass(frozen=True)
+    class _Manifest:
+        buffers: tuple[_Buf, ...]
+        programs: tuple[_ProgDecl, ...]
+
+    @dataclass(frozen=True)
+    class _Step:
+        fn: object
+        in_slots: tuple[int, ...]
+        out_slots: tuple[int, ...]
+        host_break: bool = False
+
+    @dataclass(frozen=True)
+    class _Lowered:
+        name: str
+        num_slots: int
+        input_slot: int
+        output_slot: int
+        steps: tuple[_Step, ...]
+        aux_tap_by_step: dict[int, tuple[int, ...]] | None = None
+
+    w_gu = tp.randn((128, 32)) * 0.05
+    w_dn = tp.randn((32, 64)) * 0.05
+    steps = (
+        _Step(fn=lambda b, c, x: F.linear(x, w_gu), in_slots=(0,), out_slots=(1,)),
+        _Step(
+            fn=lambda b, c, gu: (gu[:, :64] * gu[:, :64].sigmoid()) * gu[:, 64:],
+            in_slots=(1,),
+            out_slots=(2,),
+        ),
+        _Step(fn=lambda b, c, act: F.linear(act, w_dn), in_slots=(2,), out_slots=(3,)),
+    )
+    prog = _Lowered(name="prefill", num_slots=4, input_slot=0, output_slot=3, steps=steps)
+
+    class _FakeManifestModel:
+        def __init__(self) -> None:
+            self.manifest = _Manifest(
+                buffers=(_Buf("x"), _Buf("gu"), _Buf("act"), _Buf("out")),
+                programs=(
+                    _ProgDecl(
+                        name="prefill",
+                        calls=(
+                            _Call("linear", ("x",), ("gu",), ("layers.0.mlp.gate_up.weight",)),
+                            _Call("silu_mul", ("gu",), ("act",)),
+                            _Call("linear", ("act",), ("out",), ("layers.0.mlp.down_proj.weight",)),
+                        ),
+                    ),
+                ),
+            )
+            self._weight_map = {
+                "layers.0.mlp.gate_up.weight": w_gu,
+                "layers.0.mlp.down_proj.weight": w_dn,
+            }
+            self._prefill_program = prog
+            self._programs = {"prefill": prog}
+
+        def run(self, x: tp.Tensor, *, all_decode: bool = False) -> tp.Tensor:
+            batch = type("B", (), {"all_decode": all_decode, "lora_slots": None})()
+            slots = [None] * self._prefill_program.num_slots
+            slots[0] = x
+            for step in self._prefill_program.steps:
+                args = tuple(slots[i] for i in step.in_slots)
+                slots[step.out_slots[0]] = step.fn(batch, None, *args)
+            return slots[3]
+
+    fake = _FakeManifestModel()
+    x = tp.randn((12, 32))
+    expected = fake.run(x)
+
+    report = compile_model(
+        fake,
+        policy=CompilePolicy(
+            backend="stax",
+            regions=("dense_mlp",),
+            verify_capture=False,
+            min_tokens=8,
+            candidate_tokens=(8,),
+            min_speedup=0.0,
+            dynamic=True,
+        ),
+        dtype="float32",
+        device=_CudaShaped(),
+        compile_fn=_identity_compile,
+    )
+    assert report.attempted == 1
+    assert report.accepted == 1
+    assert fake._stax_manifest_compiled is True
+    # 3 eager steps collapsed into 1 fused Stax step.
+    assert len(fake._prefill_program.steps) == 1
+    assert _close(fake.run(x), expected)
+    assert report.regions[0].runtime_calls == 1
+    # Decode batch still uses the eager step sequence.
+    assert _close(fake.run(x, all_decode=True), expected)
+    assert report.regions[0].runtime_calls == 1
+
+
+def test_non_cuda_accelerator_device_is_admitted_and_cpu_rejected() -> None:
+    class _NpuShaped:
+        type = "npu"
+
+    model = _Model(_MLP(hidden=32, intermediate=64))
+    npu_report = compile_model(
+        model,
+        policy=CompilePolicy(
+            backend="stax",
+            verify_capture=False,
+            min_tokens=8,
+            candidate_tokens=(8,),
+            min_speedup=0.0,
+        ),
+        dtype="float32",
+        device=_NpuShaped(),
+        compile_fn=_identity_compile,
+    )
+    assert npu_report.accepted == 1
+
+    cpu_model = _Model(_MLP(hidden=32, intermediate=64))
+    cpu_report = compile_model(
+        cpu_model,
+        policy=CompilePolicy(
+            backend="stax",
+            verify_capture=False,
+            min_tokens=8,
+            candidate_tokens=(8,),
+            min_speedup=0.0,
+        ),
+        dtype="float32",
+        device=tp.device("cpu"),
+        compile_fn=_identity_compile,
+    )
+    assert cpu_report.accepted == 0
+    assert "accelerator device" in cpu_report.regions[0].reason
