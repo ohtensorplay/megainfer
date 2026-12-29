@@ -104,13 +104,17 @@ class SinkAttention:
             key_cache, value_cache, query.dtype
         )
         if decode:
-            starts = [0] * query.shape[0]
-            ends = [1] * query.shape[0]
+            starts = list(range(query.shape[0]))
+            ends = [index + 1 for index in starts]
         else:
             total = sum(query_lengths)
             start = query.shape[0] - total
-            starts = list(range(start, query.shape[0]))
-            ends = [index + length for index, length in zip(starts, query_lengths)]
+            starts = []
+            ends = []
+            for length in query_lengths:
+                starts.append(start)
+                ends.append(start + length)
+                start += length
 
         page_count = block_tables.shape[1]
         lengths = context_lengths

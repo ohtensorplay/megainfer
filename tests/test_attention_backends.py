@@ -162,6 +162,56 @@ def test_sink_matches_dense_reference_with_bias():
     assert tensorplay.allclose(out, expected, atol=1e-5)
 
 
+def test_sink_batched_decode_matches_dense_reference():
+    key, value, tables = _cache()
+    query = _values((2, 4, 4), 3.0)
+    seq_lens = tensorplay.tensor([5, 7], dtype=tensorplay.int32)
+    sink = (0.5, -0.25, 0.75, 0.1)
+    backend = SinkAttention(sink)
+    out = backend.decode(
+        query,
+        key,
+        value,
+        tables,
+        seq_lens,
+        page_size=4,
+    )
+    sink_tensor = tensorplay.tensor(sink, dtype=tensorplay.float32)
+    for row, length in enumerate((5, 7)):
+        keys = _gather(key, tables[row], length)
+        values = _gather(value, tables[row], length)
+        expected = _dense_reference(
+            query[row : row + 1], keys, values, causal=False, sink=sink_tensor
+        )
+        assert tensorplay.allclose(out[row : row + 1], expected, atol=1e-5)
+
+
+def test_sink_batched_prefill_matches_dense_reference():
+    key, value, tables = _cache()
+    query = _values((4, 4, 4), 5.0)
+    sink = (0.25, -0.5, 0.5, 0.0)
+    backend = SinkAttention(sink)
+    out = backend.prefill(
+        query,
+        key,
+        value,
+        tables,
+        tensorplay.tensor([0, 2, 4], dtype=tensorplay.int32),
+        tensorplay.zeros(4, dtype=tensorplay.int64),
+        query_lengths=(2, 2),
+        context_lengths=(2, 2),
+        page_size=4,
+    )
+    sink_tensor = tensorplay.tensor(sink, dtype=tensorplay.float32)
+    for row, start in enumerate((0, 2)):
+        keys = _gather(key, tables[row], 4)
+        values = _gather(value, tables[row], 4)
+        expected = _dense_reference(
+            query[start : start + 2], keys, values, causal=True, sink=sink_tensor
+        )
+        assert tensorplay.allclose(out[start : start + 2], expected, atol=1e-5)
+
+
 def test_default_causal_path_binds_identical_providers_and_callables():
     """Performance guard: the default path must be byte-for-byte unchanged.
 

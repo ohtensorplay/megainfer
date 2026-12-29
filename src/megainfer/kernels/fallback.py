@@ -566,7 +566,11 @@ def paged_decode_attention(
     pages = int(block_tables.shape[1])
     quant = kv_quant_of(key_cache)
     inv_valid: tensorplay.Tensor | None = None
-    if quant is None:
+    static_fp8 = quant is not None and quant.mode in (
+        KVQuantMode.FP8_PER_TENSOR,
+        KVQuantMode.FP8_PER_HEAD,
+    )
+    if quant is None or static_fp8:
         if query.device.type == "cpu":
             step_cache = _CPU_STEP_CACHE
             key_id = (id(block_tables), id(sequence_lengths), page_size)
@@ -595,16 +599,34 @@ def paged_decode_attention(
             inv_valid = ~(
                 (offsets[None, :] < sequence_lengths[:, None])[:, None, None, :]
             )
-        keys = key_cache.index_select(0, page_ids).reshape(
-            batch_size, width, num_kv_heads, head_dim
-        )
-        values = value_cache.index_select(0, page_ids).reshape(
-            batch_size, width, num_kv_heads, head_dim
-        )
-        if keys.dtype != query.dtype:
-            keys = keys.to(query.dtype)
-        if values.dtype != query.dtype:
-            values = values.to(query.dtype)
+        if quant is None:
+            keys = key_cache.index_select(0, page_ids).reshape(
+                batch_size, width, num_kv_heads, head_dim
+            )
+            values = value_cache.index_select(0, page_ids).reshape(
+                batch_size, width, num_kv_heads, head_dim
+            )
+            if keys.dtype != query.dtype:
+                keys = keys.to(query.dtype)
+            if values.dtype != query.dtype:
+                values = values.to(query.dtype)
+        else:
+            raw_k = (
+                key_cache.view(tensorplay.uint8)
+                .index_select(0, page_ids)
+                .view(key_cache.dtype)
+            )
+            raw_v = (
+                value_cache.view(tensorplay.uint8)
+                .index_select(0, page_ids)
+                .view(value_cache.dtype)
+            )
+            keys = dequantize_tensor(raw_k, quant, "key", query.dtype).reshape(
+                batch_size, width, num_kv_heads, head_dim
+            )
+            values = dequantize_tensor(
+                raw_v, quant, "value", query.dtype
+            ).reshape(batch_size, width, num_kv_heads, head_dim)
     else:
         width = pages * page_size
         offsets = tensorplay.arange(width, device=query.device)
@@ -672,6 +694,8 @@ def routed_moe_decode(
     num_experts = gate_up_weight.shape[0]
     for expert_index in range(num_experts):
         token_indices, route_indices = tensorplay.where(topk_ids == expert_index)
+        if token_indices.numel() == 0:
+            continue
         selected = hidden_states.index_select(0, token_indices)
         gate_up = F.linear(selected, gate_up_weight[expert_index])
         expert_output = F.linear(

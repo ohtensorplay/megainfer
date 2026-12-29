@@ -362,6 +362,16 @@ def dequantize_tensor(
     output_dtype: tensorplay.dtype,
 ) -> tensorplay.Tensor:
     """Dequantize K/V via TensorPlay's native affine fp8 op."""
+    if values.device.type == "cpu":
+        scale_val = scale_values(quant, which)
+        if isinstance(scale_val, (int, float)):
+            out = values.to(output_dtype)
+            return out if float(scale_val) == 1.0 else out * float(scale_val)
+        scale = _scale_tensor(quant, which, values.device)
+        shape = [1] * values.ndim
+        shape[-2] = scale.numel()
+        out = values.to(tensorplay.float32) * scale.view(shape)
+        return out if output_dtype == tensorplay.float32 else out.to(output_dtype)
     scale = _scale_tensor(quant, which, values.device)
     if scale.ndim:
         shape = [1] * values.ndim

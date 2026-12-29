@@ -23,12 +23,21 @@ def _triton_available() -> bool:
 
 def _has_native_mega_op(op_name: str, tensor: tensorplay.Tensor) -> bool:
     """Return True when the tensor's backend has a dedicated Layer 0 mega op."""
-    backend = mega_ops.detect_backend(tensor=tensor)
+    dev_type = tensor.device.type
+    if dev_type == "cpu":
+        return False
+    return _has_native_mega_op_cached(op_name, dev_type)
+
+
+@lru_cache(maxsize=64)
+def _has_native_mega_op_cached(op_name: str, dev_type: str) -> bool:
+    backend = mega_ops.detect_backend(device=dev_type)
     if backend in ("cpu", "default"):
         return False
     return backend in mega_ops.registered_backends(op_name)
 
 
+@lru_cache(maxsize=None)
 def _triton_op(module: str, attr: str) -> Any:
     import importlib
 
@@ -615,6 +624,17 @@ def routed_moe_grouped_tensorcore(
     workspace: GroupedMoEWorkspace | None = None,
 ) -> tensorplay.Tensor:
     if not policy.triton_enabled_for(hidden_states):
+        if (
+            hidden_states.device.type == "cpu"
+            and topk_ids.shape[1] < gate_up_weight.shape[0]
+        ):
+            return fallback.routed_moe_decode(
+                hidden_states,
+                gate_up_weight,
+                down_weight,
+                topk_ids,
+                topk_weights,
+            )
         return routed_moe_tensorcore(
             hidden_states,
             gate_up_weight,
