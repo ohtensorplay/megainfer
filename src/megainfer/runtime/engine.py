@@ -13,7 +13,6 @@ from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
 import tensorplay
-import triton
 
 from megainfer.adapters import load_model_spec
 from megainfer.contracts.lora import (
@@ -296,6 +295,8 @@ _KV_QUANT_DTYPES = {
 
 def _gpu_capability() -> tuple[int, int]:
     try:
+        import triton
+
         caps = triton.runtime.driver.active.get_current_target().capability
         return (int(caps[0]), int(caps[1]))
     except Exception:  # noqa: BLE001 - capability probe is best effort
@@ -475,7 +476,7 @@ class EngineConfig:
     decode_chunk_steps: int = 1
     # Stax is an opt-in cold-path lowering provider for static text regions.
     # "none" keeps the hand-written kernels; "stax" admits a region only after
-    # native lowering, parity and CUDA Graph capture all succeed.
+    # native lowering, numerical accuracy and graph capture all succeed.
     compile_backend: str = "none"
     compile_regions: tuple[str, ...] = ("dense_mlp",)
     compile_tolerance: float | None = None
@@ -3186,6 +3187,9 @@ class Engine:
                 # physical KV mapping in place until those refs drain.
                 kv_vmm_unmapped = False
         self.vision_cache.reset()
+        sleep_mm = getattr(self.model, "sleep_multimodal_towers", None)
+        if callable(sleep_mm):
+            sleep_mm(offload_weights=(level >= 2))
         before_version = self.weight_version
         self.weight_version = before_version + 1
         self.weight_digest = digest
@@ -3553,6 +3557,9 @@ class Engine:
             assert self.weight_arena is not None
             weights_unmapped = self.weight_arena.unmap()
         self.vision_cache.reset()
+        sleep_mm = getattr(self.model, "sleep_multimodal_towers", None)
+        if callable(sleep_mm):
+            sleep_mm(offload_weights=(level >= 2))
         after_bytes = self._shared_vmm_mapped_bytes()
         if kv_unmapped:
             self._sleep_kv_unmapped = True
@@ -3596,6 +3603,9 @@ class Engine:
             self.model.load_weights(self._weight_source_path)
             weights_reloaded = True
             self._sleep_weights_unmapped = False
+        wake_mm = getattr(self.model, "wake_multimodal_towers", None)
+        if callable(wake_mm):
+            wake_mm()
         kv_remapped = False
         if self._sleep_kv_unmapped:
             try:
@@ -3619,6 +3629,9 @@ class Engine:
                 self._weight_update_counter += 1
                 self.cache_manager.invalidate_prefix_cache()
                 self.vision_cache.reset()
+        sleep_mm = getattr(self.model, "sleep_multimodal_towers", None)
+        if callable(sleep_mm):
+            sleep_mm(offload_weights=(level >= 2))
         self._sleep_level = 0
         return {
             "ok": True,

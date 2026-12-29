@@ -1,6 +1,6 @@
 # Copyright 2026 TensorPlay Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Comprehensive verification suite for the independent ``megainfer.diffusion_cache`` package.
+"""Comprehensive verification suite for the independent ``mega_models.diffusion.cache`` package.
 
 Covers:
 1. Cold GPU-free import & zero serving-runtime coupling for ``megaTrain``/``megaRL``.
@@ -20,17 +20,17 @@ import sys
 import pytest
 import tensorplay as tp
 
-from megainfer.contracts.diffusion import (
+from mega_spec.diffusion import (
     AvatarGeometry,
     BlockDiffusionLMGeometry,
     DiTGeometry,
 )
-from megainfer.contracts.diffusion_modules import (
+from mega_models.diffusion.dit import (
     AvatarFlowModel,
     UniversalBlockDiffusionLM,
     UniversalDiTModel,
 )
-from megainfer.diffusion_cache import (
+from mega_models.diffusion.cache import (
     CFGCacheConfig,
     CalibratorConfig,
     ContiguousPrefixKVCache,
@@ -47,7 +47,7 @@ from megainfer.diffusion_cache import (
 
 
 def test_cold_gpu_free_import_and_zero_serving_coupling() -> None:
-    """``megainfer.diffusion_cache`` must cold-import without TensorPlay or serving runtime."""
+    """``mega_models.diffusion.cache`` must cold-import without TensorPlay or serving runtime."""
 
     cold = subprocess.run(
         [
@@ -55,9 +55,9 @@ def test_cold_gpu_free_import_and_zero_serving_coupling() -> None:
             "-c",
             (
                 "import sys, megainfer, megainfer.contracts, megainfer.manifest, "
-                "megainfer.diffusion_cache; "
+                "mega_models.diffusion.cache; "
                 "assert 'tensorplay' not in sys.modules, 'tensorplay loaded on cold import'; "
-                "cfg = megainfer.diffusion_cache.DiTCacheConfig(); cfg.validate(); "
+                "cfg = mega_models.diffusion.cache.DiTCacheConfig(); cfg.validate(); "
                 "print('COLD_OK')"
             ),
         ],
@@ -73,7 +73,7 @@ def test_cold_gpu_free_import_and_zero_serving_coupling() -> None:
             "-c",
             (
                 "import sys; "
-                "from megainfer.diffusion_cache import DiTCacheSession, DLLMKVCache, "
+                "from mega_models.diffusion.cache import DiTCacheSession, DLLMKVCache, "
                 "RollingTemporalKVCache; "
                 "from megatrain.models.generic_diffusion import "
                 "GenericDiTForTraining, GenericBlockDiffusionLMForTraining, "

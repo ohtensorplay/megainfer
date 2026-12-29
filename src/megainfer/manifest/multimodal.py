@@ -16,8 +16,8 @@ import numpy as np
 from PIL import Image, UnidentifiedImageError
 import tensorplay as tp
 
-from megainfer.contracts.multimodal import AudioTowerGeometry, VisionTowerGeometry
-from megainfer.contracts.multimodal_modules import (
+from mega_spec.multimodal import AudioTowerGeometry, VisionTowerGeometry
+from mega_models.vision.towers import (
     UniversalAudioTower,
     UniversalVisionTower,
     load_multimodal_safetensors,

@@ -6,11 +6,39 @@ from typing import Any, Callable
 
 import tensorplay
 
-from megainfer.kernels.decode_relay import advance_decode_state, relay_decode_batch
-from megainfer.kernels.speculative_relay import relay_speculative_chain
 from megainfer.runtime.batch import BatchPhase, ExecutionBatch
 from megainfer.runtime.cache import PagedKVCache
 from megainfer.runtime.hybrid_cache import HybridCache
+
+
+def _relay_decode_batch(*args: Any, **kwargs: Any) -> Any:
+    from megainfer.kernels.decode_relay import relay_decode_batch
+
+    return relay_decode_batch(*args, **kwargs)
+
+
+def _advance_decode_state(*args: Any, **kwargs: Any) -> Any:
+    from megainfer.kernels.decode_relay import advance_decode_state
+
+    return advance_decode_state(*args, **kwargs)
+
+
+def _relay_speculative_chain(*args: Any, **kwargs: Any) -> Any:
+    from megainfer.kernels.speculative_relay import relay_speculative_chain
+
+    return relay_speculative_chain(*args, **kwargs)
+
+
+def _device_memory_allocated(device: Any) -> int:
+    dev = tensorplay.device(device)
+    mod = getattr(tensorplay, dev.type, None)
+    fn = getattr(mod, "memory_allocated", None)
+    if callable(fn):
+        try:
+            return int(fn(dev))
+        except Exception:  # noqa: BLE001
+            return 0
+    return 0
 
 
 @contextmanager
@@ -55,16 +83,16 @@ class GraphReplayMetrics:
 class _GraphBucket:
     size: int
     batch: ExecutionBatch
-    model_graph: tensorplay.cuda.CUDAGraph
+    model_graph: Any
     logits: tensorplay.Tensor
     model_input_embeddings: tensorplay.Tensor | None
     model_hidden_states: tensorplay.Tensor | None
-    greedy_graph: tensorplay.cuda.CUDAGraph
+    greedy_graph: Any
     sampled: tensorplay.Tensor
     greedy_input_embeddings: tensorplay.Tensor | None
     greedy_hidden_states: tensorplay.Tensor | None
     # Optional device-side self-loop: model -> argmax -> advance static inputs.
-    loop_graph: tensorplay.cuda.CUDAGraph | None = None
+    loop_graph: Any | None = None
     loop_record: tensorplay.Tensor | None = None
     loop_counter: tensorplay.Tensor | None = None
 
@@ -80,7 +108,7 @@ class _SpeculativeGraphBucket:
     gdn_state_indices: tensorplay.Tensor | None
     mrope_positions: tensorplay.Tensor | None
     batches: tuple[ExecutionBatch, ...]
-    graph: tensorplay.cuda.CUDAGraph
+    graph: Any
     sampled: tensorplay.Tensor
     target_hidden_states: tensorplay.Tensor | None
 
@@ -90,7 +118,7 @@ class _MTPUpdateGraphBucket:
     length: int
     batch: ExecutionBatch
     target_hidden_states: tensorplay.Tensor
-    graph: tensorplay.cuda.CUDAGraph
+    graph: Any
     sampled: tensorplay.Tensor
 
 
@@ -121,12 +149,12 @@ class MTPUpdateGraphRunner:
         self.stream_priority = int(stream_priority)
         self.strict = strict
         self.replays = 0
-        allocated_before = tensorplay.cuda.memory_allocated(self.device)
+        allocated_before = _device_memory_allocated(self.device)
         self._buckets: dict[int, _MTPUpdateGraphBucket] = {}
         self._capture((1, 2))
         self.memory_bytes = max(
             0,
-            tensorplay.cuda.memory_allocated(self.device) - allocated_before,
+            _device_memory_allocated(self.device) - allocated_before,
         )
 
     def run(
@@ -141,7 +169,7 @@ class MTPUpdateGraphRunner:
                 "no MTP update graph for the requested token count"
             ) from exc
         if batch.num_tokens == 1:
-            relay_decode_batch(
+            _relay_decode_batch(
                 batch.input_ids,
                 batch.positions,
                 batch.slot_mapping,
@@ -177,7 +205,7 @@ class MTPUpdateGraphRunner:
         )
         current_stream = tensorplay.cuda.current_stream(self.device)
         capture_stream.wait_stream(current_stream)
-        shared_pool = tensorplay.cuda.graph_pool_handle()
+        shared_pool = tensorplay.accelerator.graph_pool_handle(self.device)
         for length in lengths:
             positions = tensorplay.arange(
                 length,
@@ -254,8 +282,8 @@ class MTPUpdateGraphRunner:
                         sampled = run_update()
                 capture_stream.synchronize()
                 current_stream.wait_stream(capture_stream)
-                graph = tensorplay.cuda.CUDAGraph()
-                with _capture_mode(self.predictor), tensorplay.cuda.graph(
+                graph = tensorplay.accelerator.Graph(device=self.device)
+                with _capture_mode(self.predictor), tensorplay.accelerator.graph(
                     graph,
                     pool=shared_pool,
                     stream=capture_stream,
@@ -298,8 +326,10 @@ class DecodeGraphRunner:
         strict: bool = True,
         loop_steps: int = 1,
     ) -> None:
-        if not model.device.type == "cuda":
-            raise CUDAGraphError("CUDA Graphs require a CUDA model")
+        if not tensorplay.accelerator.is_graph_supported(model.device):
+            raise CUDAGraphError(
+                f"Accelerator graph capture is not supported on device {model.device}"
+            )
         normalized = tuple(sorted(set(batch_sizes)))
         if not normalized or any(size <= 0 for size in normalized):
             raise CUDAGraphError("graph batch buckets must be positive")
@@ -316,14 +346,14 @@ class DecodeGraphRunner:
         self.hybrid_state = isinstance(cache, HybridCache)
         self.uses_mrope = bool(getattr(model, "uses_mrope", False))
         self.metrics = GraphReplayMetrics()
-        allocated_before = tensorplay.cuda.memory_allocated(model.device)
+        allocated_before = _device_memory_allocated(model.device)
         self._buckets: dict[int, _GraphBucket] = {}
         self._speculative_buckets: dict[
             int,
             _SpeculativeGraphBucket,
         ] = {}
         self._last_features: tuple[tensorplay.Tensor, tensorplay.Tensor] | None = None
-        shared_pool = tensorplay.cuda.graph_pool_handle()
+        shared_pool = tensorplay.accelerator.graph_pool_handle(model.device)
         # Models whose hot path needs data-dependent host dispatch (e.g.
         # grouped int4 MoE without a fused kernel) opt out of capture; decode
         # then runs eager instead of failing capture after loading weights.
@@ -348,7 +378,7 @@ class DecodeGraphRunner:
             self._warm_relay()
         self.memory_bytes = max(
             0,
-            tensorplay.cuda.memory_allocated(model.device) - allocated_before,
+            _device_memory_allocated(model.device) - allocated_before,
         )
 
     @property
@@ -466,7 +496,7 @@ class DecodeGraphRunner:
                 "no exact speculative graph for the requested length"
             )
         bucket = self._speculative_buckets[batch.num_tokens]
-        relay_speculative_chain(
+        _relay_speculative_chain(
             batch.input_ids,
             batch.positions,
             batch.slot_mapping,
@@ -517,7 +547,7 @@ class DecodeGraphRunner:
         bucket = self._buckets[bucket_size]
         static = bucket.batch
         count = batch.num_sequences
-        relay_decode_batch(
+        _relay_decode_batch(
             batch.input_ids,
             batch.positions,
             batch.slot_mapping,
@@ -560,8 +590,8 @@ class DecodeGraphRunner:
                         self.model(static_batch, self.cache)
                 capture_stream.synchronize()
                 current_stream.wait_stream(capture_stream)
-                model_graph = tensorplay.cuda.CUDAGraph()
-                with _capture_mode(self.model), tensorplay.cuda.graph(
+                model_graph = tensorplay.accelerator.Graph(device=self.model.device)
+                with _capture_mode(self.model), tensorplay.accelerator.graph(
                     model_graph,
                     pool=shared_pool,
                     stream=capture_stream,
@@ -583,8 +613,8 @@ class DecodeGraphRunner:
                         greedy_logits = self.model(static_batch, self.cache)
                         self._greedy_sample(greedy_logits)
                 capture_stream.synchronize()
-                greedy_graph = tensorplay.cuda.CUDAGraph()
-                with _capture_mode(self.model), tensorplay.cuda.graph(
+                greedy_graph = tensorplay.accelerator.Graph(device=self.model.device)
+                with _capture_mode(self.model), tensorplay.accelerator.graph(
                     greedy_graph,
                     pool=shared_pool,
                     stream=capture_stream,
@@ -624,7 +654,7 @@ class DecodeGraphRunner:
                         device=self.model.device,
                     )
                     with tensorplay.cuda.stream(capture_stream):
-                        advance_decode_state(
+                        _advance_decode_state(
                             input_ids=static_batch.input_ids,
                             positions=static_batch.positions,
                             slot_mapping=static_batch.slot_mapping,
@@ -643,15 +673,15 @@ class DecodeGraphRunner:
                         )
                     capture_stream.synchronize()
                     current_stream.wait_stream(capture_stream)
-                    loop_graph = tensorplay.cuda.CUDAGraph()
-                    with _capture_mode(self.model), tensorplay.cuda.graph(
+                    loop_graph = tensorplay.accelerator.Graph(device=self.model.device)
+                    with _capture_mode(self.model), tensorplay.accelerator.graph(
                         loop_graph,
                         pool=shared_pool,
                         stream=capture_stream,
                     ), tensorplay.inference_mode():
                         loop_logits = self.model(static_batch, self.cache)
                         loop_sampled = self._greedy_sample(loop_logits)
-                        advance_decode_state(
+                        _advance_decode_state(
                             input_ids=static_batch.input_ids,
                             positions=static_batch.positions,
                             slot_mapping=static_batch.slot_mapping,
@@ -815,8 +845,8 @@ class DecodeGraphRunner:
                         run_chain()
                 capture_stream.synchronize()
                 current_stream.wait_stream(capture_stream)
-                graph = tensorplay.cuda.CUDAGraph()
-                with _capture_mode(self.model), tensorplay.cuda.graph(
+                graph = tensorplay.accelerator.Graph(device=self.model.device)
+                with _capture_mode(self.model), tensorplay.accelerator.graph(
                     graph,
                     pool=shared_pool,
                     stream=capture_stream,
@@ -859,7 +889,7 @@ class DecodeGraphRunner:
         """Compile the one metadata relay before the Replica becomes ready."""
 
         static = next(iter(self._buckets.values())).batch
-        relay_decode_batch(
+        _relay_decode_batch(
             static.input_ids,
             static.positions,
             static.slot_mapping,
@@ -878,7 +908,7 @@ class DecodeGraphRunner:
             static.mrope_positions,
         )
         for speculative in self._speculative_buckets.values():
-            relay_speculative_chain(
+            _relay_speculative_chain(
                 speculative.input_ids,
                 speculative.positions,
                 speculative.slot_mapping,

@@ -10,10 +10,10 @@ import sys
 import pytest
 import tensorplay as tp
 
-from megainfer.contracts import (
+from mega_spec import (
     ActionSafetyEnvelope,
     ActionSpaceSpec,
-    DeploymentParityBundle,
+    DeploymentVerificationBundle,
     DiTGeometry,
     EmbodiedConfigError,
     EmbodiedPolicyFrame,
@@ -29,7 +29,7 @@ from megainfer.contracts import (
     VisionTowerGeometry,
     WorldModelGeometry,
 )
-from megainfer.contracts.embodied_modules import (
+from mega_models.embodied.modules import (
     ActionConditionedJEPA,
     ActionFlowExpert,
     AsymmetricActorCritic,
@@ -38,8 +38,8 @@ from megainfer.contracts.embodied_modules import (
     UniversalWorldModel,
     rtc_prefix_weights,
 )
-from megainfer.diffusion_cache import RollingTemporalCacheConfig
-from megainfer.runtime.embodied import (
+from mega_models.diffusion.cache import RollingTemporalCacheConfig
+from mega_recipes.embodied.runtime import (
     DualSystemPolicyRuntime,
     DualSystemRuntimeConfig,
     PolicyStreamCodec,
@@ -92,10 +92,10 @@ def _tiny_vla_geometry(*, with_vision: bool = True) -> VLAGeometry:
 
 
 def test_embodied_contracts_are_pure_stdlib_gpu_free() -> None:
-    """Importing megainfer.contracts.embodied must never pull TensorPlay or serving deps."""
+    """Importing mega_spec.embodied must never pull TensorPlay or serving deps."""
     code = (
         "import sys; "
-        "import megainfer.contracts.embodied as e; "
+        "import mega_spec.embodied as e; "
         "forbidden = ('tensorplay', 'triton', 'fastapi', 'megainfer.runtime'); "
         "loaded = [m for m in forbidden if m in sys.modules]; "
         "assert not loaded, f'unexpected runtime imports: {loaded}'; "
@@ -370,7 +370,7 @@ def test_locomotion_asymmetric_actor_critic_and_norm_export() -> None:
     assert EmbodimentNormStats.from_dict(stats.to_dict()).digest() == stats.digest()
 
 
-def test_deployment_parity_bundle_and_safety_envelope() -> None:
+def test_deployment_verification_bundle_and_safety_envelope() -> None:
     env = ActionSafetyEnvelope(
         min_values=(-1.0, -1.0, -0.5),
         max_values=(1.0, 1.0, 0.5),
@@ -395,7 +395,7 @@ def test_deployment_parity_bundle_and_safety_envelope() -> None:
         expected_output=(0.2, -0.4, 0.3),
         max_abs_tol=1e-4,
     )
-    bundle = DeploymentParityBundle(
+    bundle = DeploymentVerificationBundle(
         model_type="locomotion_ac",
         embodiment_id="unitree_go2",
         parameter_digest="a" * 64,
@@ -406,24 +406,24 @@ def test_deployment_parity_bundle_and_safety_envelope() -> None:
     )
     # Roundtrip & tamper detection
     payload = bundle.to_dict()
-    restored = DeploymentParityBundle.from_dict(payload)
+    restored = DeploymentVerificationBundle.from_dict(payload)
     assert restored.digest() == bundle.digest()
 
     tampered = dict(payload)
     tampered["control_hz"] = 100.0
     with pytest.raises(EmbodiedConfigError, match="digest mismatch"):
-        DeploymentParityBundle.from_dict(tampered)
+        DeploymentVerificationBundle.from_dict(tampered)
 
-    # Exact frontend passes parity + safety gate
-    passed, errs = restored.verify_parity(lambda inp: (inp["actor"][0] * 2.0, inp["actor"][1] * 2.0, inp["actor"][2]))
+    # Exact frontend passes verification + safety gate
+    passed, errs = restored.verify_bundle(lambda inp: (inp["actor"][0] * 2.0, inp["actor"][1] * 2.0, inp["actor"][2]))
     assert passed is True and errs == []
 
-    # Sign-flipped C++ frontend fails parity gate
-    failed, errs2 = restored.verify_parity(lambda inp: (-inp["actor"][0] * 2.0, inp["actor"][1] * 2.0, inp["actor"][2]))
+    # Sign-flipped C++ frontend fails verification gate
+    failed, errs2 = restored.verify_bundle(lambda inp: (-inp["actor"][0] * 2.0, inp["actor"][1] * 2.0, inp["actor"][2]))
     assert failed is False and any("max_abs_err" in e for e in errs2)
 
     # Out-of-bounds action caught by safety envelope
-    unsafe_bundle = DeploymentParityBundle(
+    unsafe_bundle = DeploymentVerificationBundle(
         model_type="locomotion_ac",
         embodiment_id="unitree_go2",
         parameter_digest="a" * 64,
@@ -438,7 +438,7 @@ def test_deployment_parity_bundle_and_safety_envelope() -> None:
         ),
         safety_envelope=env,
     )
-    ok_u, errs_u = unsafe_bundle.verify_parity(lambda _inp: (2.5, 0.0, 0.0))
+    ok_u, errs_u = unsafe_bundle.verify_bundle(lambda _inp: (2.5, 0.0, 0.0))
     assert ok_u is False and any("safety_envelope" in e for e in errs_u)
 
 

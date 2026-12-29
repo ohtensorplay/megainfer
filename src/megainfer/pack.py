@@ -14,7 +14,7 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
-from megainfer.contracts.search import EvidenceError, OptimizationEvidenceLock
+from tp_observability.search import EvidenceError, OptimizationEvidenceLock
 from megainfer.manifest import (
     ManifestError,
     ModelPackageManifest,

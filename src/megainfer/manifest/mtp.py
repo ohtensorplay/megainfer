@@ -27,9 +27,9 @@ import tensorplay as tp
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
 
-from megainfer.contracts.geometry import read_safetensors_shapes
-from megainfer.contracts.quant import dequantize_fp8_blockwise
-from megainfer.contracts.rotary import RotaryCache
+from mega_spec.geometry import read_safetensors_shapes
+from mega_models.llm.quant import dequantize_fp8_blockwise
+from mega_models.llm.rotary import RotaryCache
 from megainfer.kernels.bindings import KernelBindings
 from megainfer.kernels.ops import KernelPolicy
 from megainfer.manifest.schema import ManifestError, ManifestMetadata

@@ -16,7 +16,7 @@ import shutil
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from megainfer.contracts.search import (
+from tp_observability.search import (
     EvidenceError,
     EvidenceLedger,
     EvidenceLockEntry,
@@ -75,7 +75,7 @@ def _flatten_floats(tensor: Any) -> list[float]:
     return [float(v) for v in raw]
 
 
-def _numeric_parity(reference: Any, candidate: Any) -> dict[str, Any]:
+def _numeric_metrics(reference: Any, candidate: Any) -> dict[str, Any]:
     ref_vals = _flatten_floats(reference)
     cand_vals = _flatten_floats(candidate)
     if len(ref_vals) != len(cand_vals):
@@ -188,10 +188,10 @@ def benchmark_kernel_candidate(
         cand_fn, in_args, in_kwargs, warmup=warmup, repeats=repeats, sync_fn=sync_fn
     )
 
-    parity = _numeric_parity(ref_out, cand_out)
+    metrics = _numeric_metrics(ref_out, cand_out)
     speedup = (ref_ms / cand_ms) if cand_ms > 0.0 else 0.0
     observations = {
-        **parity,
+        **metrics,
         "latency_ms": cand_ms,
         "reference_latency_ms": ref_ms,
         "speedup_vs_baseline": speedup,
@@ -212,9 +212,9 @@ def benchmark_kernel_candidate(
         gates=checks,
         passed=passed,
         metrics={
-            "cosine_sim": float(parity["cosine_sim"]),
+            "cosine_sim": float(metrics["cosine_sim"]),
             "latency_ms": float(cand_ms),
-            "max_abs_diff": float(parity["max_abs_diff"]) if parity["finite"] else 1e9,
+            "max_abs_diff": float(metrics["max_abs_diff"]) if metrics["finite"] else 1e9,
             "reference_latency_ms": float(ref_ms),
         },
         primary_metric=space.primary_metric,

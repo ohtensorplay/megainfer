@@ -27,7 +27,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from megainfer.contracts.geometry import (
+from mega_spec.geometry import (
     CausalLMGeometry,
     GeometryError,
     normalize_quantized_shapes,
@@ -399,7 +399,9 @@ def compile_hf_config_to_manifest(
     act_op = "gelu_mul" if geom.uses_gelu else "silu_mul"
     gelu_approx = (
         "tanh"
-        if geom.hidden_act in {"gelu_pytorch_tanh", "gelu_new", "gelu_fast"}
+        if geom.hidden_act in {"gelu_tanh", "gelu_new", "gelu_fast"} or (
+            geom.hidden_act.startswith("gelu") and "tanh" in geom.hidden_act
+        )
         else "none"
     )
     is_mla = geom.is_mla
@@ -1515,7 +1517,15 @@ def compile_hf_config_to_manifest(
         backbone_prefix=prefix,
         layer_container=container,
         consumed_sources=consumed_sources,
-        default_act=geom.hidden_act if geom.hidden_act in {"silu", "gelu", "gelu_pytorch_tanh", "relu", "tanh"} else "silu",
+        default_act=(
+            "gelu_tanh"
+            if (geom.hidden_act.startswith("gelu") and "tanh" in geom.hidden_act)
+            else (
+                geom.hidden_act
+                if geom.hidden_act in {"silu", "gelu", "gelu_tanh", "relu", "tanh"}
+                else "silu"
+            )
+        ),
     )
 
     is_non_vocab_lm_head = has_lm_head and lm_head_out_features != vocab_size

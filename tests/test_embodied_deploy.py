@@ -1,6 +1,6 @@
 # Copyright 2026 TensorPlay Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Hardware-grade deployment tests: TensorPlay -> ONNX -> ORT parity + C++17 MGEM edge codec."""
+"""Hardware-grade deployment tests: TensorPlay -> ONNX -> ORT verification + C++17 MGEM edge codec."""
 
 from __future__ import annotations
 
@@ -11,19 +11,19 @@ from pathlib import Path
 import pytest
 import tensorplay as tp
 
-from megainfer.contracts import (
+from mega_spec import (
     ActionSafetyEnvelope,
     EmbodiedPolicyFrame,
     EmbodimentNormStats,
     JEPAGeometry,
     LocomotionPolicyGeometry,
 )
-from megainfer.contracts.embodied_modules import (
+from mega_models.embodied.modules import (
     ActionConditionedJEPA,
     AsymmetricActorCritic,
 )
-from megainfer.runtime.embodied import PolicyStreamCodec
-from megainfer.runtime.embodied_export import (
+from mega_recipes.embodied.runtime import PolicyStreamCodec
+from mega_recipes.embodied.export import (
     DeployableJEPAStep,
     DeployableLocomotionActor,
     export_embodied_bundle,
@@ -31,8 +31,8 @@ from megainfer.runtime.embodied_export import (
 )
 
 
-def test_go2_locomotion_actor_onnx_export_ort_parity_and_tamper_gate(tmp_path: Path) -> None:
-    """Export Go2 12-DoF AsymmetricActorCritic (with frozen obs norm) -> ONNX -> ORT parity."""
+def test_go2_locomotion_actor_onnx_export_ort_verify_and_tamper_gate(tmp_path: Path) -> None:
+    """Export Go2 12-DoF AsymmetricActorCritic (with frozen obs norm) -> ONNX -> ORT check."""
     pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")
     geom = LocomotionPolicyGeometry(
@@ -75,7 +75,7 @@ def test_go2_locomotion_actor_onnx_export_ort_parity_and_tamper_gate(tmp_path: P
     assert report.ort_verified is True
     assert report.max_abs_err < 1e-4
     assert report.onnx_path.is_file()
-    assert report.parity_path.is_file()
+    assert report.verification_path.is_file()
     assert report.manifest_path.is_file()
 
     ok, errs = verify_embodied_bundle_onnx(bundle_dir)
@@ -88,8 +88,8 @@ def test_go2_locomotion_actor_onnx_export_ort_parity_and_tamper_gate(tmp_path: P
     assert ok_bad is False and any("onnx_sha256 mismatch" in e for e in errs_bad)
 
 
-def test_action_conditioned_jepa_1nfe_onnx_export_and_ort_parity(tmp_path: Path) -> None:
-    """Export 1-NFE Action-Conditioned JEPA latent world model -> ONNX -> ORT parity."""
+def test_action_conditioned_jepa_1nfe_onnx_export_and_ort_check(tmp_path: Path) -> None:
+    """Export 1-NFE Action-Conditioned JEPA latent world model -> ONNX -> ORT verification."""
     pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")
     jepa_cfg = JEPAGeometry(

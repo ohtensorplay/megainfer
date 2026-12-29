@@ -1,42 +1,38 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any
 
 import tensorplay
 import tensorplay.nn.functional as F
+from tensorplay.ops import mega as mega_ops
 
 from megainfer.kernels import fallback
-from megainfer.kernels.greedy_argmax import (
-    greedy_argmax as triton_greedy_argmax,
-)
-from megainfer.kernels.moe_decode import (
-    routed_moe_decode as triton_routed_moe_decode,
-)
-from megainfer.kernels.moe_grouped import (
-    routed_moe_grouped_tensorcore as triton_routed_moe_grouped,
-)
-from megainfer.kernels.moe_top1 import (
-    moe_top1 as triton_moe_top1,
-    moe_top1_from_hidden as triton_moe_top1_from_hidden,
-)
-from megainfer.kernels.moe_topk import (
-    moe_topk_softmax as triton_moe_topk_softmax,
-)
-from megainfer.kernels.paged_decode import (
-    paged_decode_attention as triton_paged_decode,
-)
-from megainfer.kernels.paged_prefill import (
-    paged_prefill_attention as triton_paged_prefill,
-)
-from megainfer.kernels.rms_norm import (
-    fused_add_rms_norm as triton_fused_add_rms_norm,
-    rms_norm as triton_rms_norm,
-)
-from megainfer.kernels.rotary_cache import (
-    fused_qkv_norm_rope_cache_write as triton_fused_qkv_rope_cache,
-    rope_and_cache_write as triton_rope_cache,
-)
-from megainfer.kernels.silu_mul import silu_and_mul as triton_silu_mul
+
+
+@lru_cache(maxsize=1)
+def _triton_available() -> bool:
+    try:
+        import triton  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _has_native_mega_op(op_name: str, tensor: tensorplay.Tensor) -> bool:
+    """Return True when the tensor's backend has a dedicated Layer 0 mega op."""
+    backend = mega_ops.detect_backend(tensor=tensor)
+    if backend in ("cpu", "default"):
+        return False
+    return backend in mega_ops.registered_backends(op_name)
+
+
+def _triton_op(module: str, attr: str) -> Any:
+    import importlib
+
+    return getattr(importlib.import_module(f"megainfer.kernels.{module}"), attr)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +57,7 @@ class KernelPolicy:
             )
 
     def triton_enabled_for(self, tensor: tensorplay.Tensor) -> bool:
-        return self.use_triton and tensor.is_cuda
+        return self.use_triton and tensor.is_cuda and _triton_available()
 
 
 DEFAULT_POLICY = KernelPolicy()
@@ -294,9 +290,11 @@ def rms_norm(
     *,
     policy: KernelPolicy = DEFAULT_POLICY,
 ) -> tensorplay.Tensor:
+    if _has_native_mega_op("rms_norm", x):
+        return mega_ops.rms_norm(x, weight, eps)
     if policy.triton_enabled_for(x):
-        return triton_rms_norm(x, weight, eps)
-    return fallback.rms_norm(x, weight, eps)
+        return _triton_op("rms_norm", "rms_norm")(x, weight, eps)
+    return mega_ops.rms_norm(x, weight, eps)
 
 
 def fused_add_rms_norm(
@@ -308,12 +306,15 @@ def fused_add_rms_norm(
     policy: KernelPolicy = DEFAULT_POLICY,
 ) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
     if policy.triton_enabled_for(x):
-        return triton_fused_add_rms_norm(
+        return _triton_op("rms_norm", "fused_add_rms_norm")(
             x,
             residual,
             weight,
             eps,
         )
+    if _has_native_mega_op("rms_norm", x):
+        updated = x + residual
+        return mega_ops.rms_norm(updated, weight, eps), updated
     return fallback.fused_add_rms_norm(x, residual, weight, eps)
 
 
@@ -322,9 +323,11 @@ def silu_and_mul(
     *,
     policy: KernelPolicy = DEFAULT_POLICY,
 ) -> tensorplay.Tensor:
+    if _has_native_mega_op("swiglu", gate_up):
+        return mega_ops.swiglu(gate_up)
     if policy.triton_enabled_for(gate_up):
-        return triton_silu_mul(gate_up)
-    return fallback.silu_and_mul(gate_up)
+        return _triton_op("silu_mul", "silu_and_mul")(gate_up)
+    return mega_ops.swiglu(gate_up)
 
 
 def rope_and_cache_write(
@@ -348,7 +351,7 @@ def rope_and_cache_write(
             device=query.device,
         )
     if policy.triton_enabled_for(query):
-        return triton_rope_cache(
+        return _triton_op("rotary_cache", "rope_and_cache_write")(
             query,
             key,
             value,
@@ -392,7 +395,7 @@ def fused_qkv_norm_rope_cache_write(
     policy: KernelPolicy = DEFAULT_POLICY,
 ) -> tensorplay.Tensor:
     if policy.triton_enabled_for(qkv):
-        return triton_fused_qkv_rope_cache(
+        return _triton_op("rotary_cache", "fused_qkv_norm_rope_cache_write")(
             qkv,
             q_norm_weight,
             k_norm_weight,
@@ -414,15 +417,17 @@ def fused_qkv_norm_rope_cache_write(
         (query_width, kv_width, kv_width),
         dim=-1,
     )
-    query = fallback.rms_norm(
+    query = rms_norm(
         query.view(-1, num_query_heads, head_dim),
         q_norm_weight,
         eps,
+        policy=policy,
     )
-    key = fallback.rms_norm(
+    key = rms_norm(
         key.view(-1, num_kv_heads, head_dim),
         k_norm_weight,
         eps,
+        policy=policy,
     )
     return fallback.rope_and_cache_write(
         query,
@@ -448,8 +453,17 @@ def paged_decode_attention(
     *,
     policy: KernelPolicy = DEFAULT_POLICY,
 ) -> tensorplay.Tensor:
+    if _has_native_mega_op("paged_attention", query):
+        return mega_ops.paged_attention(
+            query,
+            key_cache,
+            value_cache,
+            block_tables,
+            sequence_lengths,
+            causal=True,
+        )
     if policy.triton_enabled_for(query):
-        return triton_paged_decode(
+        return _triton_op("paged_decode", "paged_decode_attention")(
             query,
             key_cache,
             value_cache,
@@ -480,11 +494,34 @@ def paged_prefill_attention(
     page_size: int,
     policy: KernelPolicy = DEFAULT_POLICY,
 ) -> tensorplay.Tensor:
+    if _has_native_mega_op("varlen_flash_attn", query):
+        max_q = max(query_lengths) if query_lengths else 0
+        max_k = max(
+            (q + c for q, c in zip(query_lengths, context_lengths)),
+            default=max_q,
+        )
+        seqused_k = tensorplay.tensor(
+            [q + c for q, c in zip(query_lengths, context_lengths)],
+            dtype=tensorplay.int32,
+            device=query.device,
+        )
+        return mega_ops.varlen_flash_attn(
+            query,
+            key_cache,
+            value_cache,
+            query_start_loc,
+            query_start_loc,
+            max_q,
+            max_k,
+            causal=True,
+            seqused_k=seqused_k,
+            block_table=block_tables,
+        )
     if not policy.triton_enabled_for(query):
         raise ValueError(
-            "the packed paged prefill path requires the planned Triton backend"
+            "the packed paged prefill path requires a native varlen_flash_attn or Triton backend"
         )
-    return triton_paged_prefill(
+    return _triton_op("paged_prefill", "paged_prefill_attention")(
         query,
         key_cache,
         value_cache,
@@ -507,7 +544,7 @@ def routed_moe_decode(
     policy: KernelPolicy = DEFAULT_POLICY,
 ) -> tensorplay.Tensor:
     if policy.triton_enabled_for(hidden_states):
-        return triton_routed_moe_decode(
+        return _triton_op("moe_decode", "routed_moe_decode")(
             hidden_states,
             gate_up_weight,
             down_weight,
@@ -585,7 +622,7 @@ def routed_moe_grouped_tensorcore(
             topk_ids,
             topk_weights,
         )
-    return triton_routed_moe_grouped(
+    return _triton_op("moe_grouped", "routed_moe_grouped_tensorcore")(
         hidden_states,
         gate_up_weight,
         down_weight,
@@ -620,7 +657,7 @@ def routed_moe_grouped_top1_from_hidden(
             policy=policy,
             workspace=workspace,
         )
-    return triton_routed_moe_grouped(
+    return _triton_op("moe_grouped", "routed_moe_grouped_tensorcore")(
         hidden_states,
         gate_up_weight,
         down_weight,
@@ -640,7 +677,7 @@ def moe_top1(
     output: tuple[tensorplay.Tensor, tensorplay.Tensor] | None = None,
 ) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
     if policy.triton_enabled_for(router_logits):
-        return triton_moe_top1(
+        return _triton_op("moe_top1", "moe_top1")(
             router_logits,
             normalize=normalize,
             output=output,
@@ -664,7 +701,7 @@ def moe_topk_softmax(
     output: tuple[tensorplay.Tensor, tensorplay.Tensor] | None = None,
 ) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
     if policy.triton_enabled_for(router_logits):
-        return triton_moe_topk_softmax(
+        return _triton_op("moe_topk", "moe_topk_softmax")(
             router_logits,
             top_k,
             normalize=normalize,
@@ -696,7 +733,7 @@ def moe_top1_from_hidden(
             policy=policy,
             output=output,
         )
-    return triton_moe_top1_from_hidden(
+    return _triton_op("moe_top1", "moe_top1_from_hidden")(
         hidden_states,
         gate_weight,
         normalize=normalize,
@@ -710,5 +747,5 @@ def greedy_argmax(
     policy: KernelPolicy = DEFAULT_POLICY,
 ) -> tensorplay.Tensor:
     if policy.triton_enabled_for(logits):
-        return triton_greedy_argmax(logits)
+        return _triton_op("greedy_argmax", "greedy_argmax")(logits)
     return fallback.greedy_argmax(logits)

@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from megainfer.contracts.geometry import (
+from mega_spec.geometry import (
     CausalLMGeometry,
     GeometryError,
     unwrap_text_config,

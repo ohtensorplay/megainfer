@@ -21,17 +21,17 @@ import sys
 import pytest
 import tensorplay as tp
 
-from megainfer.contracts.diffusion import (
+from mega_spec.diffusion import (
     BlockDiffusionLMGeometry,
     AvatarGeometry,
     DiTGeometry,
 )
-from megainfer.contracts.diffusion_modules import (
+from mega_models.diffusion.dit import (
     AvatarFlowModel,
     UniversalBlockDiffusionLM,
     UniversalDiTModel,
 )
-from megainfer.diffusion_cache import DiTCacheConfig, TeaCacheConfig
+from mega_models.diffusion.cache import DiTCacheConfig, TeaCacheConfig
 
 
 def test_dit_flow_matching_teacache_dllm_and_avatar_cpu() -> None:

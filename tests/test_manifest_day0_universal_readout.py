@@ -22,12 +22,12 @@ import tensorplay
 import tensorplay.nn.functional as F
 from tensorplay.serialization import save
 
-from megainfer.contracts.geometry import (
+from mega_spec.geometry import (
     CausalLMGeometry,
     detect_weight_prefix_and_container,
     unwrap_text_config,
 )
-from megainfer.contracts.multimodal import MultimodalGeometry
+from mega_spec.multimodal import MultimodalGeometry
 from megainfer.kernels.ops import KernelPolicy
 from megainfer.manifest import (
     ManifestModel,
@@ -144,7 +144,7 @@ def _write_decision_vlm_checkpoint(
             "temporal_patch_size": 2,
             "num_position_embeddings": 16,  # 4x4 grid -> image_size=32
             "spatial_merge_size": 2,
-            "hidden_act": "gelu_pytorch_tanh",
+            "hidden_act": "gelu_tanh",
         }
 
     cfg = {
@@ -300,8 +300,8 @@ def test_recursive_config_and_multimodal_wrapper_discovery(tmp_path: Path) -> No
     assert mm.uses_mrope is True
 
 
-def test_day0_non_causal_hybrid_gdn_multi_head_decision_parity(tmp_path: Path) -> None:
-    """Zero-hardcoding Day-0 compilation, verification, bidirectional attention & 5-head parity."""
+def test_day0_non_causal_hybrid_gdn_multi_head_decision_check(tmp_path: Path) -> None:
+    """Zero-hardcoding Day-0 compilation, verification, bidirectional attention & 5-head consistency."""
 
     ckpt, raw_weights = _write_decision_vlm_checkpoint(
         tmp_path / "decision_4b_mini",
@@ -368,7 +368,7 @@ def test_day0_non_causal_hybrid_gdn_multi_head_decision_parity(tmp_path: Path) -
     token0_diff_causal = float((hc_a[0] - hc_b[0]).abs().max().item())
     assert token0_diff_causal < 1e-6, "causal attention must not leak future tokens to position 0"
 
-    # 2. Verify exact numerical parity on all 5 readout heads in a single backbone pass!
+    # 2. Verify exact numerical consistency on all 5 readout heads in a single backbone pass!
     bbox_pos = [1, 3, 4, 6]
     temp_pos = [2, 5]
     multi = rt.forward_outputs(
@@ -604,7 +604,7 @@ def test_5d_conv3d_vision_tower_and_topology_traits_cleanup(tmp_path: Path) -> N
 
 @pytest.mark.skipif(not tensorplay.cuda.is_available(), reason="CUDA GPU required")
 def test_day0_non_causal_hybrid_gdn_multi_head_cuda(tmp_path: Path) -> None:
-    """CUDA GPU parity for Day-0 non-causal hybrid GDN + 5 readout heads."""
+    """CUDA GPU check for Day-0 non-causal hybrid GDN + 5 readout heads."""
 
     ckpt, _ = _write_decision_vlm_checkpoint(
         tmp_path / "decision_cuda",

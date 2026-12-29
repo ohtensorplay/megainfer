@@ -1,21 +1,19 @@
 # Copyright 2026 TensorPlay Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Fused NF4 weight-only GEMM for QLoRA training (Triton).
+"""Fused NF4 weight-only GEMM for quantized linear layers.
 
-The QLoRA recipe (TRL / torchao) keeps the frozen base in packed 4-bit and
-unpacks nibbles *inside* the GEMM tile, so a step streams only packed bytes and
-never materialises a dense bf16 weight.  This module follows that scheduling
-structure:
+Keeps the frozen base weight in packed 4-bit storage and unpacks nibbles inside
+the GEMM tile, so a step streams only packed bytes without materializing a dense
+bf16 weight:
 
 * ``nf4_linear`` is a TensorPlay ``Function``: forward streams P/Q/S/C into one
   tiled matmul; backward recomputes the dequantised tile on the fly for
-  ``grad_x = grad_out @ W``.  No dense weight is saved for backward, so
-  gradients reach every LoRA target (q/k/v/gate/up included) while peak VRAM
-  stays at the packed-weight level.
-* Both paths are one kernel launch per projection, replacing the old
-  ``dequantize_nf4`` (several elementwise kernels) + ``F.linear`` pair.
+  ``grad_x = grad_out @ W``.  No dense weight is saved for backward, keeping
+  peak device memory at the packed-weight level.
+* Non-CUDA or Triton-free devices delegate directly to Layer 0
+  ``tensorplay.ops.mega.dequantize_nf4`` + ``F.linear``.
 
-Storage contract (identical to ``megatrain.lora.qlora.quantize_nf4``):
+Storage contract (canonical Layer 0 ``tensorplay.ops.mega.quantize_nf4``):
 
 * ``packed``: ``[N, K // 2]`` uint8, high nibble = code of even k, low = odd k;
 * ``qscalers``: ``[N, K // 64]`` int8, double-quantised block absmax;
@@ -29,16 +27,29 @@ Tiling constants are compile-time specialisations; no host sync on the hot path.
 from __future__ import annotations
 
 import tensorplay
-import triton
-import triton.language as tl
 from tensorplay.autograd import Function
+from tensorplay.ops.mega import dequantize_nf4 as _mega_dequantize_nf4
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:  # pragma: no cover - non-CUDA hosts without Triton
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
+
+
+def _triton_jit(fn):
+    return triton.jit(fn) if _HAS_TRITON else fn
 
 __all__ = [
     "nf4_linear", "nf4_gemm_forward", "nf4_gemm_backward", "nf4_linear_scratch",
 ]
 
 
-@triton.jit
+@_triton_jit
 def _dequant_tile(
     P, QS, QF, MEAN, CB,
     n_offs, k_start,
@@ -84,13 +95,13 @@ def _dequant_tile(
         tl.reshape(values, (BLOCK_N, n_groups, GROUP)) * absmax[:, :, None],
         (BLOCK_N, BLOCK_K),
     )
-    # Dequantise straight to the activation dtype, mirroring int4_gemm's
+    # Dequantise straight to the activation dtype, matching int4_gemm's
     # DEQUANT_BF16 path: (codebook value * absmax) rounds once to bf16 and
     # halves the tiled weight's shared-memory footprint.
     return weight.to(tl.bfloat16), k_off
 
 
-@triton.jit
+@_triton_jit
 def _nf4_fwd_kernel(
     X, P, QS, QF, MEAN, CB, Y,
     m_size,
@@ -125,7 +136,7 @@ def _nf4_fwd_kernel(
     )
 
 
-@triton.jit
+@_triton_jit
 def _nf4_bwd_kernel(
     DY, P, QS, QF, MEAN, CB, DX,
     m_size,
@@ -187,15 +198,14 @@ def nf4_gemm_forward(
 ):
     """``x @ W.T`` with the frozen weight resident as packed NF4."""
     m, n, k = _validate(x, packed, qscalers, qfactor, codebook, block, sb, double_quant)
-    if x.device.type != "cuda" or k % 128:
-        from megatrain.lora.qlora import dequantize_nf4
+    if not _HAS_TRITON or x.device.type != "cuda" or k % 128:
         import tensorplay.nn.functional as F
         state = dict(
             packed=packed, quantized_scalers=qscalers, quantization_factor=qfactor,
             scaler_mean=mean, in_features=k, out_features=n, block_size=block,
             scaler_block_size=sb, double_quant=double_quant,
         )
-        return F.linear(x, dequantize_nf4(state, dtype=x.dtype))
+        return F.linear(x, _mega_dequantize_nf4(state, dtype=x.dtype))
     out = tensorplay.empty((m, n), dtype=x.dtype, device=x.device)
     bm, bn, bk = 128, 128, 64
     _nf4_fwd_kernel[(triton.cdiv(n, bn), triton.cdiv(m, bm))](
@@ -228,14 +238,13 @@ def nf4_gemm_backward(
         raise ValueError("qfactor shape does not match [N, K / (block*sb)]")
     if tuple(codebook.shape) != (16,):
         raise ValueError("NF4 codebook must hold 16 values")
-    if grad_out.device.type != "cuda" or k % 128:
-        from megatrain.lora.qlora import dequantize_nf4
+    if not _HAS_TRITON or grad_out.device.type != "cuda" or k % 128:
         state = dict(
             packed=packed, quantized_scalers=qscalers, quantization_factor=qfactor,
             scaler_mean=mean, in_features=k, out_features=n, block_size=block,
             scaler_block_size=sb, double_quant=double_quant,
         )
-        return grad_out @ dequantize_nf4(state, dtype=grad_out.dtype)
+        return grad_out @ _mega_dequantize_nf4(state, dtype=grad_out.dtype)
     dx = tensorplay.empty((m, k), dtype=grad_out.dtype, device=grad_out.device)
     bm, bn, bk = 64, 64, 64
     _nf4_bwd_kernel[(triton.cdiv(k, bk), triton.cdiv(m, bm))](
@@ -323,7 +332,7 @@ def nf4_linear(
 # ---------------------------------------------------------------------------
 # Shared-scratch path: dequantise into one grow-only buffer, then use cuBLAS.
 # ---------------------------------------------------------------------------
-@triton.jit
+@_triton_jit
 def _nf4_dequant_kernel(
     P, QS, QF, MEAN, CB, OUT,
     N: tl.constexpr, K: tl.constexpr, NB: tl.constexpr, NB_SB: tl.constexpr,
@@ -365,15 +374,13 @@ def _dequant_into(packed, qscalers, qfactor, mean, codebook, out,
     k = int(packed.shape[1]) * 2
     if out.numel() < n * k:
         raise ValueError("NF4 scratch buffer is too small")
-    if packed.device.type != "cuda":
-        from megatrain.lora.qlora import dequantize_nf4
-
+    if not _HAS_TRITON or packed.device.type != "cuda":
         state = dict(
             packed=packed, quantized_scalers=qscalers, quantization_factor=qfactor,
             scaler_mean=mean, in_features=k, out_features=n, block_size=block,
             scaler_block_size=sb, double_quant=double_quant,
         )
-        out[: n * k] = dequantize_nf4(state, dtype=out.dtype).reshape(-1)
+        out[: n * k] = _mega_dequantize_nf4(state, dtype=out.dtype).reshape(-1)
         return out[: n * k].view(n, k)
     bn, bk = 64, 256
     _nf4_dequant_kernel[(triton.cdiv(n, bn), triton.cdiv(k, bk))](

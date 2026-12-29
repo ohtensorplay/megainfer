@@ -1,7 +1,7 @@
 """Zero-allocation HuggingFace checkpoint inspector and Day-0 onboarding helper.
 
 Reads ``config.json`` and ``.safetensors`` file headers directly (no TensorPlay,
-no PyTorch, no ``transformers``, and no tensor allocation) to report:
+no third-party DL frameworks, no ``transformers``, and no tensor allocation) to report:
 
 * whether MegaInfer natively supports a checkpoint today;
 * its resolved :class:`~megainfer.contracts.model.ModelSpec` geometry, TP degrees,
@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from megainfer.adapters.registry import load_model_spec
-from megainfer.contracts.geometry import unwrap_text_config
+from mega_spec.geometry import unwrap_text_config
 from megainfer.contracts.model import (
     AttentionKind,
     FeedForwardKind,

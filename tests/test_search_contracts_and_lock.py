@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from megainfer.contracts.search import (
+from tp_observability.search import (
     EvidenceError,
     EvidenceLedger,
     HardwareTarget,
@@ -49,7 +49,7 @@ def _tiny_hf_config() -> dict[str, object]:
 def test_search_contracts_are_pure_stdlib_gpu_free() -> None:
     code = (
         "import sys\n"
-        "import megainfer.contracts.search as s\n"
+        "import tp_observability.search as s\n"
         "for bad in ('tensorplay', 'triton', 'fastapi', 'megainfer.runtime', 'megainfer.kernels'):\n"
         "    assert bad not in sys.modules, f'leaked {bad}'\n"
         "hw = s.HardwareTarget(accelerator='cuda', device_name='RTX 5090', compute_capability='sm120')\n"

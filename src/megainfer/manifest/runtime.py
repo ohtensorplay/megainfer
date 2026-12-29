@@ -34,8 +34,8 @@ from megainfer.manifest.schema import (
     ProgramCall,
     ProgramDecl,
 )
-from megainfer.contracts.quant import dequantize_fp8_blockwise as _dequantize_fp8_blockwise
-from megainfer.contracts.rotary import RotaryCache
+from mega_models.llm.quant import dequantize_fp8_blockwise as _dequantize_fp8_blockwise
+from mega_models.llm.rotary import RotaryCache
 from megainfer.manifest.verify import verify_manifest, verify_manifest_package
 from megainfer.models.components.int4_linear import (
     Int4GroupLinear,
@@ -276,7 +276,7 @@ def _portable_fp8_moe_ffn(
     score_bias: tensorplay.Tensor | None = None,
     router_bias: tensorplay.Tensor | None = None,
 ) -> tensorplay.Tensor:
-    """Portable FP8 block-128x128 MoE fallback (CPU / non-Triton exact parity)."""
+    """Portable FP8 block-128x128 MoE fallback (CPU / non-Triton reference math)."""
 
     router_logits = F.linear(hidden, gate_w, router_bias)
     if scoring_func == "sigmoid" or score_bias is not None:
@@ -510,7 +510,7 @@ def _portable_int4_moe_ffn(
     swiglu_limit: float = 0.0,
     swiglu_alpha: float = 1.702,
 ) -> tensorplay.Tensor:
-    """Sparse active-expert W4A16 MoE fallback (CPU / non-Triton exact parity)."""
+    """Sparse active-expert W4A16 MoE fallback (CPU / non-Triton reference math)."""
 
     router_logits = F.linear(hidden, gate_w, router_bias)
     if scoring_func == "sigmoid" or score_bias is not None:
@@ -1392,6 +1392,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         self.mtp: Any = None
         self.vision_tower: Any = None
         self.audio_tower: Any = None
+        self.vision_graph_runtime: Any = None
+        self.audio_graph_runtime: Any = None
         self.multimodal_geometry: Any = None
         self._init_mtp_state(dtype=self.dtype, device=self.device)
 
@@ -1527,7 +1529,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             raise ManifestError(
                 f"weight_quant_group_size must be a positive multiple of 8, got {weight_quant_group_size}"
             )
-        from megainfer.contracts.geometry import read_safetensors_shapes
+        from mega_spec.geometry import read_safetensors_shapes
 
         raw_shapes = read_safetensors_shapes(pkg_root)
         int4_targets: set[str] = set()
@@ -1603,14 +1605,14 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         return model, load_report
 
     def _attach_multimodal_towers(self, pkg_root: Path) -> None:
-        from megainfer.contracts.multimodal import MultimodalGeometry
+        from mega_spec.multimodal import MultimodalGeometry
 
         mm = MultimodalGeometry.from_checkpoint(
             pkg_root, text_hidden_size=self.manifest.metadata.hidden_size
         )
         if mm is None or not mm.is_multimodal:
             return
-        from megainfer.contracts.multimodal_modules import (
+        from mega_models.vision.towers import (
             UniversalAudioTower,
             UniversalVisionTower,
             load_multimodal_safetensors,
@@ -1630,20 +1632,16 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             or k.startswith(mm.vision.projector_prefix)
             for k in mm_tensors
         ):
-            try:
-                vt = UniversalVisionTower(
-                    mm.vision,
-                    device=self.device,
-                    dtype=self.dtype,
-                    requires_grad=False,
-                )
-                vt.load_hf_tensors(mm_tensors)
-                self.vision_tower = vt
-                self.config.vision_config = mm.vision
-            except (RuntimeError, ValueError):
-                # Incompatible vision tower layout (e.g. 5D Conv3d ViT) does not
-                # block text-only ManifestModel execution.
-                self.vision_tower = None
+            vt = UniversalVisionTower(
+                mm.vision,
+                device=self.device,
+                dtype=self.dtype,
+                requires_grad=False,
+            )
+            vt.load_hf_tensors(mm_tensors)
+            self.vision_tower = vt
+            self.config.vision_config = mm.vision
+            self.vision_graph_runtime = self._wrap_graph_runtime(vt)
 
         if mm.audio is not None and any(
             k.startswith(mm.audio.audio_prefix)
@@ -1659,9 +1657,39 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             at.load_hf_tensors(mm_tensors)
             self.audio_tower = at
             self.config.audio_config = mm.audio
+            self.audio_graph_runtime = self._wrap_graph_runtime(at)
 
         if self.vision_tower is not None or self.audio_tower is not None:
             self.multimodal_geometry = mm
+
+    def _wrap_graph_runtime(self, module: nn.Module) -> Any:
+        """Embed Layer 0 ``tensorplay.serve.GraphRuntime`` in-process for multimodal towers."""
+        try:
+            from tensorplay.serve import GraphRuntime, GraphRuntimeConfig
+
+            return GraphRuntime(
+                module,
+                GraphRuntimeConfig(
+                    backend="auto",
+                    device=str(self.device),
+                    dtype=self.dtype,
+                    use_accelerator_graph=False,
+                ),
+            )
+        except Exception:  # noqa: BLE001
+            return None
+
+    def sleep_multimodal_towers(self, *, offload_weights: bool = False) -> None:
+        """Forward Engine sleep transitions to embedded GraphRuntime multimodal towers."""
+        for gr in (self.vision_graph_runtime, self.audio_graph_runtime):
+            if gr is not None and hasattr(gr, "sleep"):
+                gr.sleep(offload_weights=offload_weights)
+
+    def wake_multimodal_towers(self) -> None:
+        """Restore embedded GraphRuntime multimodal towers on Engine wake."""
+        for gr in (self.vision_graph_runtime, self.audio_graph_runtime):
+            if gr is not None and hasattr(gr, "wake"):
+                gr.wake()
 
     def input_embeddings(self, input_ids: tensorplay.Tensor) -> tensorplay.Tensor:
         """Compute token embeddings for multimodal media-row scattering."""
@@ -1675,7 +1703,10 @@ class ManifestModel(MTPTargetMixin, nn.Module):
     ) -> tensorplay.Tensor:
         if self.vision_tower is None:
             raise ManifestError("loaded manifest model has no vision tower")
-        return self.vision_tower.encode_images(pixel_values, grid_thw)
+        pv = pixel_values.to(device=self.device, dtype=self.dtype)
+        if self.vision_graph_runtime is not None and grid_thw is None:
+            return self.vision_graph_runtime.infer(pv)
+        return self.vision_tower.encode_images(pv, grid_thw)
 
     def encode_audios(
         self,
@@ -1684,6 +1715,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
     ) -> tuple[tensorplay.Tensor, tuple[int, ...]]:
         if self.audio_tower is None:
             raise ManifestError("loaded manifest model has no audio tower")
+        if self.audio_graph_runtime is not None and feature_lengths is None:
+            return self.audio_graph_runtime.infer(input_features)
         return self.audio_tower.encode_audios(input_features, feature_lengths)
 
     def lm_head(self) -> nn.Parameter:
@@ -3385,7 +3418,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             )
         elif call.op == "activation":
             kind = str(attrs.get("kind", "gelu")).lower()
-            if kind in {"gelu_pytorch_tanh", "gelu_new", "gelu_fast"}:
+            if kind in {"gelu_tanh", "gelu_new", "gelu_fast"} or (
+                kind.startswith("gelu") and "tanh" in kind
+            ):
                 fn = lambda batch, cache, x: F.gelu(x, approximate="tanh")
             elif kind == "gelu":
                 fn = lambda batch, cache, x: F.gelu(x, approximate="none")
@@ -4249,7 +4284,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                                 _dn.marlin_s,
                                 use_gelu=(
                                     self.manifest.metadata.hidden_act
-                                    in {"gelu", "gelu_pytorch_tanh", "gelu_new", "gelu_fast"}
+                                    in {"gelu", "gelu_tanh", "gelu_new", "gelu_fast"}
+                                    or ("gelu" in str(spec.get("act", "")) and "tanh" in str(spec.get("act", "")))
                                 ),
                             )
                         else:
@@ -5486,7 +5522,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         capture_stream = tensorplay.cuda.Stream(device=self.device)
         current_stream = tensorplay.cuda.current_stream(self.device)
         capture_stream.wait_stream(current_stream)
-        pool = tensorplay.cuda.graph_pool_handle()
+        pool = tensorplay.accelerator.graph_pool_handle(self.device)
 
         def _exec_steps(
             step_list: list[_LaunchStep],
@@ -5541,8 +5577,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             break_out_bufs: list[tensorplay.Tensor] = []
 
             for seg_idx, seg in enumerate(gpu_segments):
-                g = tensorplay.cuda.CUDAGraph()
-                with tensorplay.cuda.graph(
+                g = tensorplay.accelerator.Graph(device=self.device)
+                with tensorplay.accelerator.graph(
                     g, pool=pool, stream=capture_stream
                 ), tensorplay.inference_mode():
                     _exec_steps(seg, slots, static_batch)

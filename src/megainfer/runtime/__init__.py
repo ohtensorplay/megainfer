@@ -1,23 +1,9 @@
-"""Single-process Replica runtime."""
+# Copyright 2026 TensorPlay Authors
+# SPDX-License-Identifier: Apache-2.0
+"""Single-process Replica runtime for TokenRuntime."""
 
 from megainfer.runtime.batch import BatchPhase, ExecutionBatch
 from megainfer.runtime.cache import CacheAdmission, CacheStats, KVCacheManager, PagedKVCache
-from megainfer.runtime.diffusion_engine import (
-    AvatarStreamRequest,
-    DiffusionEngine,
-    DiffusionEngineError,
-    DiffusionEngineMetrics,
-    DiffusionGenerationRequest,
-    DiffusionGenerationResult,
-    DLLMDenoiseRequest,
-    DLLMDenoiseResult,
-)
-from megainfer.runtime.physics import (
-    FieldStreamCodec,
-    FieldStreamError,
-    PhysicsFieldRuntime,
-    PhysicsRuntimeConfig,
-)
 from megainfer.runtime.radix_cache import (
     RadixCacheStats,
     RadixKey,
@@ -26,24 +12,12 @@ from megainfer.runtime.radix_cache import (
 )
 
 __all__ = [
-    "AvatarStreamRequest",
     "BatchPhase",
     "CacheAdmission",
     "CacheStats",
-    "DLLMDenoiseRequest",
-    "DLLMDenoiseResult",
-    "DiffusionEngine",
-    "DiffusionEngineError",
-    "DiffusionEngineMetrics",
-    "DiffusionGenerationRequest",
-    "DiffusionGenerationResult",
     "ExecutionBatch",
-    "FieldStreamCodec",
-    "FieldStreamError",
     "KVCacheManager",
     "PagedKVCache",
-    "PhysicsFieldRuntime",
-    "PhysicsRuntimeConfig",
     "RadixCacheStats",
     "RadixKey",
     "RadixKeyBuilder",

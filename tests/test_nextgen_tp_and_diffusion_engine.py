@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """End-to-end verification for next-generation convergence:
 
-1. ``ManifestModel`` Megatron-style Tensor Parallel (TP=2) exact parity vs TP=1
+1. ``ManifestModel`` Tensor Parallel (TP=2) exact consistency vs TP=1
    on both Dense GQA + QK-Norm + Bias + Attention Sinks and MoE + Expert Bias.
 2. Manifest-First routing in ``load_native_model`` (including TP=2).
 3. Unified ``DiffusionEngine`` serving (DiT + DBCache/HiCache, dLLM + Prefix KV,
@@ -21,17 +21,17 @@ from typing import Any
 
 import tensorplay as tp
 
-from megainfer.contracts.diffusion import (
+from mega_spec.diffusion import (
     AvatarGeometry,
     BlockDiffusionLMGeometry,
     DiTGeometry,
 )
-from megainfer.contracts.diffusion_modules import (
+from mega_models.diffusion.dit import (
     AvatarFlowModel,
     UniversalBlockDiffusionLM,
     UniversalDiTModel,
 )
-from megainfer.diffusion_cache import (
+from mega_models.diffusion.cache import (
     CalibratorConfig,
     DBCacheConfig,
     DiTCacheConfig,
@@ -47,7 +47,7 @@ from megainfer.megainfer_rs import decode_replica_frame_header
 from megainfer.models.registry import load_native_model
 from megainfer.runtime.batch import BatchPhase, ExecutionBatch
 from megainfer.runtime.cache import PagedKVCache
-from megainfer.runtime.diffusion_engine import (
+from mega_recipes.diffusion.engine import (
     AvatarStreamRequest,
     DiffusionEngine,
     DiffusionGenerationRequest,
@@ -56,7 +56,7 @@ from megainfer.runtime.diffusion_engine import (
 
 
 class _InProcessTPGroup:
-    """Two-rank lockstep in-process collective for exact TP=2 numerical parity tests."""
+    """Two-rank lockstep in-process collective for exact TP=2 numerical consistency tests."""
 
     def __init__(self, world_size: int) -> None:
         self.world_size = world_size
@@ -321,7 +321,7 @@ def _verify_tp2_matches_tp1(ckpt: Path) -> None:
         assert float((dec_outs[r] - ref_dec).abs().max().item()) < 1e-4
 
 
-def test_manifest_model_tp2_dense_and_moe_parity(tmp_path: Path) -> None:
+def test_manifest_model_tp2_dense_and_moe_check(tmp_path: Path) -> None:
     """TP=2 ManifestModel matches TP=1 exactly for Dense GQA+Bias and GPT-OSS MoE+Sinks."""
 
     dense_ckpt = _build_qwen3_dense_checkpoint(tmp_path / "qwen3_dense")

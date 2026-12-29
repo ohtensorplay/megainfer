@@ -3,7 +3,7 @@
 """Content identity for resident model parameters.
 
 Delegates canonical framing and TP digest combination to
-:mod:`megainfer.contracts.digest` so ``megaInfer`` and ``megaRL`` share one single
+:mod:`mega_spec.digest` so ``megaInfer`` and ``megaRL`` share one single
 implementation.
 """
 
@@ -15,13 +15,13 @@ from typing import Any
 
 import tensorplay
 
-from megainfer.contracts.digest import (
+from mega_spec.digest import (
     PARAMETER_DIGEST_DOMAIN as _PARAM_DIGEST_VERSION,
 )
-from megainfer.contracts.digest import (
+from mega_spec.digest import (
     TP_DIGEST_DOMAIN as _TP_DIGEST_VERSION,
 )
-from megainfer.contracts.digest import (
+from mega_spec.digest import (
     combine_tp_digests,
     update_tensor_record,
 )

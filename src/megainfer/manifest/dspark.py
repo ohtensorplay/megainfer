@@ -3,7 +3,7 @@
 """Universal Day-0 DSpark Parallel Block-Diffusion Speculative Draft Predictor.
 
 Model-agnostic, pure-TensorPlay implementation of the DSpark block-diffusion
-speculative draft head (zero PyTorch, zero external ``safetensors`` dependency,
+speculative draft head (zero external DL frameworks, zero external ``safetensors`` dependency,
 zero per-model coupling — works with any :class:`~megainfer.manifest.ManifestModel`).
 
 Architecture:
@@ -28,8 +28,8 @@ import tensorplay as tp
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
 
-from megainfer.contracts.geometry import read_safetensors_shapes
-from megainfer.contracts.quant import dequantize_fp8_blockwise
+from mega_spec.geometry import read_safetensors_shapes
+from mega_models.llm.quant import dequantize_fp8_blockwise
 from megainfer.manifest.schema import ManifestError, ManifestMetadata
 
 _DSPARK_REQUIRED_KEYS = (

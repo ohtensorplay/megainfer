@@ -11,25 +11,25 @@ from pathlib import Path
 import pytest
 import tensorplay as tp
 
-from megainfer.contracts import (
+from mega_spec import (
     AutoencoderKLGeometry,
     DiffusionConfigError,
     DiffusionSchedulerSpec,
     UNet2DGeometry,
     VisionTowerGeometry,
 )
-from megainfer.contracts.diffusion_modules import (
+from mega_models.diffusion.dit import (
     UnifiedDiffusionScheduler,
     UniversalAutoencoderKL,
     UniversalUNet2D,
 )
-from megainfer.contracts.multimodal_modules import UniversalVisionTower
-from megainfer.diffusion_cache import (
+from mega_models.vision.towers import UniversalVisionTower
+from mega_models.diffusion.cache import (
     CalibratorConfig,
     UNetStageCacheConfig,
     UNetStageCacheContext,
 )
-from megainfer.runtime.diffusion_engine import (
+from mega_recipes.diffusion.engine import (
     DiffusionEngine,
     UNetReconstructRequest,
 )
@@ -248,7 +248,7 @@ def test_real_sd_vae_and_dinov2_weights_if_available() -> None:
     """Bit-level load & forward sanity against real AD-TP pretrained weights when present."""
 
     vae_dir = Path("/home/bluemoon/projects/SCI/AD-TP/third_party/sd-vae-ft-mse")
-    if vae_dir.exists() and (vae_dir / "diffusion_pytorch_model.safetensors").exists():
+    if vae_dir.exists() and any(vae_dir.glob("diffusion_*_model.safetensors")):
         vae = UniversalAutoencoderKL.from_pretrained(vae_dir, device="cpu", requires_grad=False)
         x = tp.full((1, 3, 64, 64), 0.5)
         z = vae.encode_latents(x)

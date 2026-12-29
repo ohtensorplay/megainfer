@@ -9,11 +9,11 @@ import sys
 
 import pytest
 
-from megainfer.contracts.cua import (
+from mega_spec.cua import (
     CUAAction,
     CUAActionSpaceSpec,
     CUAConfigError,
-    CUADeploymentParityBundle,
+    CUADeploymentVerificationBundle,
     CUAGoldenSample,
     CUASafetyPolicy,
     CUAToolProfile,
@@ -22,7 +22,7 @@ from megainfer.contracts.cua import (
     parse_cua_actions,
     smart_resize_dimensions,
 )
-from megainfer.runtime.cua import (
+from mega_recipes.cua.runtime import (
     CUAActionPacket,
     CUAFrameCodec,
     CUARuntimeConfig,
@@ -35,7 +35,7 @@ from megainfer.runtime.cua import (
 def test_cua_contracts_import_without_tensorplay_or_gui_deps() -> None:
     code = (
         "import sys; "
-        "import megainfer.contracts.cua as c; "
+        "import mega_spec.cua as c; "
         "assert 'tensorplay' not in sys.modules; "
         "assert 'fastapi' not in sys.modules; "
         "assert 'pyautogui' not in sys.modules; "
@@ -47,7 +47,7 @@ def test_cua_contracts_import_without_tensorplay_or_gui_deps() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
-def test_coordinate_space_roundtrip_and_smart_resize_parity() -> None:
+def test_coordinate_space_roundtrip_and_smart_resize_check() -> None:
     screen = ScreenGeometry(width=1920, height=1080, smart_resize_factor=28)
     h_bar, w_bar = smart_resize_dimensions(1080, 1920, factor=28)
     assert h_bar % 28 == 0 and w_bar % 28 == 0
@@ -107,7 +107,7 @@ def test_multi_dialect_action_parser() -> None:
     assert acts4[0].kind == "scroll" and acts4[0].delta_y == -3.0
 
 
-def test_safety_policy_and_parity_bundle() -> None:
+def test_safety_policy_and_verification_bundle() -> None:
     coord = CoordinateSpaceSpec(mode="normalized_1000", screen=ScreenGeometry(1000, 1000))
     profile = CUAToolProfile.default_for("hybrid_code")
     policy = CUASafetyPolicy(
@@ -150,8 +150,8 @@ def test_safety_policy_and_parity_bundle() -> None:
     )
     assert not ok and "disallowed by profile" in reason
 
-    # Parity bundle tamper check + golden verification
-    bundle = CUADeploymentParityBundle(
+    # Verification bundle tamper check + golden verification
+    bundle = CUADeploymentVerificationBundle(
         model_type="qwen3_vl",
         platform="linux",
         parameter_digest="a" * 64,
@@ -168,10 +168,10 @@ def test_safety_policy_and_parity_bundle() -> None:
             ),
         ),
     )
-    ok, failures = bundle.verify_parity()
+    ok, failures = bundle.verify_bundle()
     assert ok and not failures
     raw = bundle.to_dict()
-    assert CUADeploymentParityBundle.from_dict(raw).digest() == bundle.digest()
+    assert CUADeploymentVerificationBundle.from_dict(raw).digest() == bundle.digest()
 
 
 def test_visual_context_window_runtime_session_and_frame_codec() -> None:

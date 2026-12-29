@@ -59,6 +59,21 @@ _PORTABLE_BACKENDS = frozenset(
     }
 )
 
+
+def _mega_op_backends(backend_name: str) -> frozenset[str]:
+    """Query Layer 0 ``tensorplay.ops.mega`` native registrations for ``backend_name``."""
+    try:
+        from tensorplay.ops import mega as mega_ops
+
+        ops_map = mega_ops.list_mega_ops(backend_name)
+    except Exception:  # noqa: BLE001
+        return frozenset()
+    return frozenset(
+        f"tensorplay.ops.mega.{op_name}"
+        for op_name, registered in ops_map.items()
+        if backend_name in registered
+    )
+
 _CUDA_BACKENDS = _PORTABLE_BACKENDS | _CUDA_ONLY_BACKENDS
 _DTYPES = ("float16", "bfloat16")
 
@@ -166,15 +181,19 @@ class _ProviderBase:
     supported_dtypes: tuple[str, ...]
     backends: frozenset[str]
 
+    def effective_backends(self) -> frozenset[str]:
+        """Declared static backends unioned with Layer 0 registered mega ops."""
+        return self.backends | _mega_op_backends(self.accelerator)
+
     def supports(self, *, dtype: str, backends: Iterable[str]) -> bool:
-        return dtype in self.supported_dtypes and set(backends) <= self.backends
+        return dtype in self.supported_dtypes and set(backends) <= self.effective_backends()
 
     def validate(self, *, dtype: str, backends: Iterable[str]) -> None:
         if dtype not in self.supported_dtypes:
             raise ProviderError(
                 f"{self.name} provider does not support dtype {dtype!r}"
             )
-        unknown = sorted(set(backends) - self.backends)
+        unknown = sorted(set(backends) - self.effective_backends())
         if unknown:
             raise ProviderError(
                 f"{self.name} provider does not declare backends {unknown}"
@@ -287,7 +306,7 @@ class _TensorPlayBackendProvider(_ProviderBase):
             total_memory_bytes=int(total_bytes),
             free_memory_bytes=int(free_bytes),
             supported_dtypes=self.supported_dtypes,
-            backends=self.backends,
+            backends=self.effective_backends(),
         )
 
 
@@ -370,7 +389,7 @@ class DCUProvider(_TensorPlayBackendProvider):
             total_memory_bytes=int(total_bytes),
             free_memory_bytes=int(free_bytes),
             supported_dtypes=self.supported_dtypes,
-            backends=self.backends,
+            backends=self.effective_backends(),
         )
 
 
@@ -457,7 +476,7 @@ class CUDAProvider(_ProviderBase):
             total_memory_bytes=int(total),
             free_memory_bytes=int(free),
             supported_dtypes=self.supported_dtypes,
-            backends=self.backends,
+            backends=self.effective_backends(),
         )
 
 

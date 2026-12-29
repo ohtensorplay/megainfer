@@ -4,7 +4,7 @@
 
 Pure-TensorPlay implementation supporting both **DFlash-1** (``DFlashDraftModel``)
 and **DFlash-2 / DF2** (``DFlash2DraftModel``, Inco AI / Z-Lab 2026) with zero
-PyTorch or external ``safetensors`` dependency, auto-discovered by
+external DL frameworks or external ``safetensors`` dependency, auto-discovered by
 :class:`~megainfer.manifest.ManifestModel`:
 
 * **Multi-layer target feature KV injection**: taps ``target_layer_ids``, fuses
@@ -33,8 +33,8 @@ import tensorplay as tp
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
 
-from megainfer.contracts.geometry import read_safetensors_shapes
-from megainfer.contracts.quant import dequantize_fp8_blockwise
+from mega_spec.geometry import read_safetensors_shapes
+from mega_models.llm.quant import dequantize_fp8_blockwise
 from megainfer.manifest.schema import ManifestError, ManifestMetadata
 
 _DFLASH_ARCHS = frozenset({"DFlashDraftModel", "DFlash2DraftModel"})

@@ -3,10 +3,6 @@ from __future__ import annotations
 import tensorplay
 import tensorplay.nn.functional as F
 
-from megainfer.kernels.kv_quant_triton import (
-    get_rht_matrices,
-    rht_enabled,
-)
 from megainfer.runtime.kv_quant import (
     KVQuantMode,
     dequantize_tensor,
@@ -15,12 +11,57 @@ from megainfer.runtime.kv_quant import (
     quantize_tensor,
 )
 
+_RHT_CACHE: dict[tuple[int, str], tuple[tensorplay.Tensor, tensorplay.Tensor]] = {}
+
+
+def get_rht_matrices(
+    head_dim: int,
+    device: tensorplay.device | str,
+) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
+    """Return ``(H, signs)`` for the randomized Hadamard transform."""
+    if head_dim <= 0 or head_dim & (head_dim - 1):
+        raise ValueError(f"RHT requires a power-of-two head_dim, got {head_dim}")
+    key = (head_dim, str(device))
+    cached = _RHT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    hadamard = tensorplay.ones((1, 1), dtype=tensorplay.float32, device=device)
+    while hadamard.shape[0] < head_dim:
+        hadamard = tensorplay.cat(
+            [
+                tensorplay.cat([hadamard, hadamard], dim=1),
+                tensorplay.cat([hadamard, -hadamard], dim=1),
+            ],
+            dim=0,
+        )
+    generator = tensorplay.Generator(seed=0x9E3779B9)
+    signs = (
+        2.0
+        * tensorplay.bernoulli(
+            tensorplay.full((head_dim,), 0.5, device="cpu"),
+            generator=generator,
+        )
+        - 1.0
+    ).to(device)
+    result = (hadamard.contiguous(), signs.contiguous())
+    _RHT_CACHE[key] = result
+    return result
+
+
+def rht_enabled(quant) -> bool:
+    """Whether INT4 Hadamard rotation is active for ``quant``."""
+    return bool(
+        quant is not None
+        and quant.mode == KVQuantMode.INT4_PER_TOKEN_HEAD
+        and quant.int4_use_rht
+    )
+
 
 def _rht_forward(values, quant, head_dim: int):
     if not rht_enabled(quant):
         return values
     matrix, signs = get_rht_matrices(head_dim, values.device)
-    # vLLM forward RHT is H @ (signs ⊙ x); in row form (x ⊙ signs) @ H.
+    # Forward RHT is H @ (signs * x); in row form (x * signs) @ H.
     return (values.float() * signs) @ matrix
 
 

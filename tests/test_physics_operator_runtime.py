@@ -7,7 +7,7 @@ from __future__ import annotations
 import pytest
 import tensorplay as tp
 
-from megainfer.contracts import (
+from mega_spec import (
     NeuralOperatorGeometry,
     PhysicalFieldSpec,
     PhysicsFieldFrame,
@@ -16,11 +16,11 @@ from megainfer.contracts import (
     PhysicsVerificationBundle,
     PhysicsWorldModelGeometry,
 )
-from megainfer.contracts.physics_modules import (
+from mega_models.physics.modules import (
     PhysicsGroundedWorldModel,
     UniversalNeuralOperator,
 )
-from megainfer.runtime import (
+from mega_recipes.physics import (
     FieldStreamCodec,
     FieldStreamError,
     PhysicsFieldRuntime,
