@@ -95,6 +95,7 @@ jobs:
           pip_retry -e ./tensorplay-observability
           pip_retry -e ./megatrain/packages/mega-model
           pip_retry -e "./megainfer[test]"
+          pip_retry --no-deps -e ./megainfer/recipes
       - name: pytest
         working-directory: megainfer
         env:

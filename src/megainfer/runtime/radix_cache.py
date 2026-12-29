@@ -3,7 +3,10 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Callable, Sequence, TypeAlias
 
-from megainfer.megainfer_rs import PyRadixPrefixCache
+try:
+    from megainfer.megainfer_rs import PyRadixPrefixCache
+except ModuleNotFoundError:  # pragma: no cover - pure-Python sibling-repo imports
+    PyRadixPrefixCache = None  # type: ignore[assignment]
 
 
 class RadixCacheError(RuntimeError):
@@ -253,7 +256,12 @@ class RadixPrefixCache:
         self._retain_pages = retain_pages
         self._release_pages = release_pages
         self._trust_page_ownership = bool(trust_page_ownership)
-        self._cache = PyRadixPrefixCache(page_size, bool(trust_page_ownership))
+        if PyRadixPrefixCache is None:
+            from megainfer.megainfer_rs import PyRadixPrefixCache as _RustRadixPrefixCache
+
+            self._cache = _RustRadixPrefixCache(page_size, bool(trust_page_ownership))
+        else:
+            self._cache = PyRadixPrefixCache(page_size, bool(trust_page_ownership))
 
     @staticmethod
     def _translate(exc: ValueError) -> RadixCacheError:
