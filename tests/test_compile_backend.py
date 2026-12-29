@@ -1231,3 +1231,203 @@ def test_non_cuda_accelerator_device_is_admitted_and_cpu_rejected() -> None:
     )
     assert cpu_report.accepted == 0
     assert "accelerator device" in cpu_report.regions[0].reason
+
+
+def test_compile_decode_policy_validation_and_nn_module_dispatch() -> None:
+    with pytest.raises(CompileBackendError):
+        CompilePolicy(backend="stax", compile_decode=True, decode_buckets=())
+    with pytest.raises(CompileBackendError):
+        CompilePolicy(backend="stax", compile_decode=True, decode_buckets=(0, 4))
+
+    mlp = _MLP(hidden=32, intermediate=64)
+    model = _Model(mlp)
+    report = compile_model(
+        model,
+        policy=CompilePolicy(
+            backend="stax",
+            verify_capture=False,
+            min_tokens=8,
+            candidate_tokens=(8,),
+            min_speedup=0.0,
+            compile_decode=True,
+            decode_buckets=(1, 4, 8),
+        ),
+        dtype="float32",
+        device=_CudaShaped(),
+        compile_fn=_identity_compile,
+    )
+    assert report.accepted == 1
+    ev = report.regions[0]
+    assert ev.buckets == (8,)
+    assert ev.decode_buckets == (1, 4, 8)
+    assert mlp._stax_decode_buckets == (1, 4, 8)
+
+    for b in (1, 4, 8):
+        x_dec = tp.randn((b, 32))
+        assert _close(mlp(x_dec, decode=True), mlp._eager_forward(x_dec, decode=True))
+    assert ev.decode_calls == 3
+
+    # Unadmitted decode bucket B=3 stays eager cleanly.
+    x_unadmitted = tp.randn((3, 32))
+    assert _close(
+        mlp(x_unadmitted, decode=True),
+        mlp._eager_forward(x_unadmitted, decode=True),
+    )
+    assert ev.decode_calls == 3
+
+    # Prefill dispatch stays tracked independently.
+    x_pre = tp.randn((12, 32))
+    assert _close(mlp(x_pre, decode=False), mlp._eager_forward(x_pre, decode=False))
+    assert ev.runtime_calls == 1
+
+
+def test_manifest_model_decode_rmsnorm_swiglu_subgraph_lowering() -> None:
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _Buf:
+        name: str
+
+    @dataclass(frozen=True)
+    class _Call:
+        op: str
+        inputs: tuple[str, ...]
+        outputs: tuple[str, ...]
+        weights: tuple[str, ...] = ()
+        attrs: dict[str, object] = None  # type: ignore[assignment]
+
+        def __post_init__(self) -> None:
+            if self.attrs is None:
+                object.__setattr__(self, "attrs", {})
+
+    @dataclass(frozen=True)
+    class _ProgDecl:
+        name: str
+        calls: tuple[_Call, ...]
+
+    @dataclass(frozen=True)
+    class _Manifest:
+        buffers: tuple[_Buf, ...]
+        programs: tuple[_ProgDecl, ...]
+
+    @dataclass(frozen=True)
+    class _Step:
+        fn: object
+        in_slots: tuple[int, ...]
+        out_slots: tuple[int, ...]
+        host_break: bool = False
+
+    @dataclass(frozen=True)
+    class _Lowered:
+        name: str
+        num_slots: int
+        input_slot: int
+        output_slot: int
+        steps: tuple[_Step, ...]
+        aux_tap_by_step: dict[int, tuple[int, ...]] | None = None
+
+    h, inter = 32, 64
+    rms_w = tp.ones((h,))
+    w_gu = tp.randn((2 * inter, h)) * 0.05
+    w_dn = tp.randn((h, inter)) * 0.05
+
+    def _rms(b, c, x):
+        xf = x.float()
+        return (xf * tp.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + 1e-6)).to(x.dtype) * rms_w
+
+    prefill_steps = (
+        _Step(fn=lambda b, c, x: F.linear(x, w_gu), in_slots=(0,), out_slots=(2,)),
+        _Step(
+            fn=lambda b, c, gu: (gu[:, :inter] * gu[:, :inter].sigmoid()) * gu[:, inter:],
+            in_slots=(2,),
+            out_slots=(3,),
+        ),
+        _Step(fn=lambda b, c, act: F.linear(act, w_dn), in_slots=(3,), out_slots=(4,)),
+    )
+    decode_steps = (
+        _Step(fn=_rms, in_slots=(0,), out_slots=(1,)),
+        _Step(fn=lambda b, c, xn: F.linear(xn, w_gu), in_slots=(1,), out_slots=(2,)),
+        _Step(
+            fn=lambda b, c, gu: (gu[:, :inter] * gu[:, :inter].sigmoid()) * gu[:, inter:],
+            in_slots=(2,),
+            out_slots=(3,),
+        ),
+        _Step(fn=lambda b, c, act: F.linear(act, w_dn), in_slots=(3,), out_slots=(4,)),
+    )
+    prefill_prog = _Lowered(name="prefill", num_slots=5, input_slot=0, output_slot=4, steps=prefill_steps)
+    decode_prog = _Lowered(name="decode", num_slots=5, input_slot=0, output_slot=4, steps=decode_steps)
+
+    class _FakeDecodeManifestModel:
+        def __init__(self) -> None:
+            self.manifest = _Manifest(
+                buffers=(_Buf("x"), _Buf("xn"), _Buf("gu"), _Buf("act"), _Buf("out")),
+                programs=(
+                    _ProgDecl(
+                        name="prefill",
+                        calls=(
+                            _Call("linear", ("x",), ("gu",), ("layers.0.mlp.gate_up.weight",)),
+                            _Call("silu_mul", ("gu",), ("act",)),
+                            _Call("linear", ("act",), ("out",), ("layers.0.mlp.down_proj.weight",)),
+                        ),
+                    ),
+                    _ProgDecl(
+                        name="decode",
+                        calls=(
+                            _Call("rms_norm", ("x",), ("xn",), ("layers.0.post_norm.weight",), {"eps": 1e-6}),
+                            _Call("linear", ("xn",), ("gu",), ("layers.0.mlp.gate_up.weight",)),
+                            _Call("silu_mul", ("gu",), ("act",)),
+                            _Call("linear", ("act",), ("out",), ("layers.0.mlp.down_proj.weight",)),
+                        ),
+                    ),
+                ),
+            )
+            self._weight_map = {
+                "layers.0.post_norm.weight": rms_w,
+                "layers.0.mlp.gate_up.weight": w_gu,
+                "layers.0.mlp.down_proj.weight": w_dn,
+            }
+            self._prefill_program = prefill_prog
+            self._decode_program = decode_prog
+            self._programs = {"prefill": prefill_prog, "decode": decode_prog}
+
+        def run_decode(self, x: tp.Tensor, *, lora_slots: object = None) -> tp.Tensor:
+            batch = type("B", (), {"all_decode": True, "lora_slots": lora_slots})()
+            slots = [None] * self._decode_program.num_slots
+            slots[0] = x
+            for step in self._decode_program.steps:
+                args = tuple(slots[i] for i in step.in_slots)
+                slots[step.out_slots[0]] = step.fn(batch, None, *args)
+            return slots[4]
+
+    fake = _FakeDecodeManifestModel()
+    x4 = tp.randn((4, h))
+    expected4 = fake.run_decode(x4)
+
+    report = compile_model(
+        fake,
+        policy=CompilePolicy(
+            backend="stax",
+            regions=("dense_mlp",),
+            verify_capture=False,
+            min_tokens=8,
+            candidate_tokens=(8,),
+            min_speedup=0.0,
+            compile_decode=True,
+            decode_buckets=(1, 4, 8),
+        ),
+        dtype="float32",
+        device=_CudaShaped(),
+        compile_fn=_identity_compile,
+    )
+    assert report.attempted == 2
+    assert report.accepted == 2
+    assert fake._stax_manifest_decode_compiled is True
+    # 4 decode steps (rms_norm -> linear -> silu_mul -> linear) collapsed to 1 fused step.
+    assert len(fake._decode_program.steps) == 1
+    decode_ev = [r for r in report.regions if r.region.startswith("manifest.decode.")][0]
+    assert decode_ev.decode_buckets == (1, 4, 8)
+    assert _close(fake.run_decode(x4), expected4)
+    assert decode_ev.decode_calls == 1
+    # Active LoRA slots bypass the fused decode artifact cleanly.
+    assert _close(fake.run_decode(x4, lora_slots=object()), expected4)
+    assert decode_ev.decode_calls == 1

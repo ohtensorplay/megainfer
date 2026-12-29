@@ -326,3 +326,190 @@ def test_manifest_model_prefill_subgraph_cuda_lowering() -> None:
     )
     assert error <= 2e-2
     assert report.regions[0].runtime_calls == 1
+
+
+def test_batched_decode_mlp_and_manifest_rmsnorm_swiglu_cuda_graph_lowering() -> None:
+    import gc
+
+    dev = tensorplay.device("cuda")
+    h, inter = 1024, 2816
+
+    # Part A: nn.Module dense_mlp with compile_decode=True admits prefill + B=1,4,8,16 decode.
+    model, mlp, _ = _model(1024, hidden=h, inter=inter, bias=False)
+    report = compile_model(
+        model,
+        policy=CompilePolicy(
+            backend="stax",
+            regions=("dense_mlp",),
+            candidate_tokens=(1024,),
+            min_tokens=1024,
+            min_speedup=1.05,
+            compile_decode=True,
+            decode_buckets=(1, 4, 8, 16),
+        ),
+        dtype="bfloat16",
+        device=dev,
+    )
+    assert report.accepted == 1
+    ev = report.regions[0]
+    assert len(ev.decode_buckets) >= 1
+    assert ev.decode_speedup is not None and ev.decode_speedup >= 1.05
+
+    # Verify captured tp.accelerator.Graph replay on every admitted decode bucket.
+    for batch_size in ev.decode_buckets:
+        x_b = tensorplay.randn((batch_size, h), device=dev, dtype=tensorplay.bfloat16)
+        with tensorplay.inference_mode():
+            expected = mlp._eager_forward(x_b, decode=True)
+        pool = tensorplay.accelerator.graph_pool_handle(dev)
+        stream = tensorplay.cuda.Stream()
+        cur = tensorplay.cuda.current_stream()
+        stream.wait_stream(cur)
+        with tensorplay.cuda.stream(stream), tensorplay.inference_mode():
+            for _ in range(2):
+                _ = mlp(x_b, decode=True)
+        stream.synchronize()
+        cur.wait_stream(stream)
+        g_obj = tensorplay.accelerator.Graph(device=dev)
+        with tensorplay.accelerator.graph(g_obj, pool=pool, stream=stream), tensorplay.inference_mode():
+            g_out = mlp(x_b, decode=True)
+        with tensorplay.cuda.stream(stream):
+            g_obj.replay()
+        stream.synchronize()
+        error = float(
+            (g_out.float() - expected.float()).abs().max()
+            / max(float(expected.float().abs().max()), 1.0)
+        )
+        assert error <= 2e-2
+        del g_out
+        g_obj.reset()
+        cur.wait_stream(stream)
+
+    # Part B: ManifestModel._decode_program 4-step rms_norm -> linear -> silu_mul -> linear.
+    @dataclass(frozen=True)
+    class _Buf:
+        name: str
+
+    @dataclass(frozen=True)
+    class _Call:
+        op: str
+        inputs: tuple[str, ...]
+        outputs: tuple[str, ...]
+        weights: tuple[str, ...] = ()
+        attrs: dict[str, object] = None  # type: ignore[assignment]
+
+        def __post_init__(self) -> None:
+            if self.attrs is None:
+                object.__setattr__(self, "attrs", {})
+
+    @dataclass(frozen=True)
+    class _ProgDecl:
+        name: str
+        calls: tuple[_Call, ...]
+
+    @dataclass(frozen=True)
+    class _Manifest:
+        buffers: tuple[_Buf, ...]
+        programs: tuple[_ProgDecl, ...]
+
+    @dataclass(frozen=True)
+    class _Step:
+        fn: object
+        in_slots: tuple[int, ...]
+        out_slots: tuple[int, ...]
+        host_break: bool = False
+
+    @dataclass(frozen=True)
+    class _Lowered:
+        name: str
+        num_slots: int
+        input_slot: int
+        output_slot: int
+        steps: tuple[_Step, ...]
+        aux_tap_by_step: dict[int, tuple[int, ...]] | None = None
+
+    bindings = bind_kernel_plan(
+        KernelPolicy(use_triton=True),
+        device="cuda",
+        dtype=tensorplay.bfloat16,
+    )
+    rms_w = tensorplay.ones((h,), device=dev, dtype=tensorplay.bfloat16)
+    w_gu = tensorplay.randn((2 * inter, h), device=dev, dtype=tensorplay.bfloat16) * 0.05
+    w_dn = tensorplay.randn((h, inter), device=dev, dtype=tensorplay.bfloat16) * 0.05
+    decode_steps = (
+        _Step(fn=lambda b, c, x: F.rms_norm(x, (h,), rms_w, 1e-6), in_slots=(0,), out_slots=(1,)),
+        _Step(fn=lambda b, c, xn: F.linear(xn, w_gu), in_slots=(1,), out_slots=(2,)),
+        _Step(fn=lambda b, c, gu: bindings.core.silu_and_mul(gu), in_slots=(2,), out_slots=(3,)),
+        _Step(fn=lambda b, c, act: F.linear(act, w_dn), in_slots=(3,), out_slots=(4,)),
+    )
+    decode_prog = _Lowered(name="decode", num_slots=5, input_slot=0, output_slot=4, steps=decode_steps)
+
+    class _CudaDecodeManifestModel:
+        def __init__(self) -> None:
+            self.manifest = _Manifest(
+                buffers=(_Buf("x"), _Buf("xn"), _Buf("gu"), _Buf("act"), _Buf("out")),
+                programs=(
+                    _ProgDecl(
+                        name="decode",
+                        calls=(
+                            _Call("rms_norm", ("x",), ("xn",), ("layers.0.post_norm.weight",), {"eps": 1e-6}),
+                            _Call("linear", ("xn",), ("gu",), ("layers.0.mlp.gate_up.weight",)),
+                            _Call("silu_mul", ("gu",), ("act",)),
+                            _Call("linear", ("act",), ("out",), ("layers.0.mlp.down_proj.weight",)),
+                        ),
+                    ),
+                ),
+            )
+            self._weight_map = {
+                "layers.0.post_norm.weight": rms_w,
+                "layers.0.mlp.gate_up.weight": w_gu,
+                "layers.0.mlp.down_proj.weight": w_dn,
+            }
+            self._prefill_program = None
+            self._decode_program = decode_prog
+            self._programs = {"decode": decode_prog}
+
+        def run_decode(self, x: tensorplay.Tensor) -> tensorplay.Tensor:
+            batch = type("B", (), {"all_decode": True, "lora_slots": None})()
+            slots = [None] * self._decode_program.num_slots
+            slots[0] = x
+            for step in self._decode_program.steps:
+                args = tuple(slots[i] for i in step.in_slots)
+                slots[step.out_slots[0]] = step.fn(batch, None, *args)
+            return slots[4]
+
+    m_dec = _CudaDecodeManifestModel()
+    x4 = tensorplay.randn((4, h), device=dev, dtype=tensorplay.bfloat16)
+    with tensorplay.inference_mode():
+        expected4 = m_dec.run_decode(x4)
+
+    dec_report = compile_model(
+        m_dec,
+        policy=CompilePolicy(
+            backend="stax",
+            regions=("dense_mlp",),
+            candidate_tokens=(1024,),
+            min_tokens=1024,
+            min_speedup=1.05,
+            compile_decode=True,
+            decode_buckets=(1, 4, 8, 16),
+        ),
+        dtype="bfloat16",
+        device=dev,
+    )
+    assert dec_report.accepted == 1
+    assert m_dec._stax_manifest_decode_compiled is True
+    assert len(m_dec._decode_program.steps) == 1
+    dec_ev = dec_report.regions[0]
+    assert len(dec_ev.decode_buckets) >= 1
+    assert dec_ev.decode_speedup is not None and dec_ev.decode_speedup >= 1.05
+
+    with tensorplay.inference_mode():
+        actual4 = m_dec.run_decode(x4)
+    tensorplay.cuda.synchronize()
+    error4 = float(
+        (actual4.float() - expected4.float()).abs().max()
+        / max(float(expected4.float().abs().max()), 1.0)
+    )
+    assert error4 <= 2e-2
+    gc.collect()
+    tensorplay.cuda.empty_cache()
