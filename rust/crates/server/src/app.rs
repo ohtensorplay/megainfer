@@ -42,6 +42,10 @@ pub type SharedState = Arc<AppState>;
 pub fn build_router(state: AppState) -> Router {
     let state = Arc::new(state);
     let auth = state.auth.clone();
+    let graph_router = mega_cp_gateway::graph_routes(
+        state.graph_backend.clone(),
+        state.admin.as_ref().map(|admin| admin.gate()),
+    );
     let router = Router::new()
         .route("/health", get(health))
         .route("/api/health", get(api_health))
@@ -150,9 +154,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/stage/status", get(crate::stage_graph::stage_graph_status));
 
     // Inline base64 media can be up to ~86 MiB; the axum default of 2 MiB
-    // would reject every multimodal request before it reaches the parser.
-    let router = router.layer(DefaultBodyLimit::max(96 * 1024 * 1024));
-    let router = router.with_state(state);
+    // would reject every multimodal or vision request before it reaches the parser.
+    let router = router
+        .with_state(state)
+        .merge(graph_router)
+        .layer(DefaultBodyLimit::max(96 * 1024 * 1024));
     if auth.is_enabled() {
         // Keep auth outside the handlers: rejected requests never reach the
         // engine, and unauthenticated deployments pay no middleware cost.
@@ -221,7 +227,7 @@ async fn health(State(state): State<SharedState>) -> Response {
     Json(json!({"status": "ok"})).into_response()
 }
 
-/// Mirrors `/health` for router-worker readiness probes.
+/// Readiness probe endpoint for router-worker health checks.
 async fn ready(State(state): State<SharedState>) -> Response {
     let descriptor = state.client.descriptor().await;
     if descriptor.is_null() {
@@ -252,16 +258,7 @@ async fn metrics(State(state): State<SharedState>) -> Response {
         &state.metrics,
     ))
     .unwrap_or_else(|_| "{}".into());
-    let text = megainfer_rs::metrics::render_prometheus_metrics(&payload).unwrap_or_default();
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
-        text,
-    )
-        .into_response()
+    mega_cp_gateway::prometheus_response(&payload, "megainfer")
 }
 
 #[derive(Debug, Deserialize)]

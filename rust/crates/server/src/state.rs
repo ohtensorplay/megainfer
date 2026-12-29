@@ -3,46 +3,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub use mega_cp_gateway::auth::AuthState;
+#[cfg(test)]
+pub use mega_cp_gateway::auth::hash_api_key;
+use mega_cp_gateway::GraphRuntimeBackend;
 use megainfer_engine_client::WorkerSupervisor;
 use megainfer_tokenizer::ModelTokenizer;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
-
-pub type ApiKeyHash = [u8; 32];
-
-pub fn hash_api_key(api_key: &str) -> ApiKeyHash {
-    Sha256::digest(api_key.as_bytes()).into()
-}
-
-/// Bearer-token credentials shared by the auth middleware.
-///
-/// Keys are stored as SHA-256 digests so comparisons are fixed-length and can
-/// run in constant time. An empty set means authentication is disabled.
-#[derive(Clone)]
-pub struct AuthState {
-    api_key_hashes: Vec<ApiKeyHash>,
-}
-
-impl AuthState {
-    pub fn new(api_keys: Vec<String>) -> Self {
-        Self {
-            api_key_hashes: api_keys
-                .into_iter()
-                .filter(|key| !key.is_empty())
-                .map(|key| hash_api_key(&key))
-                .collect(),
-        }
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        !self.api_key_hashes.is_empty()
-    }
-
-    pub fn api_key_hashes(&self) -> &[ApiKeyHash] {
-        &self.api_key_hashes
-    }
-}
 
 pub struct AppState {
     pub client: Arc<WorkerSupervisor>,
@@ -72,6 +40,9 @@ pub struct AppState {
     pub weight_update: Option<Arc<crate::control_plane::WeightUpdateCoordinator>>,
     pub replica_router: Option<Arc<crate::replica_router::ReplicaRouter>>,
     pub stage_graph: Option<Arc<crate::stage_graph::StageGraphRuntime>>,
+    /// Optional stateless tensor-graph / vision runtime mounted onto `/v1/vision/infer`
+    /// and `/v1/graph/infer` on this same gateway.
+    pub graph_backend: Option<Arc<dyn GraphRuntimeBackend>>,
 }
 
 impl AppState {
@@ -131,6 +102,7 @@ impl AppState {
             weight_update: None,
             replica_router: None,
             stage_graph: None,
+            graph_backend: mega_cp_gateway::HttpGraphBackend::from_env().ok().flatten(),
         }
     }
 
@@ -175,6 +147,17 @@ impl AppState {
             let _ = graph.start();
         }
         self.stage_graph = graph;
+        self
+    }
+
+    /// Attach a `GraphRuntime` HTTP/in-process backend to `/v1/vision/infer` and `/v1/graph/infer`.
+    pub fn with_graph_backend(
+        mut self,
+        backend: Option<Arc<dyn GraphRuntimeBackend>>,
+    ) -> Self {
+        if backend.is_some() {
+            self.graph_backend = backend;
+        }
         self
     }
 

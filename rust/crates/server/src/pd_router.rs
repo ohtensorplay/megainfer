@@ -13,22 +13,11 @@ use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
+use mega_cp_gateway::filter_hop_by_hop_headers;
 use reqwest::Client;
 use serde_json::{json, Value};
 
 use crate::profiling::Profiler;
-
-const HOP_BY_HOP: &[&str] = &[
-    "connection",
-    "content-length",
-    "transfer-encoding",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "upgrade",
-];
 
 #[derive(Debug, Clone)]
 pub struct PDConfig {
@@ -86,14 +75,7 @@ impl PDRouter {
     }
 
     fn relay_headers(source: &HeaderMap) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        for (name, value) in source {
-            if HOP_BY_HOP.contains(&name.as_str()) {
-                continue;
-            }
-            headers.insert(name.clone(), value.clone());
-        }
-        headers
+        filter_hop_by_hop_headers(source)
     }
 
     fn with_kv_transfer(payload: &Value, params: Value) -> Value {

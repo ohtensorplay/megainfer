@@ -1,95 +1,22 @@
-//! Bearer-token authentication for guarded HTTP routes.
-//!
-//! An API key is optional; when configured, the server accepts one of the keys
-//! in the `Authorization: Bearer <key>` header. OPTIONS preflight requests and
-//! helper endpoints such as `/health` stay open.
+//! Bearer-token authentication for guarded HTTP routes, delegating to the
+//! shared `mega-cp-gateway::auth` middleware.
 
-use axum::Json;
-use axum::extract::{Request, State};
-use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderValue, Method, StatusCode};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
-use serde_json::json;
-use subtle::ConstantTimeEq;
-
-use crate::state::{ApiKeyHash, AuthState, hash_api_key};
-
-/// Route prefixes that expose models or mutate server state.
-const GUARDED_PREFIXES: &[&str] = &["/v1", "/v2", "/inference", "/api"];
-
-/// Helper endpoints that must stay reachable without credentials (probes,
-/// Prometheus scraping, and server introspection).
-const UNGUARDED_PATHS: &[&str] = &["/health", "/api/health", "/metrics", "/server_info"];
-
-/// Reject unauthenticated requests to guarded routes when API keys are set.
-///
-/// The middleware is only installed when keys exist, so unauthenticated local
-/// deployments keep working with no added hot-path cost.
-pub async fn authenticate_api_key(
-    State(auth): State<AuthState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if req.method() == Method::OPTIONS || !requires_auth(req.uri().path()) {
-        return next.run(req).await;
-    }
-    if verify_token(req.headers().get(AUTHORIZATION), auth.api_key_hashes()) {
-        return next.run(req).await;
-    }
-
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(json!({ "error": "Unauthorized" })),
-    )
-        .into_response()
-}
-
-fn requires_auth(path: &str) -> bool {
-    if UNGUARDED_PATHS.contains(&path) {
-        return false;
-    }
-    GUARDED_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
-}
-
-fn verify_token(authorization: Option<&HeaderValue>, api_key_hashes: &[ApiKeyHash]) -> bool {
-    let Some(authorization) = authorization else {
-        return false;
-    };
-    let Ok(authorization) = authorization.to_str() else {
-        return false;
-    };
-    let Some((scheme, token)) = authorization.split_once(' ') else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
-        return false;
-    }
-
-    let token_hash = hash_api_key(token);
-    let mut matched = false;
-    for api_key_hash in api_key_hashes {
-        matched |= constant_time_eq(&token_hash, api_key_hash);
-    }
-    matched
-}
-
-fn constant_time_eq(left: &ApiKeyHash, right: &ApiKeyHash) -> bool {
-    bool::from(left.ct_eq(right))
-}
+pub use mega_cp_gateway::auth::authenticate_api_key;
+#[cfg(test)]
+use mega_cp_gateway::auth::{constant_time_eq, requires_auth, verify_token};
 
 #[cfg(test)]
 mod tests {
-    use axum::body::{Body, to_bytes};
-    use axum::http::Request;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{HeaderValue, Request};
     use axum::middleware::from_fn_with_state;
     use axum::routing::get;
     use axum::{Json, Router};
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
     use tower::ServiceExt;
 
-    use super::{HeaderValue, authenticate_api_key, constant_time_eq, requires_auth, verify_token};
-    use crate::state::{AuthState, hash_api_key};
+    use super::{authenticate_api_key, constant_time_eq, requires_auth, verify_token};
+    use crate::state::{hash_api_key, AuthState};
 
     fn test_router(auth: AuthState) -> Router {
         Router::new()
@@ -175,6 +102,8 @@ mod tests {
         for path in [
             "/v1/models",
             "/v1/chat/completions",
+            "/v1/vision/infer",
+            "/v1/graph/infer",
             "/api/inference/load",
             "/api/models/loras",
         ] {

@@ -13,7 +13,9 @@ crate-type = ["cdylib", "rlib"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 pyo3 = { version = "0.22", features = ["extension-module"] }
-tensorplay-observability = { path = "../../tensorplay-observability/rust" }
+mega-cp-observability = { path = "../../megaControlPlane/crates/observability" }
+mega-cp-protocol = { path = "../../megaControlPlane/crates/protocol" }
+mega-cp-radix = { path = "../../megaControlPlane/crates/radix" }
 
 [dev-dependencies]
 criterion = "0.8"
@@ -60,3 +62,8 @@ megainfer-tokenizer = { path = "crates/tokenizer" }
 megainfer-renderer = { path = "crates/renderer" }
 megainfer-protocol = { path = "crates/protocol" }
 megainfer-engine-client = { path = "crates/engine-client" }
+mega-cp-protocol = { path = "../../megaControlPlane/crates/protocol" }
+mega-cp-observability = { path = "../../megaControlPlane/crates/observability" }
+mega-cp-radix = { path = "../../megaControlPlane/crates/radix" }
+mega-cp-router = { path = "../../megaControlPlane/crates/router" }
+mega-cp-gateway = { path = "../../megaControlPlane/crates/gateway" }

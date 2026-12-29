@@ -175,6 +175,10 @@ struct Args {
     /// Repeat the flag or separate keys with commas / spaces (also via MEGAINFER_API_KEY).
     #[arg(long, env = "MEGAINFER_API_KEY")]
     api_key: Vec<String>,
+    /// Optional upstream GraphRuntime HTTP base URL mounted onto `/v1/vision/infer`
+    /// and `/v1/graph/infer` on this same gateway (also via MEGA_GRAPH_RUNTIME_URL).
+    #[arg(long, env = "MEGA_GRAPH_RUNTIME_URL")]
+    graph_runtime_url: Option<String>,
 }
 
 #[tokio::main]
@@ -369,6 +373,18 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
+    let graph_backend = match args.graph_runtime_url.as_deref().map(str::trim) {
+        Some(url) if !url.is_empty() => Some(
+            std::sync::Arc::new(
+                mega_cp_gateway::HttpGraphBackend::new(
+                    url,
+                    std::time::Duration::from_secs(60),
+                )
+                .map_err(anyhow::Error::msg)?,
+            ) as std::sync::Arc<dyn mega_cp_gateway::GraphRuntimeBackend>,
+        ),
+        _ => None,
+    };
     let state = state::AppState::new(
         supervisor.clone(),
         tokenizer,
@@ -382,6 +398,7 @@ async fn main() -> anyhow::Result<()> {
     .with_control_plane(args.admin)?
     .with_replica_router(replica_router)
     .with_stage_graph(stage_graph)
+    .with_graph_backend(graph_backend)
     .with_api_keys(api_keys);
     let router = app::build_router(state);
     let address = format!("{}:{}", args.host, args.port);

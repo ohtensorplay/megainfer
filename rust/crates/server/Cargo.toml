@@ -29,3 +29,8 @@ megainfer-manifest = { workspace = true }
 megainfer-tokenizer = { workspace = true }
 megainfer-engine-client = { workspace = true }
 megainfer-protocol = { workspace = true }
+mega-cp-gateway = { workspace = true }
+mega-cp-router = { workspace = true }
+mega-cp-radix = { workspace = true }
+mega-cp-observability = { workspace = true }
+mega-cp-protocol = { workspace = true }

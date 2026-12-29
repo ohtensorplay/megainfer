@@ -5,7 +5,7 @@
 
 /// Render a nested snapshot as Prometheus text exposition 0.0.4.
 pub fn render_prometheus_metrics(payload_json: &str) -> Result<String, serde_json::Error> {
-    tensorplay_observability::render_prometheus_metrics(payload_json, "megainfer")
+    mega_cp_observability::render_prefixed_prometheus(payload_json, "megainfer")
 }
 
 #[cfg(test)]

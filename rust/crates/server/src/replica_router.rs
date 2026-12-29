@@ -1,71 +1,36 @@
-//! Opt-in stateless replica router for horizontal gateway scaling
-//! (port of `replica_router.py`). Each request is forwarded to exactly one
-//! worker; 4xx replies are relayed verbatim and only transport failures count
-//! towards worker disabling.
+//! Opt-in stateless replica router for horizontal gateway scaling, backed by
+//! `mega-cp-router::pool::WorkerPool` and `mega-cp-gateway::filter_hop_by_hop_headers`.
+//!
+//! Each request is forwarded to one worker; 4xx replies are relayed verbatim
+//! and only transport / 5xx failures count towards worker cooldown disabling.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use mega_cp_gateway::filter_hop_by_hop_headers;
+pub use mega_cp_router::pool::{
+    RoutingPolicy as Policy, WorkerEndpoint as WorkerSpec, WorkerPool,
+};
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::profiling::{milestone, Profiler};
 
-const HOP_BY_HOP: &[&str] = &[
-    "connection",
-    "content-length",
-    "transfer-encoding",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "upgrade",
-];
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Policy {
-    #[default]
-    RoundRobin,
-    LeastRequest,
-    Random,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct WorkerSpec {
-    pub url: String,
-    pub name: String,
-}
-
-impl WorkerSpec {
-    fn validate(&self) -> Result<(), String> {
-        let parsed = reqwest::Url::parse(&self.url)
-            .map_err(|_| "worker url must be an absolute http(s) URL".to_string())?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-            return Err("worker url must be an absolute http(s) URL".into());
-        }
-        if self.name.trim().is_empty() {
-            return Err("worker name must not be empty".into());
-        }
-        Ok(())
+fn validate_worker(worker: &WorkerSpec) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(&worker.url)
+        .map_err(|_| "worker url must be an absolute http(s) URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("worker url must be an absolute http(s) URL".into());
     }
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct WorkerStats {
-    pub inflight: i64,
-    pub requests: i64,
-    pub failures: i64,
-    pub consecutive_failures: i64,
-    pub disabled_until_ns: Option<u128>,
+    if worker.name.trim().is_empty() {
+        return Err("worker name must not be empty".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -123,7 +88,7 @@ impl RouterConfig {
         let mut urls = std::collections::HashSet::new();
         let mut names = std::collections::HashSet::new();
         for worker in &self.workers {
-            worker.validate()?;
+            validate_worker(worker)?;
             if !names.insert(worker.name.clone()) {
                 return Err("router worker names must be unique".into());
             }
@@ -132,7 +97,10 @@ impl RouterConfig {
             }
         }
         if self.policy != Policy::RoundRobin && self.workers.len() < 2 {
-            return Err(format!("{} policy requires two or more workers", self.policy_str()));
+            return Err(format!(
+                "{} policy requires two or more workers",
+                self.policy.as_str()
+            ));
         }
         if !self.timeout_s.is_finite() || self.timeout_s <= 0.0 || self.timeout_s > 3600.0 {
             return Err("timeout_s must be in (0, 3600]".into());
@@ -151,30 +119,23 @@ impl RouterConfig {
         }
         Ok(())
     }
-
-    fn policy_str(&self) -> &'static str {
-        match self.policy {
-            Policy::RoundRobin => "round_robin",
-            Policy::LeastRequest => "least_request",
-            Policy::Random => "random",
-        }
-    }
 }
 
 pub struct ReplicaRouter {
     config: Arc<RouterConfig>,
-    stats: Arc<Mutex<HashMap<String, WorkerStats>>>,
-    next: AtomicUsize,
+    pool: WorkerPool,
     client: Client,
 }
 
 impl ReplicaRouter {
     pub fn new(config: RouterConfig) -> Result<Self, String> {
         config.validate()?;
-        let mut stats = HashMap::new();
-        for worker in &config.workers {
-            stats.insert(worker.name.clone(), WorkerStats::default());
-        }
+        let pool = WorkerPool::new(
+            config.workers.clone(),
+            config.policy,
+            config.failure_threshold,
+            config.cooldown_s,
+        );
         let client = Client::builder()
             .timeout(Duration::from_secs_f64(config.timeout_s))
             .pool_max_idle_per_host(config.max_connections)
@@ -182,94 +143,26 @@ impl ReplicaRouter {
             .map_err(|err| format!("cannot build router HTTP client: {err}"))?;
         Ok(Self {
             config: Arc::new(config),
-            stats: Arc::new(Mutex::new(stats)),
-            next: AtomicUsize::new(0),
+            pool,
             client,
         })
     }
 
+    #[cfg(test)]
     fn enabled_workers(&self) -> Vec<usize> {
-        let now = now_ns();
-        let stats = self.stats.lock().unwrap();
-        (0..self.config.workers.len())
-            .filter(|index| {
-                stats
-                    .get(&self.config.workers[*index].name)
-                    .is_none_or(|stat| stat.disabled_until_ns.is_none_or(|until| until <= now))
-            })
-            .collect()
+        self.pool.enabled_indices()
     }
 
-    fn mark_start(&self, index: usize) {
-        let name = &self.config.workers[index].name;
-        let mut stats = self.stats.lock().unwrap();
-        if let Some(stat) = stats.get_mut(name) {
-            stat.inflight += 1;
-            stat.requests += 1;
-        }
-    }
-
+    #[cfg(test)]
     fn mark_failure(&self, index: usize) {
-        let name = &self.config.workers[index].name;
-        let mut stats = self.stats.lock().unwrap();
-        if let Some(stat) = stats.get_mut(name) {
-            stat.failures += 1;
-            stat.consecutive_failures += 1;
-            stat.inflight = (stat.inflight - 1).max(0);
-            if stat.consecutive_failures >= self.config.failure_threshold {
-                stat.disabled_until_ns =
-                    Some(now_ns() + (self.config.cooldown_s * 1e9) as u128);
-            }
-        }
-    }
-
-    fn mark_success(&self, index: usize) {
-        let name = &self.config.workers[index].name;
-        let mut stats = self.stats.lock().unwrap();
-        if let Some(stat) = stats.get_mut(name) {
-            stat.consecutive_failures = 0;
-            stat.inflight = (stat.inflight - 1).max(0);
-        }
+        self.pool.mark_failure(index);
     }
 
     fn select(&self) -> Result<usize, String> {
-        let enabled = self.enabled_workers();
-        if enabled.is_empty() {
-            return Err("no healthy replica is available".into());
-        }
-        match self.config.policy {
-            Policy::RoundRobin => Ok(enabled[self.next.fetch_add(1, Ordering::Relaxed) % enabled.len()]),
-            Policy::LeastRequest => {
-                let stats = self.stats.lock().unwrap();
-                Ok(*enabled
-                    .iter()
-                    .min_by_key(|index| {
-                        stats
-                            .get(&self.config.workers[**index].name)
-                            .map(|stat| stat.inflight)
-                            .unwrap_or(0)
-                    })
-                    .unwrap())
-            }
-            Policy::Random => Ok(enabled[rand_index() % enabled.len()]),
-        }
-    }
-
-    fn relay_headers(source: &HeaderMap) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        for (name, value) in source {
-            if HOP_BY_HOP.contains(&name.as_str()) {
-                continue;
-            }
-            headers.insert(name.clone(), value.clone());
-        }
-        headers
+        self.pool.select()
     }
 
     /// Forward one request to a single worker and relay the reply.
-    ///
-    /// Hop milestones use the same `(request_id, src, dst, chunk_id)` key as
-    /// the P/D router so `profiling::view_files` can pair them across processes.
     pub async fn route(
         &self,
         payload: Value,
@@ -278,7 +171,7 @@ impl ReplicaRouter {
     ) -> Result<Response, String> {
         let index = self.select()?;
         let worker = &self.config.workers[index];
-        self.mark_start(index);
+        self.pool.mark_start(index);
         let url = format!("{}{}", worker.url.trim_end_matches('/'), path);
         let hop_id = payload
             .get("request_id")
@@ -295,25 +188,25 @@ impl ReplicaRouter {
             .send()
             .await
             .map_err(|err| {
-                // mark_failure also releases the in-flight slot; without it a
-                // transport error would leak capacity on the chosen worker.
-                self.mark_failure(index);
+                self.pool.mark_failure(index);
                 format!("replica {} is unavailable: {err}", worker.name)
             })?;
         let status = response.status().as_u16();
-        let headers = Self::relay_headers(response.headers());
+        let headers = filter_hop_by_hop_headers(response.headers());
         if (400..500).contains(&status) {
-            // Client errors are relayed verbatim and never count against the
-            // worker: one bad request must not pollute healthy replicas.
-            self.mark_success(index);
+            self.pool.mark_success(index);
         } else if status >= 500 {
-            self.mark_failure(index);
+            self.pool.mark_failure(index);
         } else {
-            self.mark_success(index);
+            self.pool.mark_success(index);
         }
         let bytes = response.bytes().await.unwrap_or_default();
         profiler.record_hop(milestone::HOP_RECEIVED, &hop_id, "gateway", &worker.url, "request");
-        let mut out = (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), bytes.to_vec()).into_response();
+        let mut out = (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            bytes.to_vec(),
+        )
+            .into_response();
         if !headers.is_empty() {
             *out.headers_mut() = headers;
         }
@@ -335,41 +228,8 @@ impl ReplicaRouter {
     }
 
     pub fn snapshot(&self) -> Value {
-        let stats = self.stats.lock().unwrap();
-        json!({
-            "policy": self.config.policy_str(),
-            "workers": self.config.workers.iter().map(|worker| {
-                let stat = stats.get(&worker.name).cloned().unwrap_or_default();
-                json!({
-                    "name": worker.name,
-                    "url": worker.url,
-                    "inflight": stat.inflight,
-                    "requests": stat.requests,
-                    "failures": stat.failures,
-                    "consecutive_failures": stat.consecutive_failures,
-                    "disabled_until_ns": stat.disabled_until_ns,
-                })
-            }).collect::<Vec<_>>(),
-        })
+        self.pool.snapshot()
     }
-}
-
-fn now_ns() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-}
-
-fn rand_index() -> usize {
-    // Process-local pseudo-randomness is enough for worker selection.
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
-    let x = SEED.fetch_add(1, Ordering::Relaxed);
-    let mut x = x ^ (x << 13);
-    x ^= x >> 7;
-    x ^= x << 17;
-    x as usize
 }
 
 pub async fn router_ready(State(state): State<crate::app::SharedState>) -> Response {
@@ -401,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn config_validation_matches_python() {
+    fn config_validation_enforces_worker_constraints() {
         assert!(ReplicaRouter::new(config()).is_ok());
         let mut bad = config();
         bad.workers.clear();
@@ -422,7 +282,9 @@ mod tests {
     fn round_robin_selects_all_workers() {
         let router = ReplicaRouter::new(config()).unwrap();
         let mut seen = std::collections::HashSet::new();
-        for _ in 0..8 { seen.insert(router.select().unwrap()); }
+        for _ in 0..8 {
+            seen.insert(router.select().unwrap());
+        }
         assert_eq!(seen.len(), 2);
     }
 
@@ -431,8 +293,11 @@ mod tests {
         let router = ReplicaRouter::new(RouterConfig {
             cooldown_s: 0.001,
             ..config()
-        }).unwrap();
-        for _ in 0..3 { router.mark_failure(0); }
+        })
+        .unwrap();
+        for _ in 0..3 {
+            router.mark_failure(0);
+        }
         assert!(!router.enabled_workers().contains(&0));
         std::thread::sleep(Duration::from_millis(5));
         assert!(router.enabled_workers().contains(&0));
@@ -491,7 +356,7 @@ mod tests {
     async fn transport_error_releases_inflight_slot() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener); // force connection refused
+        drop(listener);
         let router = ReplicaRouter::new(RouterConfig {
             workers: vec![WorkerSpec {
                 url: format!("http://{addr}"),
