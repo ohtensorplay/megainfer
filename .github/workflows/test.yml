@@ -83,7 +83,7 @@ jobs:
           }
           spec="$TENSORPLAY_SPEC"
           if [ -z "$spec" ]; then
-            spec="$(curl -fsSL --retry 4 --retry-delay 3 --connect-timeout 20 --max-time 60 "${PIP_EXTRA_INDEX_URL%/}/tensorplay/" 2>/dev/null | python -c 'import re,sys; html=sys.stdin.read().replace("%2B","+"); vers=sorted(set(re.findall(r"tensorplay-(1\.\d+\.0\.dev\d+)\+cpu-cp312-cp312-manylinux", html))); print(f"tensorplay=={vers[-1]}+cpu" if vers else "")' || true)"
+            spec="$(curl -fsSL --retry 4 --retry-delay 3 --connect-timeout 20 --max-time 60 "${PIP_EXTRA_INDEX_URL%/}/tensorplay/" 2>/dev/null | python -c 'import re,sys; html=sys.stdin.read().replace("%2B","+"); vers=set(re.findall(r"tensorplay-(\d+\.\d+\.0(?:\.post\d+)?\.dev\d+)\+cpu-cp312-cp312-manylinux", html)); key=lambda v: (tuple(map(int, re.match(r"(\d+)\.(\d+)\.0", v).groups())), int(re.search(r"dev(\d+)", v).group(1)), int(m.group(1)) if (m:=re.search(r"post(\d+)", v)) else 0); print(f"tensorplay=={max(vers, key=key)}+cpu" if vers else "")' || true)"
           fi
           if [ -n "$spec" ]; then
             echo "Installing TensorPlay spec: $spec"

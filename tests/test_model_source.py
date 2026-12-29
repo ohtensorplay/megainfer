@@ -173,9 +173,12 @@ def test_download_cli_uses_official_sdk_and_prints_path(tmp_path, monkeypatch, c
     assert capsys.readouterr().out.strip() == str(tmp_path / "snapshot")
 
 
-def test_download_cli_default_repo() -> None:
-    args = download.build_parser().parse_args([])
-    assert args.repo_id == "Nanbeige/Nanbeige4.2-3B"
+def test_download_cli_requires_repo_id_and_defaults_source_to_auto() -> None:
+    with pytest.raises(SystemExit) as exc:
+        download.build_parser().parse_args([])
+    assert exc.value.code == 2
+    args = download.build_parser().parse_args(["hf:Qwen/Qwen3-8B"])
+    assert args.repo_id == "hf:Qwen/Qwen3-8B"
     assert args.source == "auto"
 
 
