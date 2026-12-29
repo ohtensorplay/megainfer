@@ -2,8 +2,22 @@ name: Lint
 
 on:
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "devdoc/**"
+      - "**/*.md"
+      - "AGENTS.md"
+      - "LICENSE*"
+      - "NOTICE"
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "devdoc/**"
+      - "**/*.md"
+      - "AGENTS.md"
+      - "LICENSE*"
+      - "NOTICE"
   workflow_dispatch:
 
 permissions:

@@ -29,6 +29,7 @@ FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS builder
 ARG PYTHON_VERSION
 ARG RUST_VERSION
 ARG OBSERVABILITY_SHA=6f27f0eb3d99db00f15a765839b348589dcb7d40
+ARG MEGATRAIN_REF=main
 # TensorPlay is served from its PEP 503 index, not public PyPI. Override to a
 # mirror via build-arg if needed; TENSORPLAY_SPEC can pin a specific wheel.
 ARG PIP_INDEX_URL
@@ -70,8 +71,11 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # The Rust workspace links tensorplay-observability as a sibling path and the
 # Python package is not on the index yet; vendor it at the pinned commit.
+# mega-model lives inside ohtensorplay/megatrain/packages/mega-model and is not
+# published to PyPI yet; clone it alongside observability.
 RUN git clone https://github.com/ohtensorplay/tensorplay-observability.git /tensorplay-observability \
-    && git -C /tensorplay-observability checkout "${OBSERVABILITY_SHA}"
+    && git -C /tensorplay-observability checkout "${OBSERVABILITY_SHA}" \
+    && git clone --depth 1 --branch "${MEGATRAIN_REF}" https://github.com/ohtensorplay/megatrain.git /megatrain
 
 WORKDIR /src
 
@@ -91,6 +95,7 @@ RUN uv venv --python "python${PYTHON_VERSION}" /opt/venv \
         nvidia-nccl-cu13 \
     && uv pip install --pre --python /opt/venv/bin/python "${TENSORPLAY_SPEC}" \
     && uv pip install --pre --python /opt/venv/bin/python /tensorplay-observability \
+    && uv pip install --pre --python /opt/venv/bin/python /megatrain/packages/mega-model \
     && uv pip install --pre --python /opt/venv/bin/python . \
     && /opt/venv/bin/python -c "import megainfer, tensorplay; print('megainfer OK')" \
     && cargo build --release --manifest-path rust/Cargo.toml -p megainfer-server \
