@@ -3626,9 +3626,6 @@ class Engine:
                 self._weight_update_counter += 1
                 self.cache_manager.invalidate_prefix_cache()
                 self.vision_cache.reset()
-        sleep_mm = getattr(self.model, "sleep_multimodal_towers", None)
-        if callable(sleep_mm):
-            sleep_mm(offload_weights=(level >= 2))
         self._sleep_level = 0
         return {
             "ok": True,
