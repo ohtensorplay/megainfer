@@ -20,7 +20,7 @@ from mega_models.physics.modules import (
     PhysicsGroundedWorldModel,
     UniversalNeuralOperator,
 )
-from mega_recipes.physics import (
+from megainfer_recipes.physics import (
     FieldStreamCodec,
     FieldStreamError,
     PhysicsFieldRuntime,

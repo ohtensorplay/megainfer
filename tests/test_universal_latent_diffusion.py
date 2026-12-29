@@ -29,7 +29,7 @@ from mega_models.diffusion.cache import (
     UNetStageCacheConfig,
     UNetStageCacheContext,
 )
-from mega_recipes.diffusion.engine import (
+from megainfer_recipes.diffusion.engine import (
     DiffusionEngine,
     UNetReconstructRequest,
 )

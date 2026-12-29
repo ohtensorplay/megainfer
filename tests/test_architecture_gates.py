@@ -13,8 +13,8 @@ import tensorplay as tp
 
 MEGAINFER_ROOT = Path(__file__).resolve().parents[1]
 MEGAINFER_SRC = MEGAINFER_ROOT / "src" / "megainfer"
-MEGAMODEL_SRC = MEGAINFER_ROOT.parent / "megaModel" / "src"
-MEGARECIPE_SRC = MEGAINFER_ROOT.parent / "megaRecipe" / "src"
+MEGAMODEL_SRC = MEGAINFER_ROOT.parent / "megaTrain" / "packages" / "mega-model" / "src"
+MEGAINFER_RECIPES_SRC = MEGAINFER_ROOT / "recipes" / "src"
 
 
 def _top_level_imports(py_file: Path) -> set[str]:
@@ -42,14 +42,46 @@ def _all_imports(py_file: Path) -> set[str]:
 
 
 def test_megainfer_acyclic_dag_and_zero_forbidden_imports() -> None:
-    """megaInfer must never import megatrain, megarl, mega_recipes, fastapi, uvicorn, or refs."""
-    forbidden = {"megatrain", "megarl", "mega_recipes", "fastapi", "uvicorn", "refs"}
+    """megaInfer must never import megatrain, megarl, recipe packs, fastapi, uvicorn, or refs."""
+    forbidden = {
+        "megatrain",
+        "megarl",
+        "mega_recipes",
+        "megainfer_recipes",
+        "megarl_recipes",
+        "fastapi",
+        "uvicorn",
+        "refs",
+    }
     violations: list[str] = []
     for py in sorted(MEGAINFER_SRC.rglob("*.py")):
         bad = _all_imports(py) & forbidden
         if bad:
             violations.append(f"{py.relative_to(MEGAINFER_ROOT)}: {sorted(bad)}")
     assert not violations, f"Forbidden imports in megaInfer: {violations}"
+
+
+def test_mega_model_package_has_zero_runtime_imports() -> None:
+    """Isolated Layer 2 megaTrain/packages/mega-model must never import any Mega runtime or recipe."""
+    if not MEGAMODEL_SRC.is_dir():
+        return
+    forbidden = {
+        "megainfer",
+        "megatrain",
+        "megarl",
+        "megainfer_recipes",
+        "megarl_recipes",
+        "fastapi",
+        "uvicorn",
+        "triton",
+        "refs",
+    }
+    violations: list[str] = []
+    for py in sorted(MEGAMODEL_SRC.rglob("*.py")):
+        bad = _all_imports(py) & forbidden
+        if bad:
+            violations.append(f"{py.relative_to(MEGAMODEL_SRC)}: {sorted(bad)}")
+    assert not violations, f"Runtime coupling in megaTrain/packages/mega-model: {violations}"
 
 
 def test_megainfer_contracts_has_no_nn_module_zoo() -> None:

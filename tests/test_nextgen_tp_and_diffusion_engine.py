@@ -47,7 +47,7 @@ from megainfer.megainfer_rs import decode_replica_frame_header
 from megainfer.models.registry import load_native_model
 from megainfer.runtime.batch import BatchPhase, ExecutionBatch
 from megainfer.runtime.cache import PagedKVCache
-from mega_recipes.diffusion.engine import (
+from megainfer_recipes.diffusion.engine import (
     AvatarStreamRequest,
     DiffusionEngine,
     DiffusionGenerationRequest,

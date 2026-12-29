@@ -38,7 +38,7 @@
 MegaInfer is the stateful **`TokenRuntime`** (LLM / MoE / Hybrid-GDN / VLM / Embeddings inference & serving engine) of the **[TensorPlay](https://github.com/bluemoon-o2/TensorPlay) Mega ecosystem**. Built around a Manifest-First, Day-0 execution model and a shared Rust control plane, it targets low-latency, high-throughput online serving across heterogeneous accelerators without carrying legacy framework baggage.
 
 - ⚡ **Fast**: Continuous batching, paged KV + Rust Radix prefix cache, unified `tp.accelerator.Graph()` decode replay, and dynamic Stax megakernel prefill lowering.
-- 🪶 **Lean & Acyclic**: Strictly scoped to stateful token serving and embeddings — stateless model definitions live in [megaModel](https://github.com/ohtensorplay/megamodel), domain runtimes (Diffusion, Embodied VLA, Physics, CUA) live in [megaRecipe](https://github.com/ohtensorplay/megarecipe), and HTTP/IPC/Radix control plane lives in [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane).
+- 🪶 **Lean & Acyclic**: Strictly scoped to stateful token serving and embeddings inside the 3-product-repo Mega topology (`megaInfer`, `megaTrain`, `megaRL`) — stateless model definitions live in the isolated sub-package `megaTrain/packages/mega-model` (`mega-model`), optional inference domain packs (Diffusion, Embodied VLA, Physics, CUA) live in `megaInfer/recipes/` (`megainfer-recipes`, never imported by core `src/megainfer/`), and the shared Rust HTTP/IPC/Radix control plane lives in `megaInfer/rust/control-plane/`.
 - 🌐 **Multi-Accelerator by Construction**: Dispatches core kernels through Layer 0 `tensorplay.ops.mega` (CUDA, MetaX C550, Hygon DCU, Ascend NPU, Moore Threads MUSA, Cambricon MLU, Enflame GCU) with zero mandatory Triton lock-in (`[cuda]` extra is optional).
 - 🔌 **Compatible**: OpenAI Chat/Completions/Responses/Embeddings, Anthropic Messages, Decisions, and mounted `/v1/vision/infer` & `/v1/graph/*` routes on one Rust Axum gateway.
 
@@ -50,12 +50,12 @@ MegaInfer is the stateful **`TokenRuntime`** (LLM / MoE / Hybrid-GDN / VLM / Emb
 
 MegaInfer sits at **Layer 1 (`TokenRuntime`)** inside the 4-layer acyclic Mega ecosystem:
 
-| Layer | Repository | Responsibility |
+| Layer | Location (3 Mega Product Repos) | Responsibility |
 | --- | --- | --- |
-| **Layer 3 — Recipes** | [megaRecipe](https://github.com/ohtensorplay/megarecipe) (`mega-recipe`) | Diffusion/Avatar, Embodied VLA, Physics NO, CUA, dLLM RL, RL envs |
-| **Layer 2 — Models** | [megaModel](https://github.com/ohtensorplay/megamodel) (`mega-model`) | Pure-stdlib `mega_spec` schemas + pure-TensorPlay `mega_models` modules |
-| **Layer 1 — TokenRuntime** | **MegaInfer** (this repo) | `ManifestModel`, continuous batching, KV cache/offload, multi-LoRA, dynamic Stax lowering, embedded `GraphRuntime` for VLM towers |
-| **Plane 0.5 — Control & Telemetry** | [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane) · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) | Shared Rust Axum gateway, MGLM/MGRL framing, `mega-cp-radix`, `/v1/vision/infer` & `/v1/graph/*`, Prometheus metrics, `tp_observability.search` evidence locks |
+| **Layer 3 — Recipes** | `megaInfer/recipes/` (`megainfer-recipes`) · `megaRL/recipes/` (`megarl-recipes`) | Optional isolated domain packs: Diffusion/Avatar, Embodied VLA, Physics NO, CUA, dLLM RL, RL envs |
+| **Layer 2 — Models** | `megaTrain/packages/mega-model/` (`mega-model`) | Pure-stdlib `mega_spec` schemas + pure-TensorPlay `mega_models` modules (zero runtime deps) |
+| **Layer 1 — TokenRuntime** | **MegaInfer** (`src/megainfer/`) | `ManifestModel`, continuous batching, KV cache/offload, multi-LoRA, dynamic Stax lowering, embedded `GraphRuntime` for VLM towers |
+| **Plane 0.5 — Control & Telemetry** | `megaInfer/rust/control-plane/` · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) | Shared Rust Axum gateway, MGLM/MGRL framing, `mega-cp-radix`, `/v1/vision/infer` & `/v1/graph/*`, Prometheus metrics, `tp_observability.search` evidence locks |
 | **Layer 0 — Substrate** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | `p10`/`tpx`, `tensorplay.ops.mega` (13 ops), `tp.accelerator.Graph()`, `SlabPagedCache`/VMM, `tensorplay.serve.GraphRuntime`, Stax compiler, Hub v2 `tensorplay.vision` |
 
 <p align="center">
@@ -89,7 +89,7 @@ Architectural boundaries are enforced automatically by `tests/test_architecture_
 - **Zero-search hot path**: manifests, kernel bindings, and `tp_observability.search` evidence locks are verified at cold start; the serving hot path performs zero online search.
 
 ### Unified Rust Control Plane & Serving Protocols
-- **Single Rust Axum Gateway** (`megainfer-server`, built on [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane)): owns HTTP, constant-time SHA-256 Bearer auth, tokenization, Jinja chat rendering, SSE streaming, tool-call parsing, admission microbatching, and Prometheus `/metrics` with zero Python HTTP/GIL overhead.
+- **Single Rust Axum Gateway** (`megainfer-server`, built on `rust/control-plane/`): owns HTTP, constant-time SHA-256 Bearer auth, tokenization, Jinja chat rendering, SSE streaming, tool-call parsing, admission microbatching, and Prometheus `/metrics` with zero Python HTTP/GIL overhead.
 - **Complete protocols**: OpenAI Chat Completions, Completions, Responses, Embeddings (`/v1/embeddings`), Anthropic Messages (`/v1/messages`), Decisions (`/v1/systemone`, `/v1/decisions`), LoRA lifecycle, and mounted `GraphRuntime` endpoints (`/v1/vision/infer`, `/v1/graph/*` via `--graph-runtime-url`).
 - **Production ready**: engine-level structured JSON decoding, SSRF-protected remote media fetching via sealed `memfd` + `SCM_RIGHTS`, P/D disaggregation routing, and `tensorplay-observability` metrics/tracing.
 
@@ -221,7 +221,7 @@ Measured on 2026-12-25 on **1× MetaX C550 (`Mars X203`, 64 GB HBM2e, 1,500 GB/s
 - [Architecture](docs/design/architecture.md) · [Rust Frontend & Control Plane](docs/design/rust-frontend.md) · [Stax Compile Backend](docs/design/compile-backend.md)
 - [Scheduler](docs/design/scheduler.md) · [KV Cache](docs/design/kv-cache.md) · [ExecutionPlan](docs/design/execution-plan.md)
 - [Multi-LoRA](docs/design/lora.md) · [Structured output](docs/design/structured-output.md) · [Observability](docs/design/observability.md)
-- Ecosystem repos: [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane) · [megaModel](https://github.com/ohtensorplay/megamodel) · [megaRecipe](https://github.com/ohtensorplay/megarecipe) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaRL](https://github.com/ohtensorplay/megarl)
+- Ecosystem repos: [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [megaInfer](https://github.com/ohtensorplay/megainfer) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaRL](https://github.com/ohtensorplay/megarl) · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)
 
 ---
 

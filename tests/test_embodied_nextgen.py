@@ -39,7 +39,7 @@ from mega_models.embodied.modules import (
     rtc_prefix_weights,
 )
 from mega_models.diffusion.cache import RollingTemporalCacheConfig
-from mega_recipes.embodied.runtime import (
+from megainfer_recipes.embodied.runtime import (
     DualSystemPolicyRuntime,
     DualSystemRuntimeConfig,
     PolicyStreamCodec,

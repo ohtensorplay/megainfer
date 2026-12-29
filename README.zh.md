@@ -38,7 +38,7 @@
 MegaInfer 是 **[TensorPlay](https://github.com/bluemoon-o2/TensorPlay) Mega 生态**中专注于有状态序列生成的 **`TokenRuntime`**（LLM / MoE / 混合 GDN / VLM / Embeddings 推理与服务引擎）。以 Manifest-First Day-0 架构与共享 Rust 控制面为核心，面向多芯片低延迟、高吞吐线上服务，不背负旧框架包袱。
 
 - ⚡ **快**：连续批处理、Paged KV + Rust Radix 前缀缓存、统一 `tp.accelerator.Graph()` 解码图回放、以及动态 Stax Megakernel 预填充下沉。
-- 🪶 **极简无环**：严格聚焦有状态 Token 推理与嵌入——纯模型定义与 Schema 位于 [megaModel](https://github.com/ohtensorplay/megamodel)，扩散 / 具身 VLA / 物理算子 / CUA 等领域运行时位于 [megaRecipe](https://github.com/ohtensorplay/megarecipe)，HTTP / IPC / Radix 控制面由 [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane) 统一承载。
+- 🪶 **极简无环**：在 3 个 Mega 产品仓（`megaInfer`、`megaTrain`、`megaRL`）内严格聚焦有状态 Token 推理与嵌入——纯模型定义与 Schema 位于独立子包 `megaTrain/packages/mega-model`（`mega-model`），可选扩散 / 具身 VLA / 物理算子 / CUA 领域运行时位于 `megaInfer/recipes/`（`megainfer-recipes`，核心 `src/megainfer/` 严禁反向导入），共享 Rust HTTP / IPC / Radix 控制面位于 `megaInfer/rust/control-plane/`。
 - 🌐 **天生跨芯**：核心原语通过 Layer 0 `tensorplay.ops.mega` 统一分派（支持 NVIDIA CUDA、沐曦 MetaX C550、海光 DCU、昇腾 NPU、摩尔线程 MUSA、寒武纪 MLU、燧原 GCU），无强绑定 Triton 锁死（`[cuda]` 为可选 extra）。
 - 🔌 **协议完整**：一套 Rust Axum 网关统一提供 OpenAI Chat / Completions / Responses / Embeddings、Anthropic Messages、决策模型接口，以及挂载的 `/v1/vision/infer` 与 `/v1/graph/*`。
 
@@ -50,12 +50,12 @@ MegaInfer 是 **[TensorPlay](https://github.com/bluemoon-o2/TensorPlay) Mega 生
 
 MegaInfer 位于 Mega 生态的 **Layer 1（`TokenRuntime`）**：
 
-| 层次 | 仓库 | 职责 |
+| 层次 | 落点（3 个 Mega 产品仓） | 职责 |
 | --- | --- | --- |
-| **Layer 3 — 领域配方** | [megaRecipe](https://github.com/ohtensorplay/megarecipe)（`mega-recipe`） | 扩散/Avatar、具身 VLA、物理神经算子、CUA、dLLM RL 与领域环境 |
-| **Layer 2 — 模型资产** | [megaModel](https://github.com/ohtensorplay/megamodel)（`mega-model`） | 纯标准库 `mega_spec` 数据契约 + 纯 TensorPlay `mega_models` 模块库 |
-| **Layer 1 — TokenRuntime** | **MegaInfer**（本仓库） | `ManifestModel`、连续批处理、KV 缓存与卸载、多 LoRA、动态 Stax 下沉、内嵌 `GraphRuntime` 视觉/音频塔 |
-| **Plane 0.5 — 控制与可观测** | [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane) · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) | 共享 Rust Axum 网关、MGLM/MGRL 帧协议、`mega-cp-radix`、`/v1/vision/infer` 与 `/v1/graph/*`、Prometheus 指标、`tp_observability.search` 证据锁 |
+| **Layer 3 — 领域配方** | `megaInfer/recipes/`（`megainfer-recipes`）· `megaRL/recipes/`（`megarl-recipes`） | 可选独立领域包：扩散/Avatar、具身 VLA、物理神经算子、CUA、dLLM RL 与领域环境 |
+| **Layer 2 — 模型资产** | `megaTrain/packages/mega-model/`（`mega-model`） | 纯标准库 `mega_spec` 数据契约 + 纯 TensorPlay `mega_models` 模块库（零运行时依赖） |
+| **Layer 1 — TokenRuntime** | **MegaInfer**（`src/megainfer/`） | `ManifestModel`、连续批处理、KV 缓存与卸载、多 LoRA、动态 Stax 下沉、内嵌 `GraphRuntime` 视觉/音频塔 |
+| **Plane 0.5 — 控制与可观测** | `megaInfer/rust/control-plane/` · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) | 共享 Rust Axum 网关、MGLM/MGRL 帧协议、`mega-cp-radix`、`/v1/vision/infer` 与 `/v1/graph/*`、Prometheus 指标、`tp_observability.search` 证据锁 |
 | **Layer 0 — 统一底座** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | `p10`/`tpx`、`tensorplay.ops.mega`（13 个核心原语）、`tp.accelerator.Graph()`、`SlabPagedCache`/VMM、`tensorplay.serve.GraphRuntime`、Stax 编译器、Hub v2 `tensorplay.vision` |
 
 <p align="center">
@@ -89,7 +89,7 @@ MegaInfer 位于 Mega 生态的 **Layer 1（`TokenRuntime`）**：
 - **冷路径验证优先**：manifest、算子绑定与 `tp_observability.search` 证据锁在冷启动完成校验，请求热路径零在线搜索。
 
 ### 统一 Rust 控制面与服务协议
-- **单一 Rust Axum 网关**（`megainfer-server`，基于 [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane)）：独占 HTTP、常量时间 SHA-256 Bearer 鉴权、分词、Jinja 模板渲染、SSE 流式输出、工具调用解析、微批合并与 Prometheus `/metrics`，彻底移除 Python HTTP/GIL 开销。
+- **单一 Rust Axum 网关**（`megainfer-server`，基于 `rust/control-plane/`）：独占 HTTP、常量时间 SHA-256 Bearer 鉴权、分词、Jinja 模板渲染、SSE 流式输出、工具调用解析、微批合并与 Prometheus `/metrics`，彻底移除 Python HTTP/GIL 开销。
 - **完整协议与挂载路由**：OpenAI Chat / Completions / Responses / Embeddings、Anthropic Messages、决策模型端点（`/v1/systemone`、`/v1/decisions`）、LoRA 运行时管理，以及通过 `--graph-runtime-url` 挂载的 `/v1/vision/infer` 与 `/v1/graph/*`。
 - **生产就绪**：引擎级 JSON 约束解码、带 SSRF 防护的 sealed `memfd` + `SCM_RIGHTS` 媒体传输、PD 分离路由与 `tensorplay-observability` 指标追踪。
 
@@ -217,7 +217,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 - [架构](docs/design/architecture.md) · [Rust 前端与共享控制面](docs/design/rust-frontend.md) · [Stax 编译后端](docs/design/compile-backend.md)
 - [调度器](docs/design/scheduler.md) · [KV Cache](docs/design/kv-cache.md) · [ExecutionPlan](docs/design/execution-plan.md)
 - [多 LoRA](docs/design/lora.md) · [结构化输出](docs/design/structured-output.md) · [可观测性](docs/design/observability.md)
-- 生态仓库：[TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane) · [megaModel](https://github.com/ohtensorplay/megamodel) · [megaRecipe](https://github.com/ohtensorplay/megarecipe) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaRL](https://github.com/ohtensorplay/megarl)
+- 生态仓库：[TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [megaInfer](https://github.com/ohtensorplay/megainfer) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaRL](https://github.com/ohtensorplay/megarl) · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)
 
 ---
 

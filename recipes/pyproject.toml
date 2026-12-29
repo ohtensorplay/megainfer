@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "megainfer-recipes"
+version = "0.1.0"
+description = "Optional domain inference and edge export recipes (Diffusion, Embodied VLA, Physics, CUA) isolated from core MegaInfer TokenRuntime"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "mega-model>=0.1.0",
+    "tensorplay>=1.3.0.dev0,<2",
+]
+
+[project.optional-dependencies]
+export = ["numpy>=1.24"]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["megainfer_recipes*"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]

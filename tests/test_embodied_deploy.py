@@ -22,8 +22,8 @@ from mega_models.embodied.modules import (
     ActionConditionedJEPA,
     AsymmetricActorCritic,
 )
-from mega_recipes.embodied.runtime import PolicyStreamCodec
-from mega_recipes.embodied.export import (
+from megainfer_recipes.embodied.runtime import PolicyStreamCodec
+from megainfer_recipes.embodied.export import (
     DeployableJEPAStep,
     DeployableLocomotionActor,
     export_embodied_bundle,

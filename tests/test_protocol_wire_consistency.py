@@ -16,7 +16,7 @@ from megainfer import megainfer_rs
 
 ROOT = Path(__file__).resolve().parents[1]
 PY_PROTOCOL = (ROOT / "src/megainfer/gateway/protocol.py").read_text()
-RS_MGLM = (ROOT.parent / "megaControlPlane/crates/protocol/src/mglm.rs").read_text()
+RS_MGLM = (ROOT / "rust/control-plane/crates/protocol/src/mglm.rs").read_text()
 RS_PYO3 = (ROOT / "rust/src/frames.rs").read_text()
 RS_PROTOCOL = (ROOT / "rust/crates/protocol/src/lib.rs").read_text()
 

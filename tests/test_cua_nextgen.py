@@ -22,7 +22,7 @@ from mega_spec.cua import (
     parse_cua_actions,
     smart_resize_dimensions,
 )
-from mega_recipes.cua.runtime import (
+from megainfer_recipes.cua.runtime import (
     CUAActionPacket,
     CUAFrameCodec,
     CUARuntimeConfig,
