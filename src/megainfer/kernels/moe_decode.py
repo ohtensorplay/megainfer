@@ -144,6 +144,23 @@ def routed_moe_decode(
     token_count, hidden_size = hidden_states.shape
     top_k = topk_ids.shape[1]
     intermediate_size = gate_up_weight.shape[1] // 2
+    # For multi-token batches (B >= 2), expert-grouped Tensor Core execution
+    # avoids redundant per-token expert weight reloads and scalar-FMA reduction.
+    if (
+        token_count >= 2
+        and 1 <= top_k <= 32
+        and hidden_states.device.type == "cuda"
+        and hidden_states.dtype in (tensorplay.bfloat16, tensorplay.float16)
+    ):
+        from megainfer.kernels.moe_grouped import routed_moe_grouped_tensorcore
+
+        return routed_moe_grouped_tensorcore(
+            hidden_states,
+            gate_up_weight,
+            down_weight,
+            topk_ids,
+            topk_weights,
+        )
     intermediate = tensorplay.empty(
         (token_count, top_k, intermediate_size),
         dtype=hidden_states.dtype,

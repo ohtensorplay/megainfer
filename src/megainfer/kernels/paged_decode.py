@@ -509,6 +509,21 @@ def paged_decode_attention(
             return output
     if output is None:
         output = tensorplay.empty_like(query)
+    if gqa_decode_supported(query, key_cache, num_kv_heads, quant):
+        # One program per K/V head so the cache is streamed once, not once per
+        # query head; bypass quantized scale/metadata prep on the hot path.
+        gqa_decode_attention(
+            query,
+            key_cache,
+            value_cache,
+            block_tables,
+            sequence_lengths,
+            page_size,
+            output=output,
+            scale=softmax_scale,
+            sliding_window=sliding_window,
+        )
+        return output
     key_scale = kv_scale_of(key_cache)
     value_scale = kv_scale_of(value_cache)
     head_scale_k = head_scale_tensor(
@@ -542,30 +557,17 @@ def paged_decode_attention(
         "head_scale_v_ptr": head_scale_v,
     }
     block_d = triton.next_power_of_2(head_dim)
-    if gqa_decode_supported(query, key_cache, num_kv_heads, quant):
-        # One program per K/V head so the cache is streamed once, not once per
-        # query head.
-        gqa_decode_attention(
-            query,
-            key_cache,
-            value_cache,
-            block_tables,
-            sequence_lengths,
-            page_size,
-            output=output,
-            scale=softmax_scale,
-            sliding_window=sliding_window,
-        )
-        return output
     max_sequence_length = block_tables.shape[1] * page_size
     # Split-K exists to fill the GPU when there are few (batch x head)
     # programs; with enough of them it only adds partial buffers and a second
-    # launch.  Aim for ~256 concurrent programs.
+    # launch. Scale up to 32 splits for long contexts to saturate wide SMs.
     programs = query.shape[0] * num_query_heads
     num_splits = 1
     if programs < 256:
         wanted = triton.next_power_of_2(max(1, 256 // programs))
-        num_splits = min(8, wanted)
+        split_cap = 32 if max_sequence_length >= 1024 else 8
+        max_useful = max(1, max_sequence_length // 64)
+        num_splits = min(split_cap, max_useful, wanted)
     if num_splits <= 1:
         if max_sequence_length <= 512:
             if query.shape[0] == 1 and max_sequence_length > 128:
@@ -640,7 +642,7 @@ def paged_decode_attention(
         num_splits=num_splits,
         scale=softmax_scale,
         BLOCK_D=block_d,
-        BLOCK_N=32,
+        BLOCK_N=64 if max_sequence_length >= 512 else 32,
         SLIDING_WINDOW=int(sliding_window),
         **common,
         num_warps=4,

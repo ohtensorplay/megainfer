@@ -396,16 +396,18 @@ def paged_prefill_attention(
     softmax_scale = base_scale / head_dim if use_rht else base_scale
 
     # Fast native paged FlashAttention v2 path for unquantized BF16/FP16 causal
-    # prefill. Enabled automatically on backends that natively handle the
-    # active page size (MetaX/HPCC libhcFlashAttn supports page_size=16; CUDA
-    # fused paged schedules require page_size>=64), or when forced via env.
+    # prefill. Enabled automatically whenever page_size is a multiple of 16
+    # (>= 16) on CUDA/MetaX devices, or when forced via env.
     _fa_env = os.environ.get("MEGAINFER_FLASH_PAGED_PREFILL")
     _use_flash_paged = (
         _fa_env == "1"
         or (
             _fa_env != "0"
             and query.device.type == "cuda"
-            and (page_size >= 64 or _is_metax_cuda_device(query.device))
+            and (
+                (page_size >= 16 and (page_size % 16) == 0)
+                or _is_metax_cuda_device(query.device)
+            )
         )
     )
     if (
@@ -498,16 +500,24 @@ def paged_prefill_attention(
 
     max_query_length = max(query_lengths)
     query_per_kv = num_query_heads // num_kv_heads
-    # Group query heads that share K/V so each tensor-core program loads
-    # the packed page tile once. Keep the existing geometry for other models.
+    block_d = triton.next_power_of_2(head_dim)
+    # Group query heads that share K/V for relative-logit models; for standard
+    # large causal prefill (quantized KV or Triton fallback), widen the tile to
+    # 32x64 so each program amortizes paged K/V gather across 2x more queries.
     block_g = (
         triton.next_power_of_2(query_per_kv)
         if relative_extent and 1 < query_per_kv <= 4
         else 1
     )
-    query_tile = 16
-    block_n = 64 if relative_extent else 32
-    block_d = triton.next_power_of_2(head_dim)
+    if relative_extent:
+        query_tile = 16
+        block_n = 64
+    elif max_query_length >= 32 and block_d <= 128 and not native:
+        query_tile = 32
+        block_n = 64
+    else:
+        query_tile = 16
+        block_n = 32
     grid = (
         len(query_lengths),
         num_kv_heads if block_g > 1 else num_query_heads,

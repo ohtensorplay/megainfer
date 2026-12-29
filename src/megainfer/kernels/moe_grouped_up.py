@@ -121,32 +121,34 @@ def _grouped_moe_up_kernel(
                     other=0.0,
                 )
             expert_base = (
-                expert_index * 2 * intermediate_size * hidden_size
+                expert_index.to(tl.int64) * 2 * intermediate_size * hidden_size
             )
             gate_offsets = (
                 expert_base
-                + column_offsets[None, :] * hidden_size
-                + current_k[:, None]
+                + column_offsets[:, None] * hidden_size
+                + current_k[None, :]
             )
             up_offsets = (
                 expert_base
-                + (intermediate_size + column_offsets[None, :])
+                + (intermediate_size + column_offsets[:, None])
                 * hidden_size
-                + current_k[:, None]
+                + current_k[None, :]
             )
-            weight_mask = k_mask[:, None] & column_mask[None, :]
+            weight_mask = column_mask[:, None] & k_mask[None, :]
             gate_weight = tl.load(
                 gate_up_weight_ptr + gate_offsets,
                 mask=weight_mask,
                 other=0.0,
+                eviction_policy="evict_first",
             )
             up_weight = tl.load(
                 gate_up_weight_ptr + up_offsets,
                 mask=weight_mask,
                 other=0.0,
+                eviction_policy="evict_first",
             )
-            gate_accumulator += tl.dot(hidden, gate_weight)
-            up_accumulator += tl.dot(hidden, up_weight)
+            gate_accumulator = tl.dot(hidden, tl.trans(gate_weight), gate_accumulator)
+            up_accumulator = tl.dot(hidden, tl.trans(up_weight), up_accumulator)
             k_start += BLOCK_K
         activated = (
             gate_accumulator

@@ -81,7 +81,12 @@ def routed_moe_grouped_tensorcore(
             raise ValueError("MoE workspace lacks a route reduction buffer")
         compact = token_count >= workspace.compact_min_tokens
     else:
-        compact = token_count >= 512
+        # Use compact routing for mid-batch multi-expert launches when no
+        # preallocated padded workspace is supplied so temporary VRAM stays
+        # O(route_count) instead of O(num_experts * route_count).
+        compact = (not fused_router) and (
+            token_count >= 512 or (num_experts >= 16 and route_count >= 16)
+        )
     if fused_router and compact:
         raise ValueError("fused grouped router requires a noncompact route")
     expert_capacity = route_count if compact else num_experts * route_count
@@ -232,28 +237,40 @@ def routed_moe_grouped_tensorcore(
     dynamic_blocks = compact or route_count > 16
     apply_route_weight = not (fused_router and normalize_router)
     if compact:
-        large_compact = route_count > 4096
-        up_block_m = 128 if large_compact else 64
-        up_block_n = 64 if large_compact else 128
-        up_block_k = 64
-        up_warps = 4
-        up_stages = 3
-        down_block_m = 64
-        down_block_n = 128
-        down_block_k = 32
-        down_warps = 4
-        down_stages = 3
+        if route_count <= 256:
+            up_block_m = 16
+            up_block_n = 32 if intermediate_size <= 1536 else 64
+            up_block_k = 128
+            up_warps = 4
+            up_stages = 2
+            down_block_m = 16
+            down_block_n = 64
+            down_block_k = 128
+            down_warps = 4
+            down_stages = 2
+        else:
+            large_compact = route_count > 4096
+            up_block_m = 128 if large_compact else 64
+            up_block_n = 64 if large_compact else 128
+            up_block_k = 64
+            up_warps = 4
+            up_stages = 3
+            down_block_m = 64
+            down_block_n = 128
+            down_block_k = 32
+            down_warps = 4
+            down_stages = 3
     else:
         up_block_m = 16
         up_block_n = 64 if route_count <= 16 else 32
-        up_block_k = 64
+        up_block_k = 128 if route_count <= 256 else 64
         up_warps = 8 if route_count <= 16 else 4
-        up_stages = 3
+        up_stages = 2 if route_count <= 256 else 3
         down_block_m = 16 if route_count <= 64 else 32
-        down_block_n = 32
+        down_block_n = 64 if route_count <= 256 else 32
         down_block_k = 128
         down_warps = 4
-        down_stages = 3
+        down_stages = 2 if route_count <= 256 else 3
     if dynamic_blocks:
         up_grid = (
             triton.cdiv(route_count, up_block_m) + num_experts - 1,

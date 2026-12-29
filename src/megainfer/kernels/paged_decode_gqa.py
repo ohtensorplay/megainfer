@@ -27,6 +27,54 @@ import triton.language as tl
 
 __all__ = ["gqa_decode_attention", "gqa_decode_supported"]
 
+_GQA_SPLIT_SCRATCH: dict[
+    tuple[str, int, int],
+    tuple[tensorplay.Tensor, tensorplay.Tensor, tensorplay.Tensor],
+] = {}
+_GQA_SPLIT_SCRATCH_MAX = 16
+
+
+def _is_cuda_capturing() -> bool:
+    fn = getattr(tensorplay.cuda, "is_current_stream_capturing", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
+def _get_gqa_split_scratch(
+    device: tensorplay.device,
+    slot_count: int,
+    block_d: int,
+) -> tuple[tensorplay.Tensor, tensorplay.Tensor, tensorplay.Tensor]:
+    if _is_cuda_capturing():
+        partial_max = tensorplay.empty(
+            (slot_count,), dtype=tensorplay.float32, device=device
+        )
+        partial_sum = tensorplay.empty_like(partial_max)
+        partial_output = tensorplay.empty(
+            (slot_count, block_d), dtype=tensorplay.float32, device=device
+        )
+        return partial_max, partial_sum, partial_output
+    key = (str(device), slot_count, block_d)
+    cached = _GQA_SPLIT_SCRATCH.get(key)
+    if cached is not None:
+        return cached
+    if len(_GQA_SPLIT_SCRATCH) >= _GQA_SPLIT_SCRATCH_MAX:
+        _GQA_SPLIT_SCRATCH.pop(next(iter(_GQA_SPLIT_SCRATCH)))
+    partial_max = tensorplay.empty(
+        (slot_count,), dtype=tensorplay.float32, device=device
+    )
+    partial_sum = tensorplay.empty_like(partial_max)
+    partial_output = tensorplay.empty(
+        (slot_count, block_d), dtype=tensorplay.float32, device=device
+    )
+    entry = (partial_max, partial_sum, partial_output)
+    _GQA_SPLIT_SCRATCH[key] = entry
+    return entry
+
 
 @triton.jit
 def _gqa_decode_kernel(
@@ -357,13 +405,26 @@ def gqa_decode_attention(
     qpkv_pad = max(16, triton.next_power_of_2(qpkv))
     block_d = triton.next_power_of_2(head_dim)
     programs = batch * num_kv_heads
+    max_seq_cap = int(block_tables.shape[1]) * int(page_size)
     # Split-K exists to fill the GPU when there are few (batch x kv-head)
     # programs; with enough of them it only adds a partial buffer and a second
-    # launch.
+    # launch. Scale splits up to 16..32 for long-context low-batch decode so
+    # small GQA head counts saturate all SMs without empty splits.
     splits = 1
     if programs < 128:
-        splits = min(8, triton.next_power_of_2(max(1, 256 // programs)))
+        max_useful_splits = max(1, max_seq_cap // 64)
+        split_cap = 32 if (max_seq_cap >= 1024 and programs >= 8) else (
+            16 if max_seq_cap >= 1024 else 8
+        )
+        wanted = triton.next_power_of_2(max(1, 256 // programs))
+        splits = min(split_cap, max_useful_splits, wanted)
+        if splits > 1:
+            splits = triton.next_power_of_2(splits)
+            if splits > split_cap:
+                splits = split_cap
     block_n = 64 if block_d * qpkv_pad <= 2048 else 32
+    if splits >= 32 and max_seq_cap >= 1024:
+        block_n = 32
     # A [pages, page_size, kv, dim] cache addresses slots through stride(1);
     # a flattened [slots, kv, dim] view uses stride(0).
     stride_slot = key_cache.stride(1) if key_cache.dim() == 4 else key_cache.stride(0)
@@ -405,12 +466,8 @@ def gqa_decode_attention(
         return
 
     slot_count = splits * batch * num_kv_heads * qpkv_pad
-    partial_max = tensorplay.empty(
-        (slot_count,), dtype=tensorplay.float32, device=query.device
-    )
-    partial_sum = tensorplay.empty_like(partial_max)
-    partial_output = tensorplay.empty(
-        (slot_count, block_d), dtype=tensorplay.float32, device=query.device
+    partial_max, partial_sum, partial_output = _get_gqa_split_scratch(
+        query.device, slot_count, block_d
     )
 
     _gqa_decode_kernel[(batch, num_kv_heads, splits)](

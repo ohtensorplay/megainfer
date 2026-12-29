@@ -98,16 +98,17 @@ def _grouped_moe_down_kernel(
                 other=0.0,
             )
             weight_offsets = (
-                expert_index * hidden_size * intermediate_size
-                + column_offsets[None, :] * intermediate_size
-                + current_k[:, None]
+                expert_index.to(tl.int64) * hidden_size * intermediate_size
+                + column_offsets[:, None] * intermediate_size
+                + current_k[None, :]
             )
             weights = tl.load(
                 down_weight_ptr + weight_offsets,
-                mask=k_mask[:, None] & column_mask[None, :],
+                mask=column_mask[:, None] & k_mask[None, :],
                 other=0.0,
+                eviction_policy="evict_first",
             )
-            accumulator += tl.dot(values, weights)
+            accumulator = tl.dot(values, tl.trans(weights), accumulator)
             k_start += BLOCK_K
         route_indices = tl.load(
             sorted_indices_ptr
