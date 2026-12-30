@@ -15,6 +15,7 @@ decode step for an 8B model, so it is only used as the non-CUDA fallback.
 from __future__ import annotations
 
 import os
+import platform
 
 import tensorplay
 import tensorplay.nn as nn
@@ -252,6 +253,19 @@ class Int4GroupLinear(nn.Module):
             group_size=self.group_size,
             dtype=self.dtype,
         )
+        if (
+            self.device.type == "cpu"
+            and platform.machine().lower() in {"arm64", "aarch64"}
+            and rows % 16 == 0
+        ):
+            # Reorder [K/g, N, 2] -> contiguous per-col16 [N/16, K/g, 16, 2]
+            # (same byte footprint, eliminates 64KB+ strided TLB misses).
+            groups = int(scale_zero.shape[0])
+            scale_zero = (
+                scale_zero.reshape(groups, rows // 16, 16, 2)
+                .permute(1, 0, 2, 3)
+                .contiguous()
+            )
         self.packed_tc = packed_fragment
         self.scale_zero = scale_zero
 

@@ -161,16 +161,13 @@ def _triton_available() -> bool:
 
 def _has_native_mega_op(op_name: str, tensor: tensorplay.Tensor) -> bool:
     """Return True when the tensor's backend has a dedicated Layer 0 mega op."""
-    dev_type = tensor.device.type
-    if dev_type == "cpu":
-        return False
-    return _has_native_mega_op_cached(op_name, dev_type)
+    return _has_native_mega_op_cached(op_name, tensor.device.type)
 
 
 @lru_cache(maxsize=64)
 def _has_native_mega_op_cached(op_name: str, dev_type: str) -> bool:
     backend = mega_ops.detect_backend(device=dev_type)
-    if backend in ("cpu", "default"):
+    if backend == "default":
         return False
     return backend in mega_ops.registered_backends(op_name)
 

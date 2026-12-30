@@ -908,6 +908,42 @@ def _mixed_attention_portable(
 ) -> tensorplay.Tensor:
     """Portable TensorPlay paged SDPA with causal/non-causal, sliding window & GPT-OSS sinks."""
 
+    if (
+        sinks is None
+        and sliding_window == 0
+        and fallback_kernels.kv_quant_of(key_cache) is None
+    ):
+        from megainfer.kernels import ops as kernel_ops
+
+        if kernel_ops._has_native_mega_op("varlen_flash_attn", query):
+            from tensorplay.ops import mega as mega_ops
+
+            cu_q = batch.query_start_loc_device
+            if cu_q is None:
+                cu_q = tensorplay.tensor(
+                    batch.query_start_loc,
+                    dtype=tensorplay.int32,
+                    device=query.device,
+                )
+            max_q = max(batch.query_lengths, default=0)
+            max_k = max(
+                (q + c for q, c in zip(batch.query_lengths, batch.context_lengths)),
+                default=max_q,
+            )
+            return mega_ops.varlen_flash_attn(
+                query,
+                key_cache,
+                value_cache,
+                cu_q,
+                None,
+                max_q,
+                max_k,
+                scale=scale,
+                causal=is_causal,
+                seqused_k=batch.sequence_lengths,
+                block_table=batch.block_tables,
+            )
+
     outputs: list[tensorplay.Tensor] = []
     num_kv_heads = key_cache.shape[2]
     num_query_heads = query.shape[1]
@@ -2869,8 +2905,9 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         )
                     )
                 else:
+                    _rms_fn = tensorplay.rms_norm
                     fn = (
-                        lambda batch, cache, x, _ns=norm_shape, _w=weight, _e=eps: F.rms_norm(
+                        lambda batch, cache, x, _ns=norm_shape, _w=weight, _e=eps, _r=_rms_fn: _r(
                             x, _ns, _w, _e
                         )
                     )
@@ -2879,7 +2916,16 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             eps = float(attrs.get("eps", self.manifest.metadata.rms_norm_eps))
             from tensorplay.ops import mega as _mega_ops
 
-            if self.kernel_policy.use_triton or _mega_ops.has_mega_op(
+            if self.device.type == "cpu" and hasattr(
+                tensorplay._C, "_cpu_fused_add_rms_norm"
+            ):
+                _cpu_fused = tensorplay._C._cpu_fused_add_rms_norm
+                fn = (
+                    lambda batch, cache, x, res, _w=weight, _e=eps, _f=_cpu_fused: _f(
+                        x, res, _w, _e
+                    )
+                )
+            elif self.kernel_policy.use_triton or _mega_ops.has_mega_op(
                 "fused_add_rms_norm", self.device
             ):
                 fused_fn = core.fused_add_rms_norm
@@ -2888,6 +2934,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 )
             else:
                 norm_shape = (int(weight.shape[-1]),)
+                _rms_fn = tensorplay.rms_norm
 
                 def _portable_fused(
                     batch: ExecutionBatch,
@@ -2897,9 +2944,10 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     _ns=norm_shape,
                     _w=weight,
                     _e=eps,
+                    _r=_rms_fn,
                 ) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
                     updated = res + x
-                    return F.rms_norm(updated, _ns, _w, _e), updated
+                    return _r(updated, _ns, _w, _e), updated
 
                 fn = _portable_fused
         elif call.op == "linear":
@@ -2954,7 +3002,21 @@ class ManifestModel(MTPTargetMixin, nn.Module):
 
                     fn = _run_int4_tp_linear
                 elif bias is None:
-                    fn = lambda batch, cache, x, _m=int4_mod: _m(x)
+                    if (
+                        self.device.type == "cpu"
+                        and getattr(int4_mod, "packed_tc", None) is not None
+                    ):
+                        _cpu_mm = tensorplay._C._weight_int4pack_mm_for_cpu
+                        _w_tc = int4_mod.packed_tc
+                        _sz_tc = int4_mod.scale_zero
+                        _g_tc = int(int4_mod.group_size)
+                        fn = (
+                            lambda batch, cache, x, _f=_cpu_mm, _w=_w_tc, _g=_g_tc, _sz=_sz_tc: _f(
+                                x, _w, _g, _sz
+                            )
+                        )
+                    else:
+                        fn = lambda batch, cache, x, _m=int4_mod: _m(x)
                 else:
                     fn = lambda batch, cache, x, _m=int4_mod, _b=bias: _m(x) + _b
             elif lora_binding is not None and self._lora is not None:
@@ -3349,7 +3411,51 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                             )
                     return q
 
-                fn = _run_qkv
+                if (
+                    self.device.type == "cpu"
+                    and use_rope
+                    and (not split_inputs)
+                    and (not qk_l2_norm)
+                    and rotary.permutation is None
+                    and hasattr(tensorplay._C, "_cpu_rope_and_cache_write")
+                ):
+                    _c_rope = tensorplay._C._cpu_rope_and_cache_write
+                    _cos_t = rotary.cos
+                    _sin_t = rotary.sin
+
+                    def _run_qkv_cpu_fast(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        qkv: tensorplay.Tensor,
+                        _li=layer_idx,
+                        _qw=q_width,
+                        _kvw=kv_width,
+                        _nh=num_heads,
+                        _nkv=num_kv_heads,
+                        _hd=head_dim,
+                        _cos=_cos_t,
+                        _sin=_sin_t,
+                        _cr=_c_rope,
+                    ) -> tensorplay.Tensor:
+                        kv_arena = cache.kv if hasattr(cache, "kv") else cache
+                        k_cache, v_cache = kv_arena.layer(_li)
+                        q_raw, k_raw, v_raw = qkv.split((_qw, _kvw, _kvw), dim=-1)
+                        return _cr(
+                            q_raw.view(-1, _nh, _hd),
+                            k_raw.view(-1, _nkv, _hd),
+                            v_raw.view(-1, _nkv, _hd),
+                            batch.positions,
+                            batch.slot_mapping,
+                            _cos,
+                            _sin,
+                            k_cache,
+                            v_cache,
+                            batch.token_active,
+                        )
+
+                    fn = _run_qkv_cpu_fast
+                else:
+                    fn = _run_qkv
         elif call.op == "mla_rope_kv_write":
             layer_idx = int(attrs["layer_index"])
             num_heads = int(attrs["num_heads"])
@@ -3762,7 +3868,54 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         )
                     return out.reshape(query.shape[0], -1)
 
-                fn = _run_attn
+                if (
+                    self.device.type == "cpu"
+                    and is_causal
+                    and sliding_window == 0
+                    and sinks_w is None
+                    and hasattr(tensorplay._C, "_cpu_paged_attention")
+                ):
+                    _c_paged = tensorplay._C._cpu_paged_attention
+
+                    def _run_attn_cpu_fast(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        query: tensorplay.Tensor,
+                        _li=layer_idx,
+                        _sc=scale,
+                        _cp=_c_paged,
+                        _pd=paged_decode,
+                        _pp=paged_prefill,
+                    ) -> tensorplay.Tensor:
+                        kv_arena = cache.kv if hasattr(cache, "kv") else cache
+                        k_cache, v_cache = kv_arena.layer(_li)
+                        if batch.all_decode:
+                            out = _cp(
+                                query,
+                                k_cache,
+                                v_cache,
+                                batch.block_tables,
+                                batch.sequence_lengths,
+                                _sc,
+                            )
+                        elif _pp is not None:
+                            out = _mixed_attention_triton(
+                                query,
+                                k_cache,
+                                v_cache,
+                                batch,
+                                paged_decode=_pd,
+                                paged_prefill=_pp,
+                            )
+                        else:
+                            out = _mixed_attention_portable(
+                                query, k_cache, v_cache, batch, scale=_sc
+                            )
+                        return out.reshape(query.shape[0], -1)
+
+                    fn = _run_attn_cpu_fast
+                else:
+                    fn = _run_attn
             else:
                 qsa_cache = self._qsa_k_cache.setdefault(layer_idx, {})
                 idx_k_w = idx_qk_w[idx_n_heads * idx_head_dim :]
@@ -4142,8 +4295,12 @@ class ManifestModel(MTPTargetMixin, nn.Module):
 
                 fn = _run_qsa_attn
         elif call.op == "silu_mul":
-            silu_fn = core.silu_and_mul
-            fn = lambda batch, cache, gate_up, _f=silu_fn: _f(gate_up)
+            if self.device.type == "cpu" and hasattr(tensorplay._C, "_cpu_swiglu"):
+                _c_swiglu = tensorplay._C._cpu_swiglu
+                fn = lambda batch, cache, gate_up, _f=_c_swiglu: _f(gate_up)
+            else:
+                silu_fn = core.silu_and_mul
+                fn = lambda batch, cache, gate_up, _f=silu_fn: _f(gate_up)
         elif call.op == "gelu_mul":
             approx = str(attrs.get("approximate", "tanh"))
 
@@ -6212,13 +6369,49 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         )
         try:
             if not program.aux_tap_by_step:
-                for step in program.steps:
-                    args = tuple(slots[idx] for idx in step.in_slots)
-                    result = step.fn(batch, cache, *args)
-                    if len(step.out_slots) == 1:
-                        slots[step.out_slots[0]] = result
+                fast_cache = getattr(self, "_fast_steps_cache", None)
+                if fast_cache is None:
+                    fast_cache = {}
+                    self._fast_steps_cache = fast_cache
+                prog_key = id(program)
+                fast_steps = fast_cache.get(prog_key)
+                if fast_steps is None:
+                    fast_steps = tuple(
+                        (
+                            step.fn,
+                            step.in_slots,
+                            step.out_slots,
+                            len(step.in_slots),
+                            len(step.out_slots),
+                        )
+                        for step in program.steps
+                    )
+                    fast_cache[prog_key] = fast_steps
+                for fn, in_slots, out_slots, n_in, n_out in fast_steps:
+                    if n_in == 1:
+                        result = fn(batch, cache, slots[in_slots[0]])
+                    elif n_in == 2:
+                        result = fn(
+                            batch, cache, slots[in_slots[0]], slots[in_slots[1]]
+                        )
+                    elif n_in == 3:
+                        result = fn(
+                            batch,
+                            cache,
+                            slots[in_slots[0]],
+                            slots[in_slots[1]],
+                            slots[in_slots[2]],
+                        )
                     else:
-                        for idx, value in zip(step.out_slots, result, strict=True):
+                        result = fn(
+                            batch, cache, *(slots[idx] for idx in in_slots)
+                        )
+                    if n_out == 1:
+                        slots[out_slots[0]] = result
+                    elif n_out == 2:
+                        slots[out_slots[0]], slots[out_slots[1]] = result
+                    else:
+                        for idx, value in zip(out_slots, result, strict=True):
                             slots[idx] = value
             else:
                 tapped: list[Any] = [None] * program.aux_tap_count
