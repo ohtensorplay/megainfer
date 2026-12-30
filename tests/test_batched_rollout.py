@@ -589,6 +589,90 @@ def test_two_stage_dual_microbatch_ping_pong_exact_match() -> None:
             assert abs(got_lp - exp_lp) < 1e-3
 
 
+@pytest.mark.parametrize(
+    ("dual_microbatch", "b_total"),
+    [
+        (False, 1),
+        (False, 2),
+        (False, 4),
+        (True, 1),
+        (True, 2),
+    ],
+)
+def test_two_stage_split_always_uses_stage_runners_without_dual_mb(
+    monkeypatch: pytest.MonkeyPatch,
+    dual_microbatch: bool,
+    b_total: int,
+) -> None:
+    """2-stage split models must ALWAYS use (r0, r1) even if dual_microbatch=False or b_total<4."""
+    tp.manual_seed(209 + b_total)
+    cfg = _TinyConfig()
+    model = _TinyHybridCausalLM(
+        cfg,
+        layer_types=(True, False, True, False),
+        device="cpu",
+        two_stage_split=2,
+    )
+    eos_ids = frozenset({0})
+    items = [
+        {
+            "prompt_id": f"split_{b_total}_{i:02d}",
+            "prompt_token_ids": [((i * 3 + j) % (cfg.vocab_size - 1)) + 1 for j in range(3 + i)],
+            "max_new_tokens": 5 + (i % 3),
+        }
+        for i in range(b_total)
+    ]
+
+    seen_runners: list[tuple[int, int, bool, bool]] = []
+    orig_init = StageGraphDecodeRunner.__init__
+
+    def _recording_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        seen_runners.append(
+            (
+                int(kwargs["start_layer"]),
+                int(kwargs["end_layer"]),
+                bool(kwargs["run_embed"]),
+                bool(kwargs["run_head"]),
+            )
+        )
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(StageGraphDecodeRunner, "__init__", _recording_init)
+
+    r_cfg = BatchRolloutConfig(
+        device="cpu",
+        eos_ids=eos_ids,
+        pad_id=0,
+        max_new_tokens=8,
+        temperature=0.0,
+        batch_size=b_total,
+        eos_check_stride=3,
+        dual_microbatch=dual_microbatch,
+        use_accel_graph=False,
+        verbose=False,
+    )
+    records, stats = run_batched_rollout(model, items, r_cfg)
+
+    assert stats.used_static_kv is True
+    assert stats.dual_mb_steps == 0
+    # Strictly (stage0 [0..2], stage1 [2..4]) — NEVER full single-device runner (0..4, True, True)!
+    assert seen_runners == [(0, 2, True, False), (2, 4, False, True)]
+    assert [r["prompt_id"] for r in records] == [it["prompt_id"] for it in items]
+
+    for it, rec in zip(items, records, strict=True):
+        ref_toks, ref_lps, ref_reason = _eager_greedy_reference(
+            model,
+            it["prompt_token_ids"],
+            device="cpu",
+            eos_ids=eos_ids,
+            max_new_tokens=it["max_new_tokens"],
+        )
+        assert rec["token_ids"] == ref_toks
+        assert rec["finish_reason"] == ref_reason
+        for got_lp, exp_lp in zip(rec["old_logprobs"], ref_lps, strict=True):
+            assert abs(got_lp - exp_lp) < 1e-3
+
+
 def test_resumable_jsonl_fsync_and_crash_recovery(tmp_path: Path) -> None:
     tp.manual_seed(303)
     cfg = _TinyConfig()
@@ -868,6 +952,67 @@ def test_live_cuda_two_stage_dual_microbatch_graph_zero_recapture() -> None:
     assert stats.graph_replays > 0
     assert stats.dual_mb_steps > 0
     assert stats.continuous_refills >= 3
+    assert [r["prompt_id"] for r in records] == [it["prompt_id"] for it in items]
+
+    for it, rec in zip(items, records, strict=True):
+        ref_toks, _, ref_reason = _eager_greedy_reference(
+            model,
+            it["prompt_token_ids"],
+            device="cuda:0",
+            eos_ids=eos_ids,
+            max_new_tokens=it["max_new_tokens"],
+        )
+        assert rec["token_ids"] == ref_toks
+        assert rec["finish_reason"] == ref_reason
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required for 2-stage live graph test")
+@pytest.mark.parametrize("b_total", [1, 2, 4])
+def test_live_cuda_two_stage_split_single_mb_graph_and_refill(b_total: int) -> None:
+    """Live RTX 3090 BF16 check: 2-stage split with dual_microbatch=False (canary/probe path)."""
+    tp.manual_seed(707 + b_total)
+    cfg = _TinyConfig()
+    model = _TinyHybridCausalLM(
+        cfg,
+        layer_types=(True, False, True, False),
+        device="cuda:0",
+        dtype=tp.bfloat16,
+        two_stage_split=2,
+    )
+    eos_ids = frozenset({0})
+    n_prompts = b_total * 2
+    items = [
+        {
+            "prompt_id": f"split_gpu_{b_total}_{i:02d}",
+            "prompt_token_ids": [
+                ((i * 5 + j) % (cfg.vocab_size - 1)) + 1 for j in range(3 + (i % 5))
+            ],
+            "max_new_tokens": 5 + (i % 3),
+        }
+        for i in range(n_prompts)
+    ]
+
+    r_cfg = BatchRolloutConfig(
+        device="cuda:0",
+        eos_ids=eos_ids,
+        pad_id=0,
+        max_new_tokens=8,
+        temperature=0.0,
+        batch_size=b_total,
+        eos_check_stride=3,
+        dual_microbatch=False,
+        refill_threshold=1,
+        use_accel_graph=True,
+        verbose=False,
+    )
+    records, stats = run_batched_rollout(model, items, r_cfg)
+
+    assert stats.used_static_kv is True
+    # 2 stages x 1 microbatch captured ONCE -> exactly 2 graph captures, zero re-captures!
+    assert stats.graph_captures == 2
+    assert stats.graph_replays > 0
+    assert stats.dual_mb_steps == 0
+    assert stats.continuous_refills >= 2
     assert [r["prompt_id"] for r in records] == [it["prompt_id"] for it in items]
 
     for it, rec in zip(items, records, strict=True):

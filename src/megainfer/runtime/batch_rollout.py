@@ -1475,8 +1475,19 @@ def _run_eager_fallback_rollout(
     results: list[dict[str, Any] | None],
 ) -> tuple[int, int]:
     """Eager fallback for generic or non-standard models without static-KV layers."""
+    placement = getattr(model, "stage_placement", None)
+    in_dev = (
+        str(placement.input_device)
+        if placement is not None and getattr(placement, "input_device", None) is not None
+        else cfg.device
+    )
+    out_dev = (
+        str(placement.output_device)
+        if placement is not None and getattr(placement, "output_device", None) is not None
+        else cfg.device
+    )
     eos_list = sorted(int(x) for x in cfg.eos_ids)
-    eos_t = tp.tensor(eos_list, dtype=tp.long, device=cfg.device) if eos_list else None
+    eos_t = tp.tensor(eos_list, dtype=tp.long, device=out_dev) if eos_list else None
     total_active_toks = 0
     total_exec_slots = 0
     wave_num = 0
@@ -1499,19 +1510,19 @@ def _run_eager_fallback_rollout(
         inp = tp.tensor(
             [[cfg.pad_id] * (max_p - len(s)) + s for s in p_seqs],
             dtype=tp.long,
-            device=cfg.device,
+            device=in_dev,
         )
         amask = tp.tensor(
             [[0] * (max_p - len(s)) + [1] * len(s) for s in p_seqs],
             dtype=tp.long,
-            device=cfg.device,
+            device=in_dev,
         )
         pos = tp.tensor(
             [[0] * (max_p - len(s)) + list(range(len(s))) for s in p_seqs],
             dtype=tp.long,
-            device=cfg.device,
+            device=in_dev,
         )
-        cur_pos = tp.tensor([[len(s)] for s in p_seqs], dtype=tp.long, device=cfg.device)
+        cur_pos = tp.tensor([[len(s)] for s in p_seqs], dtype=tp.long, device=in_dev)
         gens: list[list[int]] = [[] for _ in range(bsz)]
         lps: list[list[float]] = [[] for _ in range(bsz)]
         done = [False] * bsz
@@ -1520,11 +1531,11 @@ def _run_eager_fallback_rollout(
         vis_n = [0] * bsz
         all_greedy = all(t <= 0.0 for t in req_temp)
         temp_t = tp.tensor(
-            [[max(1e-5, t)] for t in req_temp], dtype=tp.float32, device=cfg.device
+            [[max(1e-5, t)] for t in req_temp], dtype=tp.float32, device=out_dev
         )
-        top_p_t = tp.tensor([[p] for p in req_top_p], dtype=tp.float32, device=cfg.device)
+        top_p_t = tp.tensor([[p] for p in req_top_p], dtype=tp.float32, device=out_dev)
         greedy_mask_t = tp.tensor(
-            [t <= 0.0 for t in req_temp], dtype=tp.bool, device=cfg.device
+            [t <= 0.0 for t in req_temp], dtype=tp.bool, device=out_dev
         )
         any_top_p = (not all_greedy) and any(p < 1.0 for p in req_top_p)
         pkv = None
@@ -1548,7 +1559,7 @@ def _run_eager_fallback_rollout(
                     for bi in range(bsz)
                 ],
                 dtype=tp.bool,
-                device=cfg.device,
+                device=out_dev,
             )
             next_toks, tok_lp = _sample_logits_tensor(
                 logits[:, -1, :].to(tp.float32),
@@ -1590,11 +1601,11 @@ def _run_eager_fallback_rollout(
                     reasons[bi] = 1
             if all(done):
                 break
-            inp = next_toks.unsqueeze(-1)
+            inp = (next_toks if in_dev == out_dev else next_toks.to(in_dev)).unsqueeze(-1)
             active_col = tp.tensor(
                 [[0 if done[bi] else 1] for bi in range(bsz)],
                 dtype=tp.long,
-                device=cfg.device,
+                device=in_dev,
             )
             amask = tp.cat([amask, active_col], dim=1)
             if step_i > 0:
@@ -1682,23 +1693,26 @@ def run_batched_rollout(
     if callable(getattr(model, "eval", None)):
         model.eval()
 
-    is_accel = _is_accelerator_device(cfg.device)
+    # Physical 2-stage split is strictly decoupled from dual-microbatch ping-pong:
+    # a 2-stage split model must ALWAYS execute stage0 on dev0 and stage1 on dev1,
+    # even when dual_microbatch=False or batch_size < 4.
+    is_split = _supports_two_stage_pipeline(model)
+    placement = getattr(model, "stage_placement", None) if is_split else None
+    dev0 = placement.input_device if placement is not None else cfg.device
+    dev1 = placement.output_device if placement is not None else cfg.device
+    split = int(placement.boundaries[0]) if placement is not None else 0
+
+    is_accel = _is_accelerator_device(dev0) or _is_accelerator_device(dev1)
     native_bf16 = is_accel and getattr(model, "dtype", None) == tp.bfloat16
     amp_enabled = is_accel and not native_bf16
     eos_ids_list = sorted(int(x) for x in cfg.eos_ids)
     tc_ids_list = sorted(int(x) for x in cfg.think_close_ids)
     stride = max(1, int(cfg.eos_check_stride))
 
-    can_2stage = bool(cfg.dual_microbatch) and _supports_two_stage_pipeline(model)
-    placement = getattr(model, "stage_placement", None) if can_2stage else None
-    dev0 = placement.input_device if placement is not None else cfg.device
-    dev1 = placement.output_device if placement is not None else cfg.device
-    split = int(placement.boundaries[0]) if placement is not None else 0
-
     n_layers = len(getattr(model, "layers", []))
     can_static = (
         _can_static_kv_decode(model, 0, split) and _can_static_kv_decode(model, split, n_layers)
-        if can_2stage
+        if is_split
         else _can_static_kv_decode(model, 0, n_layers)
     )
 
@@ -1822,8 +1836,8 @@ def run_batched_rollout(
                 tp.manual_seed(int(cfg.seed) + oom_fallbacks * 101)
                 queue: deque[int] = deque(remaining)
                 b_total = max(1, min(cur_bsz, len(remaining)))
-                use_dual = can_2stage and b_total >= 4
-                mb_sizes = [b_total // 2, b_total - b_total // 2] if use_dual else [b_total]
+                use_dual_mb = is_split and bool(cfg.dual_microbatch) and b_total >= 4
+                mb_sizes = [b_total // 2, b_total - b_total // 2] if use_dual_mb else [b_total]
 
                 max_p_all = max(len(items[i]["prompt_token_ids"]) for i in remaining)
                 max_mtok_all = max(
@@ -1833,7 +1847,7 @@ def run_batched_rollout(
                 max_kv_len = max_p_all + max_mtok_all + stride + 4
 
                 use_streams = (
-                    use_dual
+                    is_split
                     and _is_accelerator_device(dev0)
                     and _is_accelerator_device(dev1)
                     and str(dev0) != str(dev1)
@@ -1852,7 +1866,7 @@ def run_batched_rollout(
                 )
                 pool1 = (
                     tp.accelerator.graph_pool_handle(dev1)
-                    if (use_dual and cfg.use_accel_graph and is_accelerator_graph_supported(dev1))
+                    if (is_split and cfg.use_accel_graph and is_accelerator_graph_supported(dev1))
                     else None
                 )
 
@@ -1862,7 +1876,7 @@ def run_batched_rollout(
                     probe_inp = tp.tensor([[cfg.pad_id]], dtype=tp.long, device=dev0)
                     probe_mask = tp.ones((1, 1), dtype=tp.long, device=dev0)
                     probe_pos = tp.zeros((1, 1), dtype=tp.long, device=dev0)
-                    if use_dual:
+                    if is_split:
                         with _device_ctx(dev0), _stream_ctx(dev0, s0):
                             h_probe, pkv0_probe = _run_stage0_prefill(
                                 model, probe_inp, probe_mask, probe_pos, dev0=dev0, split=split
@@ -1888,7 +1902,7 @@ def run_batched_rollout(
 
                     # 2. Capture full-stage graphs once for all microbatches (zero re-capture).
                     for mb_sz in mb_sizes:
-                        if use_dual:
+                        if is_split:
                             r0 = StageGraphDecodeRunner(
                                 model,
                                 start_layer=0,
@@ -1966,7 +1980,7 @@ def run_batched_rollout(
                                 )
                             )
 
-                    if use_dual:
+                    if is_split:
                         del pkv0_probe, pkv1_probe, h_probe, h_probe_1
                     else:
                         del pkv_probe, logits_probe
@@ -2009,7 +2023,7 @@ def run_batched_rollout(
                             [0] * pad_lens[j] + list(range(prompt_lens[j])) for j in range(take_k)
                         ]
 
-                        if use_dual:
+                        if is_split:
                             with _device_ctx(dev0), _stream_ctx(dev0, s0):
                                 inp_t = tp.tensor(inp_m, dtype=tp.long, device=dev0)
                                 msk_0 = tp.tensor(msk_m, dtype=tp.long, device=dev0)
@@ -2206,7 +2220,7 @@ def run_batched_rollout(
 
                     # 5. Continuous zero-recapture decode loop.
                     last_log_t = time.perf_counter()
-                    if use_dual:
+                    if is_split:
 
                         def _launch_s0(mb: _ContinuousMBState) -> None:
                             _commit_pending_tok_to_s0(mb, s0)
@@ -2246,23 +2260,19 @@ def run_batched_rollout(
                             for mb in mbs:
                                 if mb.num_active() == 0 and queue:
                                     _refill_mb_slots(mb, force=True)
-                            act0 = mbs[0].num_active() > 0
-                            act1 = mbs[1].num_active() > 0
-                            if not act0 and not act1:
+                            active_mbs = [mb for mb in mbs if mb.num_active() > 0]
+                            if not active_mbs:
                                 break
-                            if act0 and act1:
+                            if len(active_mbs) == 2:
                                 # Dual-microbatch ping-pong overlap across stage0 and stage1.
-                                _launch_s0(mbs[0])
-                                _launch_s0(mbs[1])
-                                _finish_s1_and_sample(mbs[0])
-                                _finish_s1_and_sample(mbs[1])
+                                _launch_s0(active_mbs[0])
+                                _launch_s0(active_mbs[1])
+                                _finish_s1_and_sample(active_mbs[0])
+                                _finish_s1_and_sample(active_mbs[1])
                                 dual_mb_steps += 1
-                            elif act0:
-                                _launch_s0(mbs[0])
-                                _finish_s1_and_sample(mbs[0])
                             else:
-                                _launch_s0(mbs[1])
-                                _finish_s1_and_sample(mbs[1])
+                                _launch_s0(active_mbs[0])
+                                _finish_s1_and_sample(active_mbs[0])
 
                             for mb in mbs:
                                 if mb.stride_fill >= stride or (
