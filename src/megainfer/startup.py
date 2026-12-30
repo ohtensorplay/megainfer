@@ -19,7 +19,6 @@ from megainfer.contracts.plan import (
     WorkloadProfile,
 )
 from megainfer.kernels.bindings import KernelBindingSpec
-from megainfer.kernels.moe_grouped_int4 import Int4MoEWorkspace
 from megainfer.kernels.ops import GroupedMoEWorkspace
 from megainfer.observability import log_event
 from megainfer.planning import build_execution_plan
@@ -293,6 +292,8 @@ def estimate_moe_workspace_bytes(
         )
         if not moe_layers:
             return 0
+        from megainfer.kernels.moe_grouped_int4 import Int4MoEWorkspace
+
         layer = moe_layers[0]
         return Int4MoEWorkspace.estimate_nbytes(
             max_tokens=max_batched_tokens,

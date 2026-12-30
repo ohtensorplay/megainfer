@@ -447,8 +447,8 @@ class DiffusionEngine:
             noise = request.noise if request.noise is not None else tp.randn_like(z0)
             t_start = tp.full((z0.shape[0],), request.t_start, device=z0.device, dtype=tp.long)
             x_start = scheduler.q_sample(z0, t_start, noise)
-            dev_type = "cuda" if str(z0.device).startswith("cuda") else "cpu"
-            use_amp = self.amp_dtype is not None and dev_type == "cuda"
+            dev_type = z0.device.type
+            use_amp = self.amp_dtype is not None and dev_type in {"cuda", "mps"}
             runner = self._compiled_model if (self._compiled_model is not None and cache_ctx is None) else self.model
 
             def _step_fn(x_t: tp.Tensor, tt: tp.Tensor) -> tp.Tensor:

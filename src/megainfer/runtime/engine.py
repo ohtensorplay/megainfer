@@ -4,6 +4,7 @@ import hashlib
 import math
 import os
 from collections import Counter
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 import logging
 from pathlib import Path
@@ -600,10 +601,12 @@ class EngineConfig:
                     "Triton kernels require a CUDA device; set use_triton=False "
                     "for portable backends"
                 )
-            if self.enable_cuda_graph:
+            if self.enable_cuda_graph and not tensorplay.accelerator.is_graph_supported(
+                device_prefix
+            ):
                 raise EngineError(
-                    "CUDA Graphs require a CUDA device; set enable_cuda_graph=False "
-                    "for portable backends"
+                    "CUDA Graphs require a CUDA or graph-capable accelerator device; "
+                    "set enable_cuda_graph=False for unsupported backends"
                 )
             if self.weight_vmm or self.kv_vmm:
                 raise EngineError("VMM arenas require a CUDA device")
@@ -613,8 +616,10 @@ class EngineConfig:
             raise EngineError("tp_rank is outside the tensor-parallel world")
         if self.tensor_parallel == 1 and self.tp_rank != 0:
             raise EngineError("TP=1 requires rank 0")
-        if self.tp_backend not in {"nccl", "gloo"}:
-            raise EngineError("tp_backend must be nccl or gloo")
+        if self.tp_backend not in {"nccl", "gloo", "tb", "mps", "metal"}:
+            raise EngineError(
+                "tp_backend must be nccl, gloo, tb, mps, or metal"
+            )
         if self.tensor_parallel > 1 and not self.tp_init_method:
             raise EngineError("tp_init_method is required for TP>1")
         if self.tensor_parallel > 1:
@@ -733,7 +738,7 @@ class EngineConfig:
                 raise EngineError("KV cache must contain at least one page")
             if self.max_cache_tokens % self.page_size:
                 raise EngineError("max_cache_tokens must be page aligned")
-        if self.enable_cuda_graph and not self.use_triton:
+        if self.enable_cuda_graph and device_prefix == "cuda" and not self.use_triton:
             raise EngineError("production decode graphs require fixed Triton kernels")
         if self.enable_cuda_graph and not any(
             size <= self.max_num_sequences for size in self.cuda_graph_batch_sizes
@@ -1530,6 +1535,11 @@ class Engine:
         if self._is_cuda:
             tensorplay.cuda.synchronize(self.device)
             free_after_weights_bytes, _ = tensorplay.cuda.mem_get_info(self.device)
+        elif self.device.type == "mps":
+            tensorplay.mps.synchronize()
+            free_after_weights_bytes = max(
+                0, initial_free_bytes - resident_model_bytes
+            )
         else:
             free_after_weights_bytes = max(
                 0, initial_free_bytes - resident_model_bytes
@@ -2092,14 +2102,18 @@ class Engine:
         )
         if self._is_cuda:
             tensorplay.cuda.synchronize(self.device)
+        elif self.device.type != "cpu":
+            tensorplay.accelerator.synchronize(self.device)
         warmup_finished_ns = time.perf_counter_ns()
         for request_id in warmup_request_ids:
             self.sampler.release(request_id)
         del warmup_logits, warmup_sampled
         # Retain the full-prefill allocator pool. Releasing it here turns the
-        # first production wave back into synchronous cudaMalloc traffic.
+        # first production wave back into synchronous allocation traffic.
         if self._is_cuda:
             tensorplay.cuda.synchronize(self.device)
+        elif self.device.type != "cpu":
+            tensorplay.accelerator.synchronize(self.device)
         self.kernel_warmup_profile = KernelWarmupProfile(
             prefill_moe_token_counts=prefill_moe_token_counts,
             full_prefill_sequences=full_prefill_sequences,
@@ -2255,6 +2269,13 @@ class Engine:
                 device=self.device,
                 priority=self.media_stream_priority,
             )
+        elif (
+            self.device.type == "mps"
+            and hasattr(tensorplay, "mps")
+            and tensorplay.mps.is_available()
+        ):
+            self.execution_stream = tensorplay.mps.Stream()
+            self.media_stream = tensorplay.mps.Stream()
         else:
             self.execution_stream = None
             self.media_stream = None
@@ -3915,10 +3936,7 @@ class Engine:
                 and num_chains == 1
                 and self.graph_runner.can_replay_speculative(batch)
             ):
-                self.execution_stream.wait_stream(
-                    tensorplay.cuda.current_stream(self.device)
-                )
-                with tensorplay.cuda.stream(self.execution_stream):
+                with self._execution_stream_ctx():
                     self.metrics.graph_steps += 1
                     target = self.graph_runner.run_speculative_greedy(
                         batch,
@@ -3942,18 +3960,14 @@ class Engine:
                         sampled_matrix,
                         speculative_accepted,
                     )
-                    sample_ready_event = tensorplay.cuda.Event()
-                    sample_ready_event.record(self.execution_stream)
+                    sample_ready_event = self._record_sample_ready_event()
                     sampler_launched_ns = time.perf_counter_ns()
             elif (
                 self.graph_runner is not None
                 and self.graph_runner.batch_sizes
                 and pure_greedy
             ):
-                self.execution_stream.wait_stream(
-                    tensorplay.cuda.current_stream(self.device)
-                )
-                with tensorplay.cuda.stream(self.execution_stream):
+                with self._execution_stream_ctx():
                     for chain in range(num_chains):
                         for index in range(chain_rows):
                             decode_batch = self._speculative_decode_slice(
@@ -3973,8 +3987,7 @@ class Engine:
                         sampled_matrix,
                         speculative_accepted,
                     )
-                    sample_ready_event = tensorplay.cuda.Event()
-                    sample_ready_event.record(self.execution_stream)
+                    sample_ready_event = self._record_sample_ready_event()
                     sampler_launched_ns = time.perf_counter_ns()
             else:
                 for chain in range(num_chains):
@@ -4009,10 +4022,7 @@ class Engine:
         elif use_greedy_graph:
             assert self.graph_runner is not None
             # Relay inputs were populated on the caller's current stream.
-            self.execution_stream.wait_stream(
-                tensorplay.cuda.current_stream(self.device)
-            )
-            with tensorplay.cuda.stream(self.execution_stream):
+            with self._execution_stream_ctx():
                 target_steps = min(
                     int(self.config.decode_chunk_steps),
                     self.graph_runner.loop_capacity_for(batch),
@@ -4037,8 +4047,7 @@ class Engine:
                     chunk_steps = 1
                     self.metrics.graph_steps += 1
                     sampled = self.graph_runner.run_greedy(batch)
-                sample_ready_event = tensorplay.cuda.Event()
-                sample_ready_event.record(self.execution_stream)
+                sample_ready_event = self._record_sample_ready_event()
                 model_launched_ns = time.perf_counter_ns()
                 sampler_launched_ns = model_launched_ns
         else:
@@ -5071,10 +5080,43 @@ class Engine:
             draft_payload,
         )
 
+    @contextmanager
+    def _execution_stream_ctx(self):
+        """Enter the dedicated execution stream on CUDA/MPS, or current stream elsewhere."""
+        if self._is_cuda and self.execution_stream is not None:
+            self.execution_stream.wait_stream(
+                tensorplay.cuda.current_stream(self.device)
+            )
+            with tensorplay.cuda.stream(self.execution_stream):
+                yield
+            return
+        if self.device.type == "mps" and self.execution_stream is not None:
+            sync_ev = tensorplay.mps.Event()
+            sync_ev.record()
+            with tensorplay.mps.stream(self.execution_stream):
+                sync_ev.wait()
+                yield
+            return
+        with nullcontext():
+            yield
+
+    def _record_sample_ready_event(self) -> Any:
+        """Record a completion event for the launched graph step when needed."""
+        if self._is_cuda and self.execution_stream is not None:
+            event = tensorplay.cuda.Event()
+            event.record(self.execution_stream)
+            return event
+        if self.device.type == "mps" and self.execution_stream is not None:
+            event = tensorplay.mps.Event()
+            with tensorplay.mps.stream(self.execution_stream):
+                event.record()
+            return event
+        return None
+
     def _sample_gpu_metrics(self) -> None:
         """Sample GPU utilization/memory at most once per second.
 
-        Best-effort by design: NVML-backed calls may be unavailable on CPU
+        Best-effort by design: device telemetry calls may be unavailable on CPU
         builds or in containers without device access. A failure only leaves
         the gauges at zero and never affects inference.
         """
@@ -5083,6 +5125,20 @@ class Engine:
         if now - getattr(self, "_last_gpu_sample_ns", 0) < 1_000_000_000:
             return
         self._last_gpu_sample_ns = now
+        if self.device.type == "mps":
+            mps = getattr(tensorplay, "mps", None)
+            if mps is None:
+                return
+            try:
+                total = int(mps.recommended_max_memory())
+                alloc = int(mps.current_allocated_memory())
+                driver = int(mps.driver_allocated_memory())
+                self.metrics.gpu_memory_total_bytes = total
+                self.metrics.gpu_memory_allocated_bytes = alloc
+                self.metrics.gpu_memory_free_bytes = max(0, total - driver)
+            except Exception:  # pragma: no cover - device-dependent
+                pass
+            return
         cuda = getattr(tensorplay, "cuda", None)
         if cuda is None or not str(self.device).startswith("cuda"):
             return

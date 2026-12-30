@@ -67,11 +67,12 @@ class SparseAttention:
     backend_id = SPARSE_BACKEND
     decode_backend_id = SPARSE_BACKEND
 
-    def __init__(self, top_k: int, block_size: int = 16) -> None:
+    def __init__(self, top_k: int, block_size: int = 16, *, group_size: int = 8) -> None:
         if top_k <= 0 or block_size <= 0:
             raise AttentionConfigError("sparse top-k and block size must be positive")
         self.top_k = top_k
         self.block_size = block_size
+        self.group_size = max(1, int(group_size))
         self._selector = SparseTopKSelector(top_k)
         # Static device buffers for host-derived metadata. Allocated on the
         # warmup pass so CUDA Graph capture never performs a host->device copy.
@@ -262,6 +263,50 @@ class SparseAttention:
             top = top.masked_fill(~interior.gather(1, top), page_count)
             candidates = tensorplay.cat((top, page_slots[:1].expand(batch, 1), tail[:, None]), dim=1)
 
+        # Grouped SFA fast path: when decoding multiple queries outside graph
+        # capture, deduplicate selected KV pages across each query group via
+        # Layer 0 ``tensorplay.ops.mega.grouped_sparse_attention`` so shared
+        # prefix/context pages are gathered once per group instead of per row.
+        capturing = False
+        try:
+            is_cap = getattr(tensorplay.accelerator, "is_current_stream_capturing", None)
+            if callable(is_cap):
+                capturing = bool(is_cap())
+        except Exception:
+            capturing = False
+
+        if batch > 1 and not capturing:
+            if capacity < page_count:
+                sel_pages_rows: list[tensorplay.Tensor] = []
+                sel_mask_rows: list[tensorplay.Tensor] = []
+                for row in range(batch):
+                    selected, _ = tensorplay.unique_static(
+                        candidates[row], size=capacity, fill_value=page_count
+                    )
+                    valid = selected < page_count
+                    safe_idx = selected.masked_fill(~valid, 0)
+                    sel_pages_rows.append(pages[row].index_select(0, safe_idx))
+                    sel_mask_rows.append(allowed[row].index_select(0, safe_idx) & valid[:, None])
+                grouped_pages = tensorplay.stack(sel_pages_rows, dim=0)
+                grouped_mask = tensorplay.stack(sel_mask_rows, dim=0)
+            else:
+                grouped_pages = pages
+                grouped_mask = allowed
+
+            from tensorplay.ops.mega import grouped_sparse_attention
+
+            grouped_out = grouped_sparse_attention(
+                query,
+                keys_cache,
+                values_cache,
+                grouped_pages,
+                grouped_mask,
+                scale=scale,
+                group_size=self.group_size,
+            )
+            output.copy_(grouped_out)
+            return output
+
         for row in range(batch):
             row_pages, row_allowed = pages[row], allowed[row]
             if capacity < page_count:
@@ -286,9 +331,9 @@ class SparseAttention:
 
 
 def build_sparse_attention(
-    top_k: int, block_size: int = 16
+    top_k: int, block_size: int = 16, *, group_size: int = 8
 ) -> SparseAttention:
-    return SparseAttention(top_k, block_size)
+    return SparseAttention(top_k, block_size, group_size=group_size)
 
 
 __all__ = [

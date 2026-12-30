@@ -436,7 +436,8 @@ def export_embodied_trt_engine(
     verification_path = out_root / "verification_bundle.json"
     manifest_path = out_root / "bundle_manifest.json"
 
-    device = "cuda" if tp.cuda.is_available() else "cpu"
+    acc = tp.accelerator.current_accelerator(check_available=True)
+    device = acc.type if acc is not None else "cpu"
     export_mod = module.eval().to(device)
     input_names = list(example_inputs.keys())
     input_tensors = tuple(

@@ -151,7 +151,13 @@ def main() -> None:
     graph_sizes = tuple(
         int(value) for value in args.cuda_graph_batches.split(",") if value
     )
-    is_cuda = args.device.split(":", 1)[0].strip().lower() == "cuda"
+    device_prefix = args.device.split(":", 1)[0].strip().lower()
+    is_cuda = device_prefix == "cuda"
+    import tensorplay
+
+    graph_supported = is_cuda or bool(
+        tensorplay.accelerator.is_graph_supported(device_prefix)
+    )
     engine = Engine(
         EngineConfig(
             model_path=str(model_path),
@@ -181,7 +187,7 @@ def main() -> None:
             kv_disk_cache_dir=args.kv_disk_cache_dir,
             kv_disk_cache_bytes=args.kv_disk_cache_bytes,
             cuda_graph_batch_sizes=graph_sizes,
-            enable_cuda_graph=(not args.no_cuda_graph) and is_cuda,
+            enable_cuda_graph=(not args.no_cuda_graph) and graph_supported,
             weight_vmm=False,
             kv_vmm=False,
             compile_backend=args.compile_backend,

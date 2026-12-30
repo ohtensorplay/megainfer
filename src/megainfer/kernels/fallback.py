@@ -348,6 +348,14 @@ def fused_add_rms_norm(
     weight: tensorplay.Tensor,
     eps: float,
 ) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
+    if x.device.type == "mps":
+        from megainfer.kernels import ops as kernel_ops
+
+        native = kernel_ops._mps_rms_norm_native(
+            x, weight, eps, residual=residual, weight_offset=False
+        )
+        if native is not None:
+            return native  # type: ignore[return-value]
     updated_residual = residual + x
     return rms_norm(updated_residual, weight, eps), updated_residual
 
@@ -357,6 +365,14 @@ def offset_rms_norm(
     weight: tensorplay.Tensor,
     eps: float,
 ) -> tensorplay.Tensor:
+    if x.device.type == "mps":
+        from megainfer.kernels import ops as kernel_ops
+
+        native = kernel_ops._mps_rms_norm_native(
+            x, weight, eps, residual=None, weight_offset=True
+        )
+        if native is not None:
+            return native  # type: ignore[return-value]
     variance = x.float().pow(2).mean(dim=-1, keepdim=True)
     normalized = x.float() * tensorplay.rsqrt(variance + eps)
     return (normalized * (1.0 + weight.float())).to(dtype=x.dtype)
@@ -368,6 +384,14 @@ def fused_add_offset_rms_norm(
     weight: tensorplay.Tensor,
     eps: float,
 ) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
+    if x.device.type == "mps":
+        from megainfer.kernels import ops as kernel_ops
+
+        native = kernel_ops._mps_rms_norm_native(
+            x, weight, eps, residual=residual, weight_offset=True
+        )
+        if native is not None:
+            return native  # type: ignore[return-value]
     updated_residual = residual + x
     return (
         offset_rms_norm(updated_residual, weight, eps),
@@ -440,7 +464,10 @@ def rope_and_cache_write(
     value_cache: tensorplay.Tensor,
     active: tensorplay.Tensor | None = None,
 ) -> tensorplay.Tensor:
+    if query.shape[0] == 0:
+        return query
     half = query.shape[-1] // 2
+    quant = kv_quant_of(key_cache)
     step_cache = _CPU_STEP_CACHE if query.device.type == "cpu" else None
     if step_cache is not None:
         key_id = (
@@ -501,35 +528,164 @@ def rope_and_cache_write(
                 if slot_mapping.dtype == tensorplay.int64
                 else slot_mapping.long()
             )
-        else:
+        elif quant is not None:
             assert active is not None
             active_slots = slot_mapping[active].long()
+        else:
+            active_slots = (
+                slot_mapping
+                if slot_mapping.dtype == tensorplay.int64
+                else slot_mapping.long()
+            )
 
-    query_first, query_second = query[..., :half], query[..., half:]
-    key_first, key_second = key[..., :half], key[..., half:]
-    query_rotated = tensorplay.cat(
+    from tensorplay.ops import mega as _mega_ops
+
+    if (
         (
-            query_first * cos - query_second * sin,
-            query_second * cos + query_first * sin,
-        ),
-        dim=-1,
-    )
-    key_rotated = tensorplay.cat(
-        (
-            key_first * cos - key_second * sin,
-            key_second * cos + key_first * sin,
-        ),
-        dim=-1,
-    )
-    quant = kv_quant_of(key_cache)
+            query.device.type == "mps"
+            or _mega_ops.has_mega_op("fused_rope", query.device)
+        )
+        and query.dim() == 3
+        and key.dim() == 3
+        and query.dtype == key.dtype
+        and query.dtype in (tensorplay.float16, tensorplay.bfloat16, tensorplay.float32)
+        and int(query.shape[-1]) % 2 == 0
+        and int(cos.shape[-1]) == half
+    ):
+        mega_ops = _mega_ops
+
+        cos_3d = cos.squeeze(1).unsqueeze(0)  # [1, T, half]
+        sin_3d = sin.squeeze(1).unsqueeze(0)  # [1, T, half]
+        if query.shape[0] == 1:
+            # Decode fast path: [1, H, 1, D] is already contiguous when T=1.
+            q4 = query.unsqueeze(2)
+            k4 = key.unsqueeze(2)
+            qr4, kr4 = mega_ops.fused_rope(
+                q4, k4, cos_3d, sin_3d, interleaved=False
+            )
+            query_rotated = qr4.squeeze(2)
+            key_rotated = kr4.squeeze(2)
+        else:
+            q4 = query.transpose(0, 1).unsqueeze(0)
+            k4 = key.transpose(0, 1).unsqueeze(0)
+            qr4, kr4 = mega_ops.fused_rope(
+                q4, k4, cos_3d, sin_3d, interleaved=False
+            )
+            query_rotated = qr4.squeeze(0).transpose(0, 1).contiguous()
+            key_rotated = kr4.squeeze(0).transpose(0, 1).contiguous()
+    else:
+        query_first, query_second = query[..., :half], query[..., half:]
+        key_first, key_second = key[..., :half], key[..., half:]
+        query_rotated = tensorplay.cat(
+            (
+                query_first * cos - query_second * sin,
+                query_second * cos + query_first * sin,
+            ),
+            dim=-1,
+        )
+        key_rotated = tensorplay.cat(
+            (
+                key_first * cos - key_second * sin,
+                key_second * cos + key_first * sin,
+            ),
+            dim=-1,
+        )
     page_size = key_cache.shape[1]
     if all_active:
-        k_active = key_rotated
-        v_active = value
-    else:
-        assert active is not None
-        k_active = key_rotated[active]
-        v_active = value[active]
+        quantize_cache_rows(
+            key_rotated,
+            key_cache,
+            quant,
+            "key",
+            active_slots,
+            page_size=page_size,
+        )
+        quantize_cache_rows(
+            value,
+            value_cache,
+            quant,
+            "value",
+            active_slots,
+            page_size=page_size,
+        )
+        return query_rotated
+    assert active is not None
+    if quant is None:
+        # Graph-capture-safe, zero-sync masked KV write.
+        num_kv_heads = key_cache.shape[-2]
+        content_dim = key_cache.shape[-1]
+        flat_k = key_cache.view(-1, num_kv_heads, content_dim)
+        flat_v = value_cache.view(-1, num_kv_heads, content_dim)
+        k_src = (
+            key_rotated
+            if key_rotated.dtype == flat_k.dtype
+            else key_rotated.to(flat_k.dtype)
+        )
+        v_src = value if value.dtype == flat_v.dtype else value.to(flat_v.dtype)
+        mask_3d = active[:, None, None]
+        if int(active.shape[0]) == 1:
+            # Single-token decode fast path: no cross-row slot collision is
+            # possible, and active_slots is already pre-initialized in shared
+            # memory before graph capture (zero dynamic index allocations).
+            old_k = flat_k.index_select(0, active_slots)
+            old_v = flat_v.index_select(0, active_slots)
+            flat_k.index_copy_(
+                0, active_slots, tensorplay.where(mask_3d, k_src, old_k)
+            )
+            flat_v.index_copy_(
+                0, active_slots, tensorplay.where(mask_3d, v_src, old_v)
+            )
+            return tensorplay.where(
+                mask_3d, query_rotated, tensorplay.zeros_like(query_rotated)
+            )
+        # Batched masked write (T > 1): redirect inactive rows to an active
+        # anchor row (writing its exact same value), or if every row is
+        # inactive (e.g. graph capture warmup), write back slot 0's existing
+        # value as a fixed-shape no-op. Pre-zero index buffers so host-side
+        # bounds checks during graph capture always observe valid index 0 while
+        # GPU replay writes the exact runtime slots before index_select/copy.
+        num_rows = int(active.shape[0])
+        idx_range = tensorplay.arange(
+            num_rows, dtype=tensorplay.int64, device=active.device
+        )
+        first_idx = active.to(tensorplay.float32).argmax(dim=0)
+        is_anchor = idx_range == first_idx
+        anchor_slot = tensorplay.zeros(
+            (1,), dtype=active_slots.dtype, device=active_slots.device
+        )
+        anchor_slot.copy_(
+            (active_slots * is_anchor.to(active_slots.dtype)).sum(
+                dim=0, keepdim=True
+            )
+        )
+        anchor_active = (
+            (active.to(tensorplay.int64).sum(dim=0, keepdim=True) > 0)[:, None, None]
+        )
+        eff_slots = tensorplay.zeros_like(active_slots)
+        eff_slots.copy_(
+            tensorplay.where(active, active_slots, anchor_slot.expand_as(active_slots))
+        )
+        anchor_weight_k = is_anchor.to(k_src.dtype)[:, None, None]
+        anchor_weight_v = is_anchor.to(v_src.dtype)[:, None, None]
+        anchor_new_k = (k_src * anchor_weight_k).sum(dim=0, keepdim=True)
+        anchor_new_v = (v_src * anchor_weight_v).sum(dim=0, keepdim=True)
+        anchor_k = tensorplay.where(
+            anchor_active,
+            anchor_new_k,
+            flat_k.index_select(0, anchor_slot),
+        ).expand_as(k_src)
+        anchor_v = tensorplay.where(
+            anchor_active,
+            anchor_new_v,
+            flat_v.index_select(0, anchor_slot),
+        ).expand_as(v_src)
+        flat_k.index_copy_(0, eff_slots, tensorplay.where(mask_3d, k_src, anchor_k))
+        flat_v.index_copy_(0, eff_slots, tensorplay.where(mask_3d, v_src, anchor_v))
+        return tensorplay.where(
+            mask_3d, query_rotated, tensorplay.zeros_like(query_rotated)
+        )
+    k_active = key_rotated[active]
+    v_active = value[active]
     quantize_cache_rows(
         k_active,
         key_cache,
@@ -546,10 +702,11 @@ def rope_and_cache_write(
         active_slots,
         page_size=page_size,
     )
-    if all_active:
-        return query_rotated
-    assert active is not None
-    return tensorplay.where(active[:, None, None], query_rotated, 0)
+    return tensorplay.where(
+        active[:, None, None],
+        query_rotated,
+        tensorplay.zeros_like(query_rotated),
+    )
 
 
 def paged_decode_attention(
@@ -690,6 +847,17 @@ def routed_moe_decode(
     topk_ids: tensorplay.Tensor,
     topk_weights: tensorplay.Tensor,
 ) -> tensorplay.Tensor:
+    if hidden_states.device.type != "cpu":
+        from megainfer.kernels import ops as kernel_ops
+
+        if kernel_ops._has_native_mega_op("grouped_mm", hidden_states):
+            return kernel_ops.routed_moe_grouped_mega(
+                hidden_states,
+                gate_up_weight,
+                down_weight,
+                topk_ids,
+                topk_weights,
+            )
     output = tensorplay.zeros_like(hidden_states)
     num_experts = gate_up_weight.shape[0]
     for expert_index in range(num_experts):

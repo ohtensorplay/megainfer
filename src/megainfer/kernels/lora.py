@@ -12,83 +12,95 @@ from __future__ import annotations
 
 import tensorplay
 import tensorplay.nn.functional as F
-import triton
-import triton.language as tl
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
 
 
-@triton.jit
-def _lora_shrink_kernel(
-    X,
-    A,
-    Slots,
-    Tmp,
-    IN: tl.constexpr,
-    R: tl.constexpr,
-    BLOCK_IN: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-) -> None:
-    token = tl.program_id(0)
-    slot = tl.load(Slots + token)
-    rows = tl.arange(0, BLOCK_R)
-    if slot < 0:
-        tl.store(
+if _HAS_TRITON:
+    @triton.jit
+    def _lora_shrink_kernel(
+        X,
+        A,
+        Slots,
+        Tmp,
+        IN: tl.constexpr,
+        R: tl.constexpr,
+        BLOCK_IN: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+    ) -> None:
+        token = tl.program_id(0)
+        slot = tl.load(Slots + token)
+        rows = tl.arange(0, BLOCK_R)
+        if slot < 0:
+            tl.store(
+                Tmp + token * R + rows,
+                tl.zeros((BLOCK_R,), dtype=tl.float32),
+                mask=rows < R,
+            )
+            return
+        accumulator = tl.zeros((BLOCK_R,), dtype=tl.float32)
+        for start in range(0, IN, BLOCK_IN):
+            cols = start + tl.arange(0, BLOCK_IN)
+            x = tl.load(X + token * IN + cols, mask=cols < IN, other=0).to(tl.float32)
+            a = tl.load(
+                A + slot * R * IN + rows[:, None] * IN + cols[None, :],
+                mask=(rows[:, None] < R) & (cols[None, :] < IN),
+                other=0,
+            ).to(tl.float32)
+            accumulator += tl.sum(a * x[None, :], axis=1)
+        tl.store(Tmp + token * R + rows, accumulator, mask=rows < R)
+
+
+    @triton.jit
+    def _lora_expand_kernel(
+        Y,
+        B,
+        Slots,
+        Tmp,
+        OUT: tl.constexpr,
+        R: tl.constexpr,
+        BLOCK_OUT: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        SCALE: tl.constexpr,
+    ) -> None:
+        token = tl.program_id(0)
+        slot = tl.load(Slots + token)
+        if slot < 0:
+            return
+        outputs = tl.program_id(1) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
+        rows = tl.arange(0, BLOCK_R)
+        lora_hidden = tl.load(
             Tmp + token * R + rows,
-            tl.zeros((BLOCK_R,), dtype=tl.float32),
             mask=rows < R,
+            other=0,
         )
-        return
-    accumulator = tl.zeros((BLOCK_R,), dtype=tl.float32)
-    for start in range(0, IN, BLOCK_IN):
-        cols = start + tl.arange(0, BLOCK_IN)
-        x = tl.load(X + token * IN + cols, mask=cols < IN, other=0).to(tl.float32)
-        a = tl.load(
-            A + slot * R * IN + rows[:, None] * IN + cols[None, :],
-            mask=(rows[:, None] < R) & (cols[None, :] < IN),
+        weights = tl.load(
+            B + slot * OUT * R + outputs[:, None] * R + rows[None, :],
+            mask=(outputs[:, None] < OUT) & (rows[None, :] < R),
             other=0,
         ).to(tl.float32)
-        accumulator += tl.sum(a * x[None, :], axis=1)
-    tl.store(Tmp + token * R + rows, accumulator, mask=rows < R)
-
-
-@triton.jit
-def _lora_expand_kernel(
-    Y,
-    B,
-    Slots,
-    Tmp,
-    OUT: tl.constexpr,
-    R: tl.constexpr,
-    BLOCK_OUT: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-    SCALE: tl.constexpr,
-) -> None:
-    token = tl.program_id(0)
-    slot = tl.load(Slots + token)
-    if slot < 0:
-        return
-    outputs = tl.program_id(1) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
-    rows = tl.arange(0, BLOCK_R)
-    lora_hidden = tl.load(
-        Tmp + token * R + rows,
-        mask=rows < R,
-        other=0,
-    )
-    weights = tl.load(
-        B + slot * OUT * R + outputs[:, None] * R + rows[None, :],
-        mask=(outputs[:, None] < OUT) & (rows[None, :] < R),
-        other=0,
-    ).to(tl.float32)
-    delta = SCALE * tl.sum(weights * lora_hidden[None, :], axis=1)
-    base = tl.load(
-        Y + token * OUT + outputs,
-        mask=outputs < OUT,
-        other=0,
-    ).to(tl.float32)
-    tl.store(
-        Y + token * OUT + outputs,
-        base + delta,
-        mask=outputs < OUT,
-    )
+        delta = SCALE * tl.sum(weights * lora_hidden[None, :], axis=1)
+        base = tl.load(
+            Y + token * OUT + outputs,
+            mask=outputs < OUT,
+            other=0,
+        ).to(tl.float32)
+        tl.store(
+            Y + token * OUT + outputs,
+            base + delta,
+            mask=outputs < OUT,
+        )
+else:
+    _lora_shrink_kernel = None
+    _lora_expand_kernel = None
 
 
 def lora_add(
@@ -127,7 +139,7 @@ def lora_add(
         tensor.is_contiguous()
         for tensor in (hidden, output, lora_a, lora_b, slots)
     )
-    if use_triton and contiguous and hidden.device.type == "cuda":
+    if _HAS_TRITON and use_triton and contiguous and hidden.device.type == "cuda":
         temporary = tensorplay.empty(
             (tokens, rank),
             dtype=tensorplay.float32,

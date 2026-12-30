@@ -536,18 +536,63 @@ def _default_compile(fn: Callable[..., Any]) -> Callable[..., Any]:
     return _make_default_compile(dynamic=True, use_megakernel=True)(fn)
 
 
+def _accelerator_available() -> bool:
+    accel = getattr(tensorplay, "accelerator", None)
+    if accel is not None:
+        is_avail = getattr(accel, "is_available", None)
+        if callable(is_avail):
+            try:
+                return bool(is_avail())
+            except (ImportError, AttributeError, NotImplementedError):
+                pass
+    return bool(tensorplay.cuda.is_available())
+
+
 def _sync() -> None:
-    if not tensorplay.cuda.is_available():
+    if not _accelerator_available():
         return
-    synchronize = getattr(tensorplay.cuda, "synchronize", None)
+    accel = getattr(tensorplay, "accelerator", None)
+    synchronize = getattr(accel, "synchronize", None) if accel is not None else None
     if callable(synchronize):
-        synchronize()
+        try:
+            synchronize()
+            return
+        except (ImportError, AttributeError, NotImplementedError):
+            pass
+    if tensorplay.cuda.is_available():
+        cuda_sync = getattr(tensorplay.cuda, "synchronize", None)
+        if callable(cuda_sync):
+            cuda_sync()
 
 
 def _device_memory_allocated() -> int:
-    if not tensorplay.cuda.is_available():
+    if not _accelerator_available():
         return 0
-    return int(tensorplay.cuda.memory_allocated())
+    accel = getattr(tensorplay, "accelerator", None)
+    mem_fn = getattr(accel, "memory_allocated", None) if accel is not None else None
+    if callable(mem_fn):
+        try:
+            return int(mem_fn())
+        except (ImportError, AttributeError, NotImplementedError):
+            pass
+    if tensorplay.cuda.is_available():
+        return int(tensorplay.cuda.memory_allocated())
+    return 0
+
+
+def _empty_device_cache() -> None:
+    if not _accelerator_available():
+        return
+    accel = getattr(tensorplay, "accelerator", None)
+    empty_fn = getattr(accel, "empty_cache", None) if accel is not None else None
+    if callable(empty_fn):
+        try:
+            empty_fn()
+            return
+        except (ImportError, AttributeError, NotImplementedError):
+            pass
+    if tensorplay.cuda.is_available():
+        tensorplay.cuda.empty_cache()
 
 
 def _time_call(fn: Callable[[Any], Any], x: Any, iterations: int = 20) -> float:
@@ -596,49 +641,72 @@ def _graph_time_call(
     """Time one callable inside a captured ``accelerator.Graph`` replay."""
     accel = getattr(tensorplay, "accelerator", None)
     device = getattr(x, "device", None)
-    if (
-        accel is None
-        or not accel.is_graph_supported(device)
-        or getattr(device, "type", "") != "cuda"
-        or not tensorplay.cuda.is_available()
-    ):
+    if accel is None or not accel.is_graph_supported(device):
         return None
+    dev_type = getattr(device, "type", "")
     pool = accel.graph_pool_handle(device)
-    stream = tensorplay.cuda.Stream()
-    current = tensorplay.cuda.current_stream()
-    stream.wait_stream(current)
+    if dev_type == "cuda" and tensorplay.cuda.is_available():
+        stream = tensorplay.cuda.Stream()
+        current = tensorplay.cuda.current_stream()
+        stream.wait_stream(current)
+        graph_obj = accel.Graph(device=device)
+        cap_out = None
+        try:
+            with tensorplay.cuda.stream(stream), tensorplay.inference_mode():
+                for _ in range(3):
+                    fn(x)
+            stream.synchronize()
+            current.wait_stream(stream)
+            with (
+                accel.graph(graph_obj, pool=pool, stream=stream),
+                tensorplay.inference_mode(),
+            ):
+                cap_out = fn(x)
+            with tensorplay.cuda.stream(stream):
+                for _ in range(5):
+                    graph_obj.replay()
+            stream.synchronize()
+            started = time.perf_counter()
+            with tensorplay.cuda.stream(stream):
+                for _ in range(iterations):
+                    graph_obj.replay()
+            stream.synchronize()
+            return (time.perf_counter() - started) / iterations
+        except (RuntimeError, NotImplementedError, AttributeError, ValueError, TypeError):
+            return None
+        finally:
+            del cap_out
+            try:
+                graph_obj.reset()
+            except (RuntimeError, AttributeError, NotImplementedError):
+                pass
+            current.wait_stream(stream)
+
     graph_obj = accel.Graph(device=device)
     cap_out = None
     try:
-        with tensorplay.cuda.stream(stream), tensorplay.inference_mode():
+        with tensorplay.inference_mode():
             for _ in range(3):
                 fn(x)
-        stream.synchronize()
-        current.wait_stream(stream)
-        with (
-            accel.graph(graph_obj, pool=pool, stream=stream),
-            tensorplay.inference_mode(),
-        ):
+        _sync()
+        with accel.graph(graph_obj, pool=pool), tensorplay.inference_mode():
             cap_out = fn(x)
-        with tensorplay.cuda.stream(stream):
-            for _ in range(5):
-                graph_obj.replay()
-        stream.synchronize()
+        for _ in range(5):
+            graph_obj.replay()
+        _sync()
         started = time.perf_counter()
-        with tensorplay.cuda.stream(stream):
-            for _ in range(iterations):
-                graph_obj.replay()
-        stream.synchronize()
+        for _ in range(iterations):
+            graph_obj.replay()
+        _sync()
         return (time.perf_counter() - started) / iterations
-    except Exception:  # noqa: BLE001 - fall back to direct timing
+    except (RuntimeError, NotImplementedError, AttributeError, ValueError, TypeError):
         return None
     finally:
         del cap_out
         try:
             graph_obj.reset()
-        except Exception:  # noqa: BLE001
+        except (RuntimeError, AttributeError, NotImplementedError):
             pass
-        current.wait_stream(stream)
 
 
 def _decode_speedup_ratio(
@@ -704,13 +772,13 @@ def _capture_safe(
                 graph_obj.replay()
             stream.synchronize()
             return True
-        except Exception:  # noqa: BLE001 - a failed probe rejects the region
+        except (RuntimeError, NotImplementedError, AttributeError, ValueError, TypeError):
             return False
         finally:
             del cap_out
             try:
                 graph_obj.reset()
-            except Exception:  # noqa: BLE001
+            except (RuntimeError, AttributeError, NotImplementedError):
                 pass
             current.wait_stream(stream)
 
@@ -724,13 +792,13 @@ def _capture_safe(
             cap_out = compiled(probe, *params)
         graph_obj.replay()
         return True
-    except Exception:  # noqa: BLE001 - a failed probe rejects the region
+    except (RuntimeError, NotImplementedError, AttributeError, ValueError, TypeError):
         return False
     finally:
         del cap_out
         try:
             graph_obj.reset()
-        except Exception:  # noqa: BLE001
+        except (RuntimeError, AttributeError, NotImplementedError):
             pass
 
 
@@ -781,7 +849,7 @@ class StaxCompileProvider:
             return self._artifact_budget_exceeded
         if self._artifact_budget_exceeded:
             return True
-        if not tensorplay.cuda.is_available():
+        if not _accelerator_available():
             return False
         growth = _device_memory_allocated() - self._baseline_alloc
         if growth > budget:
@@ -835,7 +903,7 @@ class StaxCompileProvider:
         gc.collect()
         _sync()
         self._baseline_alloc = (
-            _device_memory_allocated() if tensorplay.cuda.is_available() else None
+            _device_memory_allocated() if _accelerator_available() else None
         )
         evidence: list[RegionEvidence] = []
         if "dense_mlp" in self.policy.regions:
@@ -861,7 +929,7 @@ class StaxCompileProvider:
                     0,
                     _device_memory_allocated() - self._baseline_alloc,
                 )
-                if self._baseline_alloc is not None and tensorplay.cuda.is_available()
+                if self._baseline_alloc is not None and _accelerator_available()
                 else 0
             ),
             regions=tuple(evidence),
@@ -1541,8 +1609,7 @@ class StaxCompileProvider:
                 self._artifact_bytes_total - entry[1],
             )
             gc.collect()
-            if tensorplay.cuda.is_available():
-                tensorplay.cuda.empty_cache()
+            _empty_device_cache()
 
     def _admit(
         self,
@@ -1663,7 +1730,7 @@ class StaxCompileProvider:
 
         try:
             fn, params = builder()
-            cuda = tensorplay.cuda.is_available()
+            cuda = _accelerator_available()
             compiled_by_tokens: dict[int, Callable[..., Any]] = {}
             decode_by_tokens: dict[int, Callable[..., Any]] = {}
             notes: list[str] = []

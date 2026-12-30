@@ -100,11 +100,19 @@ def main() -> None:
     graph_sizes = tuple(
         int(value) for value in args.cuda_graph_batches.split(",") if value
     )
+    device_prefix = args.device.split(":", 1)[0].strip().lower()
+    is_cuda = device_prefix == "cuda"
+    import tensorplay
+
+    graph_supported = is_cuda or bool(
+        tensorplay.accelerator.is_graph_supported(device_prefix)
+    )
     engine = Engine(
         EngineConfig(
             model_path=str(model_path),
             device=args.device,
             dtype=args.dtype,
+            use_triton=is_cuda,
             page_size=args.page_size,
             max_cache_tokens=(
                 None if args.max_cache_tokens == 0 else args.max_cache_tokens
@@ -114,7 +122,7 @@ def main() -> None:
             max_num_batched_tokens=args.max_batched_tokens,
             prefill_chunk_size=args.prefill_chunk_size,
             enable_prefix_cache=not args.no_prefix_cache,
-            enable_cuda_graph=not args.no_cuda_graph,
+            enable_cuda_graph=(not args.no_cuda_graph) and graph_supported,
             cuda_graph_batch_sizes=graph_sizes,
             compile_backend=args.compile_backend,
             compile_regions=args.compile_regions,

@@ -66,7 +66,7 @@ def _mega_op_backends(backend_name: str) -> frozenset[str]:
         from tensorplay.ops import mega as mega_ops
 
         ops_map = mega_ops.list_mega_ops(backend_name)
-    except Exception:  # noqa: BLE001
+    except (ImportError, AttributeError, NotImplementedError):
         return frozenset()
     return frozenset(
         f"tensorplay.ops.mega.{op_name}"
@@ -293,11 +293,13 @@ class _TensorPlayBackendProvider(_ProviderBase):
         if callable(get_name):
             try:
                 device_name = str(get_name(target))
-            except Exception:  # noqa: BLE001
+            except TypeError:
                 try:
                     device_name = str(get_name())
-                except Exception:  # noqa: BLE001
+                except (AttributeError, NotImplementedError):
                     pass
+            except (AttributeError, NotImplementedError):
+                pass
         return ProviderEvidence.create(
             provider=self.name,
             accelerator=self.accelerator,
@@ -349,11 +351,8 @@ class DCUProvider(_TensorPlayBackendProvider):
         if callable(sync):
             try:
                 sync(hip_target)
-            except Exception:  # noqa: BLE001
-                try:
-                    sync()
-                except Exception:  # noqa: BLE001
-                    pass
+            except TypeError:
+                sync()
         free_bytes = total_memory_bytes
         total_bytes = total_memory_bytes
         mem_info = getattr(dcu_mod, "mem_get_info", None) or getattr(
@@ -362,7 +361,7 @@ class DCUProvider(_TensorPlayBackendProvider):
         if callable(mem_info) and total_bytes is None:
             try:
                 free_val, total_val = mem_info(hip_target)
-            except Exception:  # noqa: BLE001
+            except TypeError:
                 free_val, total_val = mem_info()
             free_bytes, total_bytes = int(free_val), int(total_val)
         if total_bytes is None:
@@ -376,11 +375,13 @@ class DCUProvider(_TensorPlayBackendProvider):
         if callable(get_name):
             try:
                 device_name = str(get_name(hip_target))
-            except Exception:  # noqa: BLE001
+            except TypeError:
                 try:
                     device_name = str(get_name())
-                except Exception:  # noqa: BLE001
+                except (AttributeError, NotImplementedError):
                     pass
+            except (AttributeError, NotImplementedError):
+                pass
         return ProviderEvidence.create(
             provider=self.name,
             accelerator=self.accelerator,
@@ -401,6 +402,71 @@ class MPSProvider(_TensorPlayBackendProvider):
     accelerator: str = "mps"
     module_attr: str = "mps"
     supported_dtypes: tuple[str, ...] = _PORTABLE_DTYPES_WITH_FP32
+
+    def probe(
+        self, *, device: str = "mps", total_memory_bytes: int | None = None
+    ) -> ProviderEvidence:
+        import tensorplay  # lazy: an unselected provider never imports this
+
+        mps_mod = getattr(tensorplay, "mps", None)
+        is_avail = getattr(mps_mod, "is_available", None)
+        if mps_mod is None or not callable(is_avail) or not is_avail():
+            raise ProviderError(
+                f"{self.name} provider is unavailable on this host"
+            )
+        sync = getattr(mps_mod, "synchronize", None)
+        if callable(sync):
+            try:
+                sync()
+            except (AttributeError, NotImplementedError):
+                pass
+        device_name = "apple-silicon-mps"
+        recommended_max = 0
+        get_props = getattr(mps_mod, "get_device_properties", None)
+        if callable(get_props):
+            try:
+                props = get_props()
+                if isinstance(props, Mapping):
+                    name_val = props.get("name")
+                    if name_val:
+                        device_name = str(name_val)
+                    rec_val = props.get("recommended_max_memory")
+                    if isinstance(rec_val, (int, float)) and rec_val > 0:
+                        recommended_max = int(rec_val)
+            except (ImportError, AttributeError, NotImplementedError):
+                pass
+        if recommended_max <= 0:
+            rec_fn = getattr(mps_mod, "recommended_max_memory", None)
+            if callable(rec_fn):
+                try:
+                    recommended_max = int(rec_fn())
+                except (ImportError, AttributeError, NotImplementedError):
+                    recommended_max = 0
+        total_bytes = (
+            int(total_memory_bytes)
+            if total_memory_bytes is not None
+            else (recommended_max if recommended_max > 0 else _host_memory_bytes())
+        )
+        allocated = 0
+        for attr in ("driver_allocated_memory", "current_allocated_memory", "memory_allocated"):
+            fn = getattr(mps_mod, attr, None)
+            if callable(fn):
+                try:
+                    allocated = int(fn())
+                    break
+                except (ImportError, AttributeError, NotImplementedError):
+                    continue
+        free_bytes = max(0, total_bytes - max(0, allocated))
+        return ProviderEvidence.create(
+            provider=self.name,
+            accelerator=self.accelerator,
+            device_name=device_name,
+            compute_capability=(0, 0),
+            total_memory_bytes=total_bytes,
+            free_memory_bytes=free_bytes,
+            supported_dtypes=self.supported_dtypes,
+            backends=self.effective_backends(),
+        )
 
 
 @dataclass(frozen=True, slots=True)

@@ -12,8 +12,15 @@ shape so capture and replay use the same address.
 
 from __future__ import annotations
 
-import triton
-import triton.language as tl
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
 
 import tensorplay
 
@@ -54,50 +61,53 @@ def _select_cpu(
     return selected
 
 
-@triton.jit
-def _sparse_topk_select_kernel(
-    scores_ptr,
-    tables_ptr,
-    out_ptr,
-    P: tl.constexpr,
-    K: tl.constexpr,
-    TOP_K: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0)
-    offsets = tl.arange(0, BLOCK)
-    valid = offsets < P
+if _HAS_TRITON:
+    @triton.jit
+    def _sparse_topk_select_kernel(
+        scores_ptr,
+        tables_ptr,
+        out_ptr,
+        P: tl.constexpr,
+        K: tl.constexpr,
+        TOP_K: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        offsets = tl.arange(0, BLOCK)
+        valid = offsets < P
 
-    scores = tl.load(
-        scores_ptr + row * P + offsets,
-        mask=valid,
-        other=-float("inf"),
-    ).to(tl.float32)
-    tables = tl.load(
-        tables_ptr + row * P + offsets,
-        mask=valid,
-        other=0,
-    ).to(tl.int32)
+        scores = tl.load(
+            scores_ptr + row * P + offsets,
+            mask=valid,
+            other=-float("inf"),
+        ).to(tl.float32)
+        tables = tl.load(
+            tables_ptr + row * P + offsets,
+            mask=valid,
+            other=0,
+        ).to(tl.int32)
 
-    # Exclude the forced sink/tail pages from the argmax pool; they are added
-    # back explicitly so they can never be dropped or duplicated.
-    work = tl.where(
-        (offsets == 0) | (offsets == P - 1), -float("inf"), scores
-    )
-    selected = tl.zeros((BLOCK,), tl.int32)
-    for _ in range(TOP_K):
-        best = tl.argmax(work, 0)
-        selected = tl.where(offsets == best, 1, selected)
-        work = tl.where(offsets == best, -float("inf"), work)
+        # Exclude the forced sink/tail pages from the argmax pool; they are added
+        # back explicitly so they can never be dropped or duplicated.
+        work = tl.where(
+            (offsets == 0) | (offsets == P - 1), -float("inf"), scores
+        )
+        selected = tl.zeros((BLOCK,), tl.int32)
+        for _ in range(TOP_K):
+            best = tl.argmax(work, 0)
+            selected = tl.where(offsets == best, 1, selected)
+            work = tl.where(offsets == best, -float("inf"), work)
 
-    selected = tl.where(offsets == 0, 1, selected)
-    selected = tl.where(offsets == P - 1, 1, selected)
+        selected = tl.where(offsets == 0, 1, selected)
+        selected = tl.where(offsets == P - 1, 1, selected)
 
-    # rank = position of this page in the ascending selected order. Storing
-    # tables[offsets] at out[rank] yields physical page ids sorted by logical
-    # position, which preserves causal order across the selected blocks.
-    rank = tl.cumsum(selected, 0) - 1
-    tl.store(out_ptr + row * K + rank, tables, mask=selected > 0)
+        # rank = position of this page in the ascending selected order. Storing
+        # tables[offsets] at out[rank] yields physical page ids sorted by logical
+        # position, which preserves causal order across the selected blocks.
+        rank = tl.cumsum(selected, 0) - 1
+        tl.store(out_ptr + row * K + rank, tables, mask=selected > 0)
+else:
+    _sparse_topk_select_kernel = None
 
 
 class SparseTopKSelector:
@@ -125,7 +135,7 @@ class SparseTopKSelector:
             raise AttentionConfigError("sparse selection needs nonempty inputs")
         k = min(self.top_k + 2, pages)
         top_k = max(k - 2, 0)
-        if block_tables.device.type != "cuda":
+        if block_tables.device.type != "cuda" or not _HAS_TRITON:
             return _select_cpu(scores, block_tables, self.top_k)
         key = (batch, pages, k, str(block_tables.device))
         out = self._buffers.get(key)

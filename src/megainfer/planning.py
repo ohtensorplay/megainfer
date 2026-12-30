@@ -142,7 +142,7 @@ def build_execution_plan(
         raise PlanContractError("graph buckets must be sorted and unique")
     if any(bucket > workload.max_batch_size for bucket in normalized_buckets):
         raise PlanContractError("graph bucket exceeds the maximum batch size")
-    if normalized_buckets and not use_triton:
+    if normalized_buckets and hardware.accelerator == "cuda" and not use_triton:
         raise PlanContractError("decode CUDA Graphs require fixed Triton kernels")
     if tensorcore_moe_min_tokens > workload.max_batch_size:
         tensorcore_moe_min_tokens = workload.max_batch_size + 1

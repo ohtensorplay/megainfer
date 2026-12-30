@@ -20,12 +20,6 @@ import tensorplay
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
 
-from megainfer.kernels.int4_gemm import (
-    dequantize_int4_weight_into,
-    dense_weight_buffer,
-    int4_dequant_gemm,
-    reserve_split_counters,
-)
 from megainfer.kernels.quant_fp import int4_weight_mm
 
 # Opt-in Marlin-class W4A16 GEMM (self-contained CUDA kernel in
@@ -160,6 +154,8 @@ class Int4GroupLinear(nn.Module):
         self.register_buffer("marlin_s", None)
         self._loaded = False
         if self.device.type == "cuda":
+            from megainfer.kernels.int4_gemm import reserve_split_counters
+
             # Reserve the self-reducing GEMM counters now, so CUDA graph
             # capture never has to allocate them mid-capture.
             reserve_split_counters(self.device)
@@ -170,7 +166,7 @@ class Int4GroupLinear(nn.Module):
 
     @property
     def uses_triton(self) -> bool:
-        return self.packed_tc is None
+        return self.device.type == "cuda" and self.packed_tc is None
 
     def load_compressed(
         self,
@@ -208,7 +204,7 @@ class Int4GroupLinear(nn.Module):
         codes_u8 = packed.to(device=self.device).view(tensorplay.uint8)
         packed_u8 = codes_u8.reshape(rows, width // 2).contiguous()
         scale_dev = scale.to(device=self.device, dtype=self.dtype)
-        if self.pair_interleaved:
+        if self.pair_interleaved and self.device.type == "cuda":
             # Repack ``[gate_0..gate_H-1, up_0..up_H-1]`` into element pairs
             # ``[gate_0, up_0, gate_1, up_1, ...]`` so one column tile owns both
             # operands of the SwiGLU activation and the GEMM store can fold it.
@@ -242,6 +238,12 @@ class Int4GroupLinear(nn.Module):
                         self.packed = None
                         self.scale = None
             return
+        if self.device.type == "mps":
+            # Apple Silicon MPS routes directly through Layer 0 tensorplay.ops.mega.w4a16_mm
+            # using the canonical packed uint8 [N, K // 2] + scale [N, K // group_size] layout.
+            self.packed_tc = None
+            self.scale_zero = None
+            return
         # Non-CUDA fallback keeps TensorPlay's native int4 GEMM, which needs
         # the tensor-core B fragment plus the transposed scale/zero metadata.
         packed_fragment, scale_zero = pack_compressed_int4(
@@ -258,7 +260,8 @@ class Int4GroupLinear(nn.Module):
         """Whether this projection can fold ``silu(gate) * up`` into its store."""
 
         return (
-            self.pair_interleaved
+            self.device.type == "cuda"
+            and self.pair_interleaved
             and self.packed_tc is None
             and self.packed is not None
             and self.scale is not None
@@ -271,6 +274,8 @@ class Int4GroupLinear(nn.Module):
 
         if not self.fuse_silu_pairs:
             raise RuntimeError("paired silu fusion is not available here")
+        from megainfer.kernels.int4_gemm import int4_dequant_gemm
+
         return int4_dequant_gemm(
             hidden_states,
             self.packed,
@@ -304,6 +309,15 @@ class Int4GroupLinear(nn.Module):
             )
         if self.packed is None or self.scale is None:
             raise RuntimeError("int4 projection has no loaded weight")
+        if self.device.type == "mps":
+            from tensorplay.ops import mega as mega_ops
+
+            return mega_ops.w4a16_mm(
+                hidden_states,
+                self.packed,
+                self.scale,
+                group_size=self.group_size,
+            )
         rows = int(hidden_states.shape[0]) if hidden_states.dim() > 1 else 1
         if (
             rows >= DENSE_PREFILL_MIN_ROWS
@@ -316,6 +330,11 @@ class Int4GroupLinear(nn.Module):
             # Compute-bound prefill: one linear unpack pass into scratch, then
             # the hardware GEMM.  Numerically this is the same dequantisation
             # the checkpoint defines, just hoisted out of the tile loop.
+            from megainfer.kernels.int4_gemm import (
+                dequantize_int4_weight_into,
+                dense_weight_buffer,
+            )
+
             weight = dequantize_int4_weight_into(
                 self.packed,
                 self.scale,
@@ -327,6 +346,8 @@ class Int4GroupLinear(nn.Module):
                 ),
             )
             return F.linear(hidden_states, weight)
+        from megainfer.kernels.int4_gemm import int4_dequant_gemm
+
         return int4_dequant_gemm(
             hidden_states,
             self.packed,

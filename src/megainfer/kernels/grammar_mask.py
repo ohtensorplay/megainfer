@@ -18,44 +18,55 @@ applicable. Both paths leave allowed logits bit-for-bit unchanged.
 from __future__ import annotations
 
 import tensorplay
-import triton
-import triton.language as tl
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
 
 
-@triton.jit
-def _apply_bitmask_kernel(
-    logits_ptr,
-    bitmask_ptr,
-    rows_ptr,
-    logits_vocab: tl.constexpr,
-    grammar_vocab: tl.constexpr,
-    words: tl.constexpr,
-    block: tl.constexpr,
-) -> None:
-    mask_row = tl.program_id(0)
-    block_index = tl.program_id(1)
-    logits_row = tl.load(rows_ptr + mask_row)
-    offsets = block_index * block + tl.arange(0, block)
-    valid = offsets < logits_vocab
-    in_grammar = offsets < grammar_vocab
-    word_index = offsets // 32
-    bit_index = offsets % 32
-    word = tl.load(
-        bitmask_ptr + mask_row * words + word_index,
-        mask=valid & in_grammar,
-        other=0,
-    )
-    allowed = (((word >> bit_index) & 1) != 0) & in_grammar
-    values = tl.load(
-        logits_ptr + logits_row * logits_vocab + offsets,
-        mask=valid,
-        other=-float("inf"),
-    )
-    tl.store(
-        logits_ptr + logits_row * logits_vocab + offsets,
-        tl.where(allowed & valid, values, -float("inf")),
-        mask=valid,
-    )
+if _HAS_TRITON:
+    @triton.jit
+    def _apply_bitmask_kernel(
+        logits_ptr,
+        bitmask_ptr,
+        rows_ptr,
+        logits_vocab: tl.constexpr,
+        grammar_vocab: tl.constexpr,
+        words: tl.constexpr,
+        block: tl.constexpr,
+    ) -> None:
+        mask_row = tl.program_id(0)
+        block_index = tl.program_id(1)
+        logits_row = tl.load(rows_ptr + mask_row)
+        offsets = block_index * block + tl.arange(0, block)
+        valid = offsets < logits_vocab
+        in_grammar = offsets < grammar_vocab
+        word_index = offsets // 32
+        bit_index = offsets % 32
+        word = tl.load(
+            bitmask_ptr + mask_row * words + word_index,
+            mask=valid & in_grammar,
+            other=0,
+        )
+        allowed = (((word >> bit_index) & 1) != 0) & in_grammar
+        values = tl.load(
+            logits_ptr + logits_row * logits_vocab + offsets,
+            mask=valid,
+            other=-float("inf"),
+        )
+        tl.store(
+            logits_ptr + logits_row * logits_vocab + offsets,
+            tl.where(allowed & valid, values, -float("inf")),
+            mask=valid,
+        )
+else:
+    _apply_bitmask_kernel = None
 
 
 def apply_grammar_bitmask(
@@ -90,7 +101,7 @@ def apply_grammar_bitmask(
         raise ValueError("grammar bitmask width does not match grammar vocabulary")
     if count == 0:
         return
-    if rows.device.type == "cuda" and logits.device.type == "cuda":
+    if _HAS_TRITON and rows.device.type == "cuda" and logits.device.type == "cuda":
         block = 256
         _apply_bitmask_kernel[(count, triton.cdiv(size, block))](
             logits,

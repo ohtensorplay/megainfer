@@ -167,13 +167,13 @@ def bind_kernel_plan(
     else:
         core = CoreKernelBindings(
             linear=linear,
-            rms_norm=fallback.rms_norm,
-            fused_add_rms_norm=fallback.fused_add_rms_norm,
+            rms_norm=tensorplay_backend.rms_norm,
+            fused_add_rms_norm=tensorplay_backend.fused_add_rms_norm,
             offset_rms_norm=fallback.offset_rms_norm,
             fused_add_offset_rms_norm=(
                 fallback.fused_add_offset_rms_norm
             ),
-            silu_and_mul=fallback.silu_and_mul,
+            silu_and_mul=tensorplay_backend.silu_and_mul,
             fused_qkv_norm_rope_cache_write=(
                 tensorplay_backend.fused_qkv_norm_rope_cache_write
             ),
@@ -181,7 +181,7 @@ def bind_kernel_plan(
                 dispatch_rope_cache_write,
                 policy=policy,
             ),
-            paged_decode_attention=fallback.paged_decode_attention,
+            paged_decode_attention=tensorplay_backend.paged_decode_attention,
             paged_prefill_attention=paged_prefill_attention,
             gdn_causal_conv_update=None,
             gdn_causal_conv_prefill=None,
