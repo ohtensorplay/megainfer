@@ -36,6 +36,13 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _tb_available() -> bool:
+    check = getattr(dist, "is_tb_available", None)
+    if callable(check):
+        return bool(check())
+    return hasattr(getattr(tp, "_C", None), "ProcessGroupTB")
+
+
 # ---------------------------------------------------------------------------
 # 1. Regression tests for Qwen2.5 (qk_norm=False) Metal 4 Graph capture fix
 # ---------------------------------------------------------------------------
@@ -238,7 +245,7 @@ def test_qwen2_no_qk_norm_engine_e2e_cpu(tmp_path: Path) -> None:
 
 
 def _make_loopback_groups(world_size: int) -> list[MacClusterCollectiveGroup]:
-    if not dist.is_tb_available():
+    if not _tb_available():
         pytest.skip("Layer 0 ProcessGroupTB not compiled in this build")
     store = dist.HashStore()
     group_name = f"mac_test_{_free_port()}"
@@ -381,7 +388,7 @@ def test_three_mac_loopback_mesh_all_reduce_and_pp_handoff() -> None:
 
 
 def test_tb_rdma_helpers_and_profiler_parsing() -> None:
-    if dist.is_tb_available():
+    if _tb_available():
         pg_tb = tp._C._distributed.ProcessGroupTB
         assert pg_tb.page_aligned_size(1) == APPLE_PAGE_SIZE
         assert pg_tb.page_aligned_size(APPLE_PAGE_SIZE) == APPLE_PAGE_SIZE

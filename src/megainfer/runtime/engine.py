@@ -601,8 +601,10 @@ class EngineConfig:
                     "Triton kernels require a CUDA device; set use_triton=False "
                     "for portable backends"
                 )
-            if self.enable_cuda_graph and not tensorplay.accelerator.is_graph_supported(
-                device_prefix
+            if (
+                self.enable_cuda_graph
+                and device_prefix != "mps"
+                and not tensorplay.accelerator.is_graph_supported(device_prefix)
             ):
                 raise EngineError(
                     "CUDA Graphs require a CUDA or graph-capable accelerator device; "
