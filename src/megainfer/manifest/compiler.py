@@ -500,6 +500,7 @@ def compile_hf_config_to_manifest(
         logit_scale=geom.logit_scale,
         num_experts=num_experts,
         experts_per_token=experts_per_token,
+        num_expert_groups=geom.num_expert_groups,
         moe_intermediate_size=moe_intermediate_size,
         norm_topk_prob=geom.norm_topk_prob,
         moe_scoring_func=geom.moe_scoring_func,
@@ -731,19 +732,29 @@ def compile_hf_config_to_manifest(
                         )
                     )
             if geom.post_norm_sandwich:
+                pre_ff_src = (
+                    f"{hp}.pre_mlp_layernorm.weight"
+                    if f"{hp}.pre_mlp_layernorm.weight" in shapes
+                    else f"{hp}.pre_feedforward_layernorm.weight"
+                )
+                post_ff_src = (
+                    f"{hp}.post_mlp_layernorm.weight"
+                    if f"{hp}.post_mlp_layernorm.weight" in shapes
+                    else f"{hp}.post_feedforward_layernorm.weight"
+                )
                 weights.extend(
                     (
                         WeightDecl(
                             name=f"{lp}.pre_feedforward_layernorm.weight",
                             shape=(hidden_size,),
                             dtype=dtype,
-                            sources=(f"{hp}.pre_feedforward_layernorm.weight",),
+                            sources=(pre_ff_src,),
                         ),
                         WeightDecl(
                             name=f"{lp}.post_feedforward_layernorm.weight",
                             shape=(hidden_size,),
                             dtype=dtype,
-                            sources=(f"{hp}.post_feedforward_layernorm.weight",),
+                            sources=(post_ff_src,),
                         ),
                     )
                 )
@@ -2453,6 +2464,8 @@ def compile_hf_config_to_manifest(
                         ("top_k", experts_per_token),
                         ("norm_topk_prob", geom.norm_topk_prob),
                     ]
+                    if geom.num_expert_groups > 1:
+                        moe_attrs.append(("num_expert_groups", geom.num_expert_groups))
                     if geom.moe_scoring_func != "softmax":
                         moe_attrs.append(("scoring_func", geom.moe_scoring_func))
                     if geom.routed_scaling_factor != 1.0:

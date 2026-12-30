@@ -1105,23 +1105,43 @@ def _portable_moe_ffn(
     down_bias: tensorplay.Tensor | None = None,
     swiglu_limit: float = 0.0,
     swiglu_alpha: float = 1.702,
+    num_expert_groups: int = 0,
 ) -> tensorplay.Tensor:
-    """Exact TensorPlay-native routed SwiGLU / GPT-OSS MoE (portable across all backends)."""
+    """Exact TensorPlay-native routed SwiGLU / GPT-OSS / MoGE MoE (portable across all backends)."""
 
     router_logits = F.linear(hidden, gate_weight, router_bias)
+    num_experts = gate_up_weight.shape[0]
     if scoring_func == "sigmoid":
         scores = tensorplay.sigmoid(router_logits.float())
         choice = scores + score_bias.float() if score_bias is not None else scores
-        _, topk_ids = tensorplay.topk(choice, top_k, dim=-1)
+    else:
+        scores = tensorplay.softmax(router_logits.float(), dim=-1)
+        choice = scores
+
+    if (
+        num_expert_groups > 1
+        and num_experts % num_expert_groups == 0
+        and top_k % num_expert_groups == 0
+    ):
+        # MoGE (Mixture of Grouped Experts): pick top_k // G experts from each
+        # group so every expert group receives an identical token load.
+        experts_per_group = num_experts // num_expert_groups
+        k_per_group = top_k // num_expert_groups
+        grouped_choice = choice.reshape(-1, num_expert_groups, experts_per_group)
+        _, local_ids = tensorplay.topk(grouped_choice, k_per_group, dim=-1)
+        group_offsets = (
+            tensorplay.arange(num_expert_groups, device=hidden.device, dtype=local_ids.dtype)
+            * experts_per_group
+        ).reshape(1, num_expert_groups, 1)
+        topk_ids = (local_ids + group_offsets).reshape(-1, top_k)
         topk_weights = scores.gather(-1, topk_ids)
     else:
-        probs = tensorplay.softmax(router_logits.float(), dim=-1)
-        topk_weights, topk_ids = tensorplay.topk(probs, top_k, dim=-1)
+        _, topk_ids = tensorplay.topk(choice, top_k, dim=-1)
+        topk_weights = scores.gather(-1, topk_ids)
     if norm_topk_prob:
         topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
     topk_weights = topk_weights.to(hidden.dtype)
     output = tensorplay.zeros_like(hidden)
-    num_experts = gate_up_weight.shape[0]
     inter = down_weight.shape[2]
     for expert_idx in range(num_experts):
         token_mask = topk_ids == expert_idx
@@ -1447,8 +1467,10 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 packed[n1:].copy_(w_sg)
 
     def enable_decode_cuda_graph(self, enabled: bool = True) -> None:
-        """Enable or disable automatic Breakable CUDA Graph capture/replay on decode."""
-        self._decode_cuda_graph_enabled = bool(enabled) and (self.device.type == "cuda")
+        """Enable or disable automatic Breakable Accelerator Graph capture/replay on decode."""
+        self._decode_cuda_graph_enabled = bool(enabled) and bool(
+            tensorplay.accelerator.is_graph_supported(self.device)
+        )
         if not self._decode_cuda_graph_enabled:
             self._decode_graph_buckets.clear()
 
@@ -2855,7 +2877,11 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         elif call.op == "fused_add_rms_norm":
             weight = bound_weights[0]
             eps = float(attrs.get("eps", self.manifest.metadata.rms_norm_eps))
-            if self.kernel_policy.use_triton:
+            from tensorplay.ops import mega as _mega_ops
+
+            if self.kernel_policy.use_triton or _mega_ops.has_mega_op(
+                "fused_add_rms_norm", self.device
+            ):
                 fused_fn = core.fused_add_rms_norm
                 fn = lambda batch, cache, x, res, _w=weight, _e=eps, _f=fused_fn: _f(
                     x, res, _w, _e
@@ -2961,20 +2987,40 @@ class ManifestModel(MTPTargetMixin, nn.Module):
 
                 fn = _run_lora_linear
             elif needs_tp_reduce:
-                def _run_tp_row_linear(
-                    batch: ExecutionBatch,
-                    cache: PagedKVCache,
-                    x: tensorplay.Tensor,
-                    _w=weight,
-                    _b=bias,
-                    _lf=linear_fn,
-                    _rf=reduce_fn,
-                ) -> tensorplay.Tensor:
-                    out = _lf(x, _w)
-                    _rf(out)
-                    return out if _b is None else out + _b
+                from tensorplay.ops import mega as _mega_ops
 
-                fn = _run_tp_row_linear
+                _comm_name = str(getattr(self.collective, "comm_name", "") or "")
+                if _comm_name and _mega_ops.has_mega_op("matmul_all_reduce", self.device):
+                    _mar_fn = _mega_ops.matmul_all_reduce
+
+                    def _run_tp_mc2_row_linear(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        x: tensorplay.Tensor,
+                        _w=weight,
+                        _b=bias,
+                        _cn=_comm_name,
+                        _rf=reduce_fn,
+                        _mar=_mar_fn,
+                    ) -> tensorplay.Tensor:
+                        return _mar(x, _w, bias=_b, group_name=_cn, reduce_fn=_rf)
+
+                    fn = _run_tp_mc2_row_linear
+                else:
+                    def _run_tp_row_linear(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        x: tensorplay.Tensor,
+                        _w=weight,
+                        _b=bias,
+                        _lf=linear_fn,
+                        _rf=reduce_fn,
+                    ) -> tensorplay.Tensor:
+                        out = _lf(x, _w)
+                        _rf(out)
+                        return out if _b is None else out + _b
+
+                    fn = _run_tp_row_linear
             elif (
                 call.weights[0] == "lm_head.weight"
                 and self._vocab_parallel_lm_head
@@ -3006,7 +3052,37 @@ class ManifestModel(MTPTargetMixin, nn.Module):
 
                 fn = _run_vocab_parallel_lm_head
             elif bias is None:
-                fn = lambda batch, cache, x, _w=weight, _f=linear_fn: _f(x, _w)
+                from tensorplay.ops import mega as _mega_ops
+
+                if (
+                    _mega_ops.has_mega_op("packed_linear", self.device)
+                    and _mega_ops.has_mega_op("pack_linear_weight", self.device)
+                ):
+                    _packed_box: list[Any] = [None]
+                    _packed_fn = _mega_ops.packed_linear
+                    _pack_fn = _mega_ops.pack_linear_weight
+                    _w_name = call.weights[0]
+                    if not hasattr(self, "_packed_linear_boxes"):
+                        self._packed_linear_boxes: dict[str, list[tuple[tensorplay.Tensor, list[Any]]]] = {}
+                    self._packed_linear_boxes.setdefault(_w_name, []).append((weight, _packed_box))
+
+                    def _run_maybe_packed_linear(
+                        batch: ExecutionBatch,
+                        cache: PagedKVCache,
+                        x: tensorplay.Tensor,
+                        _w=weight,
+                        _f=linear_fn,
+                        _box=_packed_box,
+                        _pf=_packed_fn,
+                    ) -> tensorplay.Tensor:
+                        pw = _box[0]
+                        if pw is not None:
+                            return _pf(x, pw)
+                        return _f(x, _w)
+
+                    fn = _run_maybe_packed_linear
+                else:
+                    fn = lambda batch, cache, x, _w=weight, _f=linear_fn: _f(x, _w)
             else:
                 fn = lambda batch, cache, x, _w=weight, _b=bias: F.linear(x, _w, _b)
         elif call.op == "qkv_rope_kv_write":
@@ -3611,6 +3687,14 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             idx_rot_half = min(idx_head_dim // 2, idx_rot_dim // 2)
 
             if not has_indexer:
+                import inspect as _inspect
+
+                try:
+                    _pd_sig = _inspect.signature(paged_decode)
+                    _pd_has_host_seq = "seqused_k_host" in _pd_sig.parameters
+                except Exception:
+                    _pd_has_host_seq = False
+
                 def _run_attn(
                     batch: ExecutionBatch,
                     cache: PagedKVCache,
@@ -3622,6 +3706,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     _ic=is_causal,
                     _pd=paged_decode,
                     _pp=paged_prefill,
+                    _phs=_pd_has_host_seq,
                 ) -> tensorplay.Tensor:
                     kv_arena = cache.kv if hasattr(cache, "kv") else cache
                     k_cache, v_cache = kv_arena.layer(_li)
@@ -3637,14 +3722,31 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                             is_causal=_ic,
                         )
                     elif batch.all_decode:
-                        out = _pd(
-                            query,
-                            k_cache,
-                            v_cache,
-                            batch.block_tables,
-                            batch.sequence_lengths,
-                            batch.page_size,
-                        )
+                        if _phs:
+                            host_seq = tuple(
+                                c + q
+                                for c, q in zip(
+                                    batch.context_lengths, batch.query_lengths
+                                )
+                            )
+                            out = _pd(
+                                query,
+                                k_cache,
+                                v_cache,
+                                batch.block_tables,
+                                batch.sequence_lengths,
+                                batch.page_size,
+                                seqused_k_host=host_seq,
+                            )
+                        else:
+                            out = _pd(
+                                query,
+                                k_cache,
+                                v_cache,
+                                batch.block_tables,
+                                batch.sequence_lengths,
+                                batch.page_size,
+                            )
                     elif _pp is not None:
                         out = _mixed_attention_triton(
                             query,
@@ -4087,6 +4189,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                 w_idx += 2
             top_k = int(attrs["top_k"])
             norm_topk = bool(attrs.get("norm_topk_prob", False))
+            num_expert_groups = int(attrs.get("num_expert_groups", 0))
             scoring_func = str(attrs.get("scoring_func", "softmax")).lower()
             route_scale = float(attrs.get("routed_scaling_factor", 1.0))
             swiglu_limit = float(attrs.get("swiglu_limit", 0.0))
@@ -4094,11 +4197,21 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             do_tp_reduce = self.tp_size > 1 and not bool(
                 attrs.get("defer_tp_reduce", False)
             )
+            from tensorplay.ops import mega as _mega_ops
+
+            can_layer0_grouped_moe = (
+                not self.kernel_policy.use_triton
+                and _mega_ops.has_mega_op("grouped_mm", self.device)
+                and router_bias is None
+                and gate_up_bias is None
+                and down_bias is None
+            )
             use_portable_moe = (
                 not self.kernel_policy.use_triton
                 or router_bias is not None
                 or gate_up_bias is not None
                 or swiglu_limit > 0.0
+                or num_expert_groups > 1
             )
             gu_int4 = self._int4_moe_weights.get(call.weights[1])
             dn_int4 = self._int4_moe_weights.get(call.weights[2])
@@ -4442,6 +4555,123 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     return out
 
                 fn = _run_triton_moe
+            elif can_layer0_grouped_moe:
+                from megainfer.kernels.ops import routed_moe_grouped_mega
+
+                linear_fn = core.linear
+                num_experts = int(gate_up_w.shape[0])
+                use_moge = (
+                    num_expert_groups > 1
+                    and num_experts % num_expert_groups == 0
+                    and top_k % num_expert_groups == 0
+                )
+                use_fused_gating = (
+                    scoring_func != "sigmoid"
+                    and score_bias is None
+                    and not use_moge
+                    and _mega_ops.has_mega_op("moe_gating_topk_softmax", self.device)
+                )
+                group_offsets = (
+                    (
+                        tensorplay.arange(
+                            num_expert_groups, device=self.device, dtype=tensorplay.int64
+                        )
+                        * (num_experts // num_expert_groups)
+                    ).reshape(1, num_expert_groups, 1)
+                    if use_moge
+                    else None
+                )
+                moe_pack_box: list[Any] = [None]
+                if not hasattr(self, "_packed_moe_boxes"):
+                    self._packed_moe_boxes: dict[
+                        tuple[str, str], list[tuple[tensorplay.Tensor, tensorplay.Tensor, list[Any]]]
+                    ] = {}
+                self._packed_moe_boxes.setdefault(
+                    (call.weights[1], call.weights[2]), []
+                ).append((gate_up_w, down_w, moe_pack_box))
+
+                def _run_layer0_grouped_moe(
+                    batch: ExecutionBatch,
+                    cache: PagedKVCache,
+                    x: tensorplay.Tensor,
+                    _gw=gate_w,
+                    _guw=gate_up_w,
+                    _dw=down_w,
+                    _sb=score_bias,
+                    _tk=top_k,
+                    _nt=norm_topk,
+                    _sf=scoring_func,
+                    _rs=route_scale,
+                    _lim=swiglu_limit,
+                    _alp=swiglu_alpha,
+                    _neg=num_expert_groups,
+                    _moge=use_moge,
+                    _goff=group_offsets,
+                    _fg=use_fused_gating,
+                    _ne=num_experts,
+                    _lf=linear_fn,
+                    _box=moe_pack_box,
+                    _rmg=routed_moe_grouped_mega,
+                    _mops=_mega_ops,
+                ) -> tensorplay.Tensor:
+                    router_logits = _lf(x, _gw)
+                    if _fg:
+                        topk_weights, topk_ids = _mops.moe_gating_topk_softmax(
+                            router_logits, _tk, renorm=_nt
+                        )
+                    else:
+                        if _sf == "sigmoid":
+                            scores = tensorplay.sigmoid(router_logits.float())
+                            choice = scores + _sb.float() if _sb is not None else scores
+                        else:
+                            scores = tensorplay.softmax(router_logits.float(), dim=-1)
+                            choice = scores
+                        if _moge and _goff is not None:
+                            epg = _ne // _neg
+                            kpg = _tk // _neg
+                            _, local_ids = tensorplay.topk(
+                                choice.reshape(-1, _neg, epg), kpg, dim=-1
+                            )
+                            topk_ids = (local_ids + _goff).reshape(-1, _tk)
+                            topk_weights = scores.gather(-1, topk_ids)
+                        else:
+                            _, topk_ids = tensorplay.topk(choice, _tk, dim=-1)
+                            topk_weights = scores.gather(-1, topk_ids)
+                        if _nt:
+                            topk_weights = topk_weights / (
+                                topk_weights.sum(dim=-1, keepdim=True) + 1e-20
+                            )
+                        topk_ids = topk_ids.to(tensorplay.int32)
+                    packed = _box[0]
+                    if packed is not None:
+                        gu_eff, dn_eff = packed
+                        out = _rmg(
+                            x,
+                            gu_eff,
+                            dn_eff,
+                            topk_ids,
+                            topk_weights,
+                            pretransposed_weights=True,
+                            swiglu_limit=_lim,
+                            swiglu_alpha=_alp,
+                        )
+                    else:
+                        out = _rmg(
+                            x,
+                            _guw,
+                            _dw,
+                            topk_ids,
+                            topk_weights,
+                            pretransposed_weights=False,
+                            swiglu_limit=_lim,
+                            swiglu_alpha=_alp,
+                        )
+                    out = out * _rs if _rs != 1.0 else out
+                    if do_tp_reduce:
+                        self._all_reduce(out)
+                    return out
+
+                fn = _run_layer0_grouped_moe
             else:
                 def _run_portable_moe(
                     batch: ExecutionBatch,
@@ -4460,6 +4690,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     _rs=route_scale,
                     _lim=swiglu_limit,
                     _alp=swiglu_alpha,
+                    _neg=num_expert_groups,
                 ) -> tensorplay.Tensor:
                     out = _portable_moe_ffn(
                         x,
@@ -4475,6 +4706,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                         down_bias=_dnb,
                         swiglu_limit=_lim,
                         swiglu_alpha=_alp,
+                        num_expert_groups=_neg,
                     )
                     out = out * _rs if _rs != 1.0 else out
                     if do_tp_reduce:
@@ -5525,9 +5757,14 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             else:
                 gpu_segments[-1].append(step)
 
-        capture_stream = tensorplay.cuda.Stream(device=self.device)
-        current_stream = tensorplay.cuda.current_stream(self.device)
-        capture_stream.wait_stream(current_stream)
+        from megainfer.runtime.graphs import (
+            _create_capture_stream,
+            _stream_ctx,
+            _sync_stream,
+            _wait_stream,
+        )
+
+        capture_stream, current_stream = _create_capture_stream(self.device)
         pool = tensorplay.accelerator.graph_pool_handle(self.device)
 
         def _exec_steps(
@@ -5547,8 +5784,8 @@ class ManifestModel(MTPTargetMixin, nn.Module):
         self._in_graph_capture = True
         self._in_sparse_qsa_capture = bool(sparse_qsa)
         try:
-            # 2 eager warmup passes on capture_stream so Triton JIT & NCCL comms settle.
-            with tensorplay.cuda.stream(capture_stream), tensorplay.inference_mode():
+            # 2 eager warmup passes on capture_stream so JIT & comms settle.
+            with _stream_ctx(self.device, capture_stream), tensorplay.inference_mode():
                 for _ in range(2):
                     w_slots: list[Any] = [None] * program.num_slots
                     w_slots[program.input_slot] = static_batch.input_ids
@@ -5565,7 +5802,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                             w_slots[b_step.out_slots[0]] = b_step.fn(
                                 static_batch, cache, *b_args
                             )
-            capture_stream.synchronize()
+            _sync_stream(self.device, capture_stream)
 
             # Allocate fixed-address bridge buffers for hoisted & host-break outputs.
             slots: list[Any] = [None] * program.num_slots
@@ -5573,7 +5810,7 @@ class ManifestModel(MTPTargetMixin, nn.Module):
             hoisted_out_bufs: list[tensorplay.Tensor] = []
             for h_step in hoisted_steps:
                 h_in = tuple(slots[i] for i in h_step.in_slots)
-                with tensorplay.cuda.stream(capture_stream), tensorplay.inference_mode():
+                with _stream_ctx(self.device, capture_stream), tensorplay.inference_mode():
                     h_out = h_step.fn(static_batch, cache, *h_in).contiguous()
                 hoisted_out_bufs.append(h_out)
                 slots[h_step.out_slots[0]] = h_out
@@ -5593,12 +5830,12 @@ class ManifestModel(MTPTargetMixin, nn.Module):
                     b_step = break_steps[seg_idx]
                     b_in = tuple(slots[i] for i in b_step.in_slots)
                     break_in_bufs.append(b_in)
-                    with tensorplay.cuda.stream(capture_stream), tensorplay.inference_mode():
+                    with _stream_ctx(self.device, capture_stream), tensorplay.inference_mode():
                         b_out = b_step.fn(static_batch, cache, *b_in).contiguous()
                     break_out_bufs.append(b_out)
                     slots[b_step.out_slots[0]] = b_out
-            capture_stream.synchronize()
-            current_stream.wait_stream(capture_stream)
+            _sync_stream(self.device, capture_stream)
+            _wait_stream(current_stream, capture_stream)
         finally:
             self._in_graph_capture = False
             self._in_sparse_qsa_capture = False
@@ -5885,6 +6122,59 @@ class ManifestModel(MTPTargetMixin, nn.Module):
 
         return outputs
 
+    def pack_linear_weights(self, *, release_original: bool = False) -> int:
+        """Pre-pack eligible dense linear weights into hardware-native matrix layout via Layer 0.
+
+        Completely backend-agnostic: delegates to ``tensorplay.ops.mega.pack_linear_weight``.
+        Backends without a native packed layout (e.g., CPU/CUDA ND) are a no-op returning 0.
+        Set ``release_original=True`` in inference-only serving to free the unpacked ND copies.
+        """
+        from tensorplay.ops import mega as _mega_ops
+
+        boxes = getattr(self, "_packed_linear_boxes", None)
+        moe_boxes = getattr(self, "_packed_moe_boxes", None)
+        packed_count = 0
+        with tensorplay.no_grad():
+            if boxes and _mega_ops.has_mega_op("pack_linear_weight", self.device):
+                for _w_name, entries in boxes.items():
+                    if not entries:
+                        continue
+                    weight = entries[0][0]
+                    packed = _mega_ops.pack_linear_weight(weight)
+                    if packed is not weight:
+                        for _w, box in entries:
+                            box[0] = packed
+                        if release_original:
+                            weight.data = tensorplay.empty(
+                                (0,), dtype=weight.dtype, device=weight.device
+                            )
+                        packed_count += 1
+            if moe_boxes:
+                has_pack = _mega_ops.has_mega_op("pack_linear_weight", self.device)
+                for _pair_key, entries in moe_boxes.items():
+                    if not entries:
+                        continue
+                    gu_w, dn_w, _ = entries[0]
+                    if gu_w.numel() == 0 or dn_w.numel() == 0:
+                        continue
+                    gu_p = _mega_ops.pack_linear_weight(gu_w) if has_pack else gu_w
+                    dn_p = _mega_ops.pack_linear_weight(dn_w) if has_pack else dn_w
+                    if gu_p is gu_w:
+                        gu_p = gu_w.detach().transpose(1, 2).contiguous()
+                    if dn_p is dn_w:
+                        dn_p = dn_w.detach().transpose(1, 2).contiguous()
+                    for _gu, _dn, box in entries:
+                        box[0] = (gu_p, dn_p)
+                    if release_original:
+                        gu_w.data = tensorplay.empty(
+                            (0,), dtype=gu_w.dtype, device=gu_w.device
+                        )
+                        dn_w.data = tensorplay.empty(
+                            (0,), dtype=dn_w.dtype, device=dn_w.device
+                        )
+                    packed_count += 2
+        return packed_count
+
     def forward(
         self,
         batch: ExecutionBatch,
@@ -5997,6 +6287,9 @@ class ManifestRuntime:
             kernel_policy=policy,
         )
         return cls(model, page_size=page_size, max_pages=max_pages)
+
+    def pack_linear_weights(self, *, release_original: bool = False) -> int:
+        return self.model.pack_linear_weights(release_original=release_original)
 
     @tensorplay.inference_mode()
     def forward(

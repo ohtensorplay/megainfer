@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import struct
 from typing import Any
 
 import tensorplay
@@ -9,6 +10,143 @@ import tensorplay.nn.functional as F
 from tensorplay.ops import mega as mega_ops
 
 from megainfer.kernels import fallback
+
+_MPS_RMS_DTYPES: dict[Any, str] = {
+    tensorplay.float32: "float",
+    tensorplay.float16: "half",
+    tensorplay.bfloat16: "bfloat",
+}
+
+
+def _mps_rms_norm_native(
+    x: tensorplay.Tensor,
+    weight: tensorplay.Tensor,
+    eps: float,
+    *,
+    residual: tensorplay.Tensor | None = None,
+    weight_offset: bool = False,
+) -> tensorplay.Tensor | tuple[tensorplay.Tensor, tensorplay.Tensor] | None:
+    """Single-pass native Metal RMSNorm / fused-add RMSNorm (standard & Gemma +1 offset)."""
+    if x.device.type != "mps" or x.dim() == 0:
+        return None
+    dt_str = _MPS_RMS_DTYPES.get(x.dtype)
+    if dt_str is None:
+        return None
+    mps_c = getattr(getattr(tensorplay, "_C", None), "_mps", None)
+    has_fn = getattr(mps_c, "has_shader_function", None) if mps_c is not None else None
+    launch_fn = (
+        getattr(mps_c, "launch_compiled_shader", None) if mps_c is not None else None
+    )
+    if not callable(has_fn) or not callable(launch_fn):
+        return None
+
+    x_c = x if x.is_contiguous() else x.contiguous()
+    w_t = weight if weight.dtype == x_c.dtype else weight.to(x_c.dtype)
+    w_c = w_t if w_t.is_contiguous() else w_t.contiguous()
+    n_dim = int(x_c.shape[-1])
+    elem_bytes = x_c.element_size()
+
+    if residual is not None:
+        r_t = residual if residual.dtype == x_c.dtype else residual.to(x_c.dtype)
+        r_c = r_t if r_t.is_contiguous() else r_t.contiguous()
+        out = tensorplay.empty_like(x_c)
+        updated = tensorplay.empty_like(x_c)
+        if x_c.numel() == 0 or n_dim == 0:
+            return out, updated
+        rows = x_c.numel() // n_dim
+        flags = 1 | (4 if weight_offset else 0)
+        aligned16 = (
+            (x_c.storage_offset() * elem_bytes) % 16 == 0
+            and (r_c.storage_offset() * elem_bytes) % 16 == 0
+            and (w_c.storage_offset() * elem_bytes) % 16 == 0
+        )
+        vec16_name = f"fused_add_rms_norm_vec16_{dt_str}"
+        single_name = f"fused_add_rms_norm_{dt_str}"
+        looped_name = f"fused_add_rms_norm_looped_{dt_str}"
+        if (
+            aligned16
+            and 512 <= n_dim <= 8192
+            and (n_dim % 16) == 0
+            and has_fn(vec16_name)
+        ):
+            needed = (n_dim + 15) // 16
+            tptg = max(32, min(512, ((needed + 31) // 32) * 32))
+            kname = vec16_name
+        elif n_dim <= 2048 and has_fn(single_name):
+            tg_needed = (n_dim + 3) // 4
+            tptg = max(32, min(512, ((tg_needed + 31) // 32) * 32))
+            kname = single_name
+        elif has_fn(looped_name):
+            tptg = 256
+            kname = looped_name
+        else:
+            return None
+        params = struct.pack("<ffII", float(eps), 1.0 / float(n_dim), n_dim, flags)
+        launch_fn(
+            kname,
+            [x_c, r_c, w_c, out, updated],
+            [params],
+            (rows, 1, 1),
+            (tptg, 1, 1),
+            True,
+            -1,
+        )
+        return out, updated
+
+    out = tensorplay.empty_like(x_c)
+    if x_c.numel() == 0 or n_dim == 0:
+        return out
+    rows = x_c.numel() // n_dim
+    flags = 1 | 2 | (4 if weight_offset else 0)
+    aligned16 = (
+        (x_c.storage_offset() * elem_bytes) % 16 == 0
+        and (w_c.storage_offset() * elem_bytes) % 16 == 0
+    )
+    vec16_name = f"rms_norm_vec16_{dt_str}"
+    single_name = f"rms_norm_{dt_str}"
+    looped_name = f"rms_norm_looped_{dt_str}"
+    if (
+        aligned16
+        and 512 <= n_dim <= 8192
+        and (n_dim % 16) == 0
+        and has_fn(vec16_name)
+    ):
+        needed = (n_dim + 15) // 16
+        tptg = max(32, min(512, ((needed + 31) // 32) * 32))
+        params = struct.pack("<ffII", float(eps), 1.0 / float(n_dim), n_dim, flags)
+        launch_fn(
+            vec16_name,
+            [x_c, w_c, out, out],
+            [params],
+            (rows, 1, 1),
+            (tptg, 1, 1),
+            True,
+            -1,
+        )
+        return out
+    if n_dim <= 2048 and has_fn(single_name):
+        tg_needed = (n_dim + 3) // 4
+        tptg = max(32, min(512, ((tg_needed + 31) // 32) * 32))
+        kname = single_name
+    elif has_fn(looped_name):
+        tptg = 256
+        kname = looped_name
+    else:
+        return None
+    launch_fn(
+        kname,
+        [x_c, w_c, out, out],
+        [
+            struct.pack("<f", float(eps)),
+            struct.pack("<I", n_dim),
+            struct.pack("<I", flags),
+        ],
+        (rows, 1, 1),
+        (tptg, 1, 1),
+        True,
+        -1,
+    )
+    return out
 
 
 @lru_cache(maxsize=1)
@@ -314,6 +452,8 @@ def fused_add_rms_norm(
     *,
     policy: KernelPolicy = DEFAULT_POLICY,
 ) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
+    if _has_native_mega_op("fused_add_rms_norm", x):
+        return mega_ops.fused_add_rms_norm(x, residual, weight, eps)
     if policy.triton_enabled_for(x):
         return _triton_op("rms_norm", "fused_add_rms_norm")(
             x,
@@ -321,10 +461,63 @@ def fused_add_rms_norm(
             weight,
             eps,
         )
+    if x.device.type == "mps":
+        native = _mps_rms_norm_native(
+            x, weight, eps, residual=residual, weight_offset=False
+        )
+        if native is not None:
+            return native  # type: ignore[return-value]
     if _has_native_mega_op("rms_norm", x):
         updated = x + residual
         return mega_ops.rms_norm(updated, weight, eps), updated
     return fallback.fused_add_rms_norm(x, residual, weight, eps)
+
+
+def offset_rms_norm(
+    x: tensorplay.Tensor,
+    weight: tensorplay.Tensor,
+    eps: float,
+    *,
+    policy: KernelPolicy = DEFAULT_POLICY,
+) -> tensorplay.Tensor:
+    if _has_native_mega_op("offset_rms_norm", x):
+        return mega_ops.offset_rms_norm(x, weight, eps)
+    if policy.triton_enabled_for(x):
+        return _triton_op("rms_norm", "offset_rms_norm")(x, weight, eps)
+    if x.device.type == "mps":
+        native = _mps_rms_norm_native(
+            x, weight, eps, residual=None, weight_offset=True
+        )
+        if native is not None:
+            return native  # type: ignore[return-value]
+    return fallback.offset_rms_norm(x, weight, eps)
+
+
+def fused_add_offset_rms_norm(
+    x: tensorplay.Tensor,
+    residual: tensorplay.Tensor,
+    weight: tensorplay.Tensor,
+    eps: float,
+    *,
+    policy: KernelPolicy = DEFAULT_POLICY,
+) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
+    if policy.triton_enabled_for(x):
+        return _triton_op("rms_norm", "fused_add_offset_rms_norm")(
+            x,
+            residual,
+            weight,
+            eps,
+        )
+    if x.device.type == "mps":
+        native = _mps_rms_norm_native(
+            x, weight, eps, residual=residual, weight_offset=True
+        )
+        if native is not None:
+            return native  # type: ignore[return-value]
+    if _has_native_mega_op("offset_rms_norm", x):
+        updated = x + residual
+        return mega_ops.offset_rms_norm(updated, weight, eps), updated
+    return fallback.fused_add_offset_rms_norm(x, residual, weight, eps)
 
 
 def silu_and_mul(
@@ -358,6 +551,22 @@ def rope_and_cache_write(
             query.shape[0],
             dtype=tensorplay.bool,
             device=query.device,
+        )
+    if (
+        _has_native_mega_op("rope_and_cache_write", query)
+        and fallback.kv_quant_of(key_cache) is None
+    ):
+        return mega_ops.rope_and_cache_write(
+            query,
+            key,
+            value,
+            positions,
+            slot_mapping,
+            cos_cache,
+            sin_cache,
+            key_cache,
+            value_cache,
+            active,
         )
     if policy.triton_enabled_for(query):
         return _triton_op("rotary_cache", "rope_and_cache_write")(
@@ -403,6 +612,25 @@ def fused_qkv_norm_rope_cache_write(
     num_kv_heads: int,
     policy: KernelPolicy = DEFAULT_POLICY,
 ) -> tensorplay.Tensor:
+    if (
+        _has_native_mega_op("fused_qkv_norm_rope_cache_write", qkv)
+        and fallback.kv_quant_of(key_cache) is None
+    ):
+        return mega_ops.fused_qkv_norm_rope_cache_write(
+            qkv,
+            q_norm_weight,
+            k_norm_weight,
+            eps,
+            positions,
+            slot_mapping,
+            cos_cache,
+            sin_cache,
+            key_cache,
+            value_cache,
+            active,
+            num_query_heads=num_query_heads,
+            num_kv_heads=num_kv_heads,
+        )
     if policy.triton_enabled_for(qkv):
         return _triton_op("rotary_cache", "fused_qkv_norm_rope_cache_write")(
             qkv,
@@ -460,17 +688,9 @@ def paged_decode_attention(
     sequence_lengths: tensorplay.Tensor,
     page_size: int,
     *,
+    seqused_k_host: tuple[int, ...] | None = None,
     policy: KernelPolicy = DEFAULT_POLICY,
 ) -> tensorplay.Tensor:
-    if _has_native_mega_op("paged_attention", query):
-        return mega_ops.paged_attention(
-            query,
-            key_cache,
-            value_cache,
-            block_tables,
-            sequence_lengths,
-            causal=True,
-        )
     if policy.triton_enabled_for(query):
         return _triton_op("paged_decode", "paged_decode_attention")(
             query,
@@ -479,6 +699,19 @@ def paged_decode_attention(
             block_tables,
             sequence_lengths,
             page_size,
+        )
+    if (
+        _has_native_mega_op("paged_attention", query)
+        and fallback.kv_quant_of(key_cache) is None
+    ):
+        return mega_ops.paged_attention(
+            query,
+            key_cache,
+            value_cache,
+            block_tables,
+            sequence_lengths,
+            causal=True,
+            seqused_k_host=seqused_k_host,
         )
     return fallback.paged_decode_attention(
         query,
@@ -503,7 +736,22 @@ def paged_prefill_attention(
     page_size: int,
     policy: KernelPolicy = DEFAULT_POLICY,
 ) -> tensorplay.Tensor:
-    if _has_native_mega_op("varlen_flash_attn", query):
+    if policy.triton_enabled_for(query):
+        return _triton_op("paged_prefill", "paged_prefill_attention")(
+            query,
+            key_cache,
+            value_cache,
+            block_tables,
+            query_start_loc,
+            positions,
+            query_lengths=query_lengths,
+            context_lengths=context_lengths,
+            page_size=page_size,
+        )
+    if (
+        _has_native_mega_op("varlen_flash_attn", query)
+        and fallback.kv_quant_of(key_cache) is None
+    ):
         max_q = max(query_lengths) if query_lengths else 0
         max_k = max(
             (q + c for q, c in zip(query_lengths, context_lengths)),
@@ -526,21 +774,116 @@ def paged_prefill_attention(
             seqused_k=seqused_k,
             block_table=block_tables,
         )
-    if not policy.triton_enabled_for(query):
-        raise ValueError(
-            "the packed paged prefill path requires a native varlen_flash_attn or Triton backend"
-        )
-    return _triton_op("paged_prefill", "paged_prefill_attention")(
-        query,
-        key_cache,
-        value_cache,
-        block_tables,
-        query_start_loc,
-        positions,
-        query_lengths=query_lengths,
-        context_lengths=context_lengths,
-        page_size=page_size,
+    raise ValueError(
+        "the packed paged prefill path requires a native varlen_flash_attn or Triton backend"
     )
+
+
+def routed_moe_grouped_mega(
+    hidden_states: tensorplay.Tensor,
+    gate_up_weight: tensorplay.Tensor,
+    down_weight: tensorplay.Tensor,
+    topk_ids: tensorplay.Tensor,
+    topk_weights: tensorplay.Tensor,
+    *,
+    pretransposed_weights: bool = False,
+    swiglu_limit: float = 0.0,
+    swiglu_alpha: float = 1.702,
+    skip1: tensorplay.Tensor | None = None,
+) -> tensorplay.Tensor:
+    """Graph-safe sparse routed MoE via Layer 0 ``tensorplay.ops.mega.grouped_mm``.
+
+    Computes only the ``tokens * top_k`` active routes with zero CPU sync and
+    zero per-expert Python loops, automatically upgrading to native fused
+    ``moe_init_routing`` / ``moe_finalize_routing`` when registered by the
+    active backend.
+    """
+
+    if hidden_states.ndim != 2:
+        raise ValueError("hidden_states must have shape [tokens, hidden]")
+    if topk_ids.ndim != 2 or topk_weights.shape != topk_ids.shape:
+        raise ValueError("routed expert metadata has an invalid shape")
+    token_count, hidden_size = hidden_states.shape
+    if pretransposed_weights:
+        num_experts, weight_hidden, packed_intermediate = gate_up_weight.shape
+        if weight_hidden != hidden_size or packed_intermediate % 2:
+            raise ValueError("pre-transposed gate/up expert weights have an invalid layout")
+        intermediate_size = packed_intermediate // 2
+        if down_weight.shape != (num_experts, intermediate_size, hidden_size):
+            raise ValueError("pre-transposed down expert weights have an invalid layout")
+        gu_b = gate_up_weight
+        dn_b = down_weight
+    else:
+        num_experts, packed_intermediate, weight_hidden = gate_up_weight.shape
+        if weight_hidden != hidden_size or packed_intermediate % 2:
+            raise ValueError("gate/up expert weights have an invalid layout")
+        intermediate_size = packed_intermediate // 2
+        if down_weight.shape != (num_experts, hidden_size, intermediate_size):
+            raise ValueError("down expert weights have an invalid layout")
+        gu_b = gate_up_weight.transpose(1, 2)
+        dn_b = down_weight.transpose(1, 2)
+        if hidden_states.device.type == "cpu":
+            gu_b = gu_b.contiguous()
+            dn_b = dn_b.contiguous()
+
+    top_k = int(topk_ids.shape[1])
+    if token_count == 0 or top_k == 0:
+        out = tensorplay.zeros_like(hidden_states)
+        return out if skip1 is None else out + skip1
+
+    if _has_native_mega_op("moe_init_routing", hidden_states) and _has_native_mega_op(
+        "moe_finalize_routing", hidden_states
+    ):
+        expanded_x, expanded_row_idx, offs = mega_ops.moe_init_routing(
+            hidden_states, topk_ids, num_experts
+        )
+        gate_up = mega_ops.grouped_mm(expanded_x, gu_b, offs)
+        activated = (
+            mega_ops.clipped_swiglu(
+                gate_up, alpha=swiglu_alpha, limit=swiglu_limit, bias=1.0
+            )
+            if swiglu_limit > 0.0
+            else mega_ops.swiglu(gate_up)
+        )
+        expert_out = mega_ops.grouped_mm(activated, dn_b, offs)
+        return mega_ops.moe_finalize_routing(
+            expert_out,
+            expanded_row_idx,
+            topk_weights,
+            topk_ids,
+            skip1=skip1,
+        )
+
+    route_count = token_count * top_k
+    device = hidden_states.device
+    flat_ids = topk_ids.reshape(route_count)
+    sorted_ids, perm = tensorplay.sort(flat_ids, dim=0)
+    token_idx = perm if top_k == 1 else (perm // top_k)
+
+    counts = tensorplay.zeros((num_experts,), dtype=tensorplay.int32, device=device)
+    ones = tensorplay.ones((route_count,), dtype=tensorplay.int32, device=device)
+    counts.index_add_(0, sorted_ids.long(), ones)
+    offs = counts.cumsum(0).to(tensorplay.int32)
+
+    sorted_hidden = hidden_states.index_select(0, token_idx)
+    gate_up = mega_ops.grouped_mm(sorted_hidden, gu_b, offs)
+    activated = (
+        mega_ops.clipped_swiglu(
+            gate_up, alpha=swiglu_alpha, limit=swiglu_limit, bias=1.0
+        )
+        if swiglu_limit > 0.0
+        else mega_ops.swiglu(gate_up)
+    )
+    expert_out = mega_ops.grouped_mm(activated, dn_b, offs)
+
+    unsorted = tensorplay.empty_like(expert_out)
+    unsorted.index_copy_(0, perm, expert_out)
+    if top_k == 1:
+        out = unsorted * topk_weights.to(unsorted.dtype)
+    else:
+        routed = unsorted.view(token_count, top_k, hidden_size)
+        out = (routed * topk_weights[..., None].to(routed.dtype)).sum(dim=1)
+    return out if skip1 is None else out + skip1
 
 
 def routed_moe_decode(
@@ -554,6 +897,14 @@ def routed_moe_decode(
 ) -> tensorplay.Tensor:
     if policy.triton_enabled_for(hidden_states):
         return _triton_op("moe_decode", "routed_moe_decode")(
+            hidden_states,
+            gate_up_weight,
+            down_weight,
+            topk_ids,
+            topk_weights,
+        )
+    if _has_native_mega_op("grouped_mm", hidden_states):
+        return routed_moe_grouped_mega(
             hidden_states,
             gate_up_weight,
             down_weight,
@@ -624,6 +975,17 @@ def routed_moe_grouped_tensorcore(
     workspace: GroupedMoEWorkspace | None = None,
 ) -> tensorplay.Tensor:
     if not policy.triton_enabled_for(hidden_states):
+        if (
+            _has_native_mega_op("grouped_mm", hidden_states)
+            and topk_ids.shape[1] < gate_up_weight.shape[0]
+        ):
+            return routed_moe_grouped_mega(
+                hidden_states,
+                gate_up_weight,
+                down_weight,
+                topk_ids,
+                topk_weights,
+            )
         if (
             hidden_states.device.type == "cpu"
             and topk_ids.shape[1] < gate_up_weight.shape[0]

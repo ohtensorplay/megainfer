@@ -166,6 +166,7 @@ class ManifestMetadata:
     logit_scale: float = 1.0
     num_experts: int = 0
     experts_per_token: int = 0
+    num_expert_groups: int = 0
     moe_intermediate_size: int = 0
     norm_topk_prob: bool = False
     moe_scoring_func: str = "softmax"
@@ -553,6 +554,7 @@ class ModelPackageManifest:
             logit_scale=float(meta_raw.get("logit_scale", 1.0)),
             num_experts=int(meta_raw.get("num_experts", 0)),
             experts_per_token=int(meta_raw.get("experts_per_token", 0)),
+            num_expert_groups=int(meta_raw.get("num_expert_groups", 0)),
             moe_intermediate_size=int(meta_raw.get("moe_intermediate_size", 0)),
             norm_topk_prob=bool(meta_raw.get("norm_topk_prob", False)),
             moe_scoring_func=str(meta_raw.get("moe_scoring_func", "softmax")),

@@ -60,8 +60,30 @@ class _NoopCollectiveGroup:
     rank = 0
     world_size = 1
     enabled = False
+    comm_name = ""
 
     def all_reduce(self, tensor: Any) -> None:
+        return None
+
+    def all_reduce_add_rms_norm(
+        self,
+        partial: Any,
+        residual: Any,
+        weight: Any,
+        eps: float = 1e-6,
+    ) -> tuple[Any, Any]:
+        from tensorplay.ops import mega as mega_ops
+
+        updated = residual + partial
+        return mega_ops.rms_norm(updated, weight, eps), updated
+
+    def send_activation(self, tensor: Any, dst: int, tag: int = 0) -> None:
+        return None
+
+    def recv_activation_into(self, out: Any, src: int, tag: int = 0) -> Any:
+        return out
+
+    def broadcast_tensor(self, tensor: Any, *, src: int = 0) -> None:
         return None
 
     def broadcast_object(self, obj: Any, *, src: int = 0) -> Any:
@@ -104,24 +126,50 @@ class TPGroupConfig:
             raise CollectiveError("TP timeout must be positive")
 
 
+def _resolve_tp_backend(requested: str) -> str:
+    norm = str(requested or "auto").strip().lower()
+    if norm != "auto":
+        return norm
+    import tensorplay as tp
+
+    if tp.cuda.is_available() and dist.is_backend_available("nccl"):
+        return "nccl"
+    mps_mod = getattr(tp, "mps", None)
+    if (
+        mps_mod is not None
+        and callable(getattr(mps_mod, "is_available", None))
+        and mps_mod.is_available()
+        and dist.is_backend_available("tb")
+    ):
+        return "tb"
+    if dist.is_backend_available("gloo"):
+        return "gloo"
+    if dist.is_backend_available("tb"):
+        return "tb"
+    return "gloo"
+
+
 class DistributedCollectiveGroup:
-    """A real TP group backed by ``tensorplay.distributed``."""
+    """A real TP/PP group backed directly by Layer 0 ``tensorplay.distributed``."""
 
     def __init__(self, config: TPGroupConfig) -> None:
         self._config = config
         self._closed = False
+        self.active_transport = "noop"
         if config.world_size == 1:
             # Still a distinct object so callers can close it uniformly, but
             # no process group is created and the hot path stays dispatchable.
             self.rank = 0
             self.world_size = 1
             self.enabled = False
+            self.comm_name = ""
             return
         if not dist.is_available():
             raise CollectiveError("TensorPlay distributed is not available")
+        resolved_backend = _resolve_tp_backend(config.backend)
         try:
             dist.init_process_group(
-                backend=config.backend,
+                backend=resolved_backend,
                 init_method=config.init_method,
                 world_size=config.world_size,
                 rank=config.rank,
@@ -134,11 +182,62 @@ class DistributedCollectiveGroup:
         if self.world_size != config.world_size:
             raise CollectiveError("TP world size disagree with process group")
         self.enabled = True
+        self.comm_name = ""
+        getter = getattr(dist, "get_comm_name", None)
+        if callable(getter):
+            try:
+                self.comm_name = str(getter() or "")
+            except (AttributeError, NotImplementedError, TypeError):
+                self.comm_name = ""
+        tb_stats = self.transport_stats()
+        self.active_transport = (
+            str(tb_stats["active_transport"]) if tb_stats is not None else resolved_backend
+        )
+
+    def transport_stats(self) -> dict[str, Any] | None:
+        if not self.enabled:
+            return None
+        getter = getattr(dist, "get_tb_transport_stats", None)
+        if callable(getter):
+            try:
+                return getter()
+            except (AttributeError, NotImplementedError, TypeError):
+                return None
+        return None
 
     def all_reduce(self, tensor: Any) -> None:
         if not self.enabled:
             return
         dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+
+    def all_reduce_add_rms_norm(
+        self,
+        partial: Any,
+        residual: Any,
+        weight: Any,
+        eps: float = 1e-6,
+    ) -> tuple[Any, Any]:
+        from tensorplay.ops import mega as mega_ops
+
+        self.all_reduce(partial)
+        updated = residual + partial
+        return mega_ops.rms_norm(updated, weight, eps), updated
+
+    def send_activation(self, tensor: Any, dst: int, tag: int = 0) -> None:
+        if not self.enabled:
+            return
+        dist.send(tensor, dst=int(dst), tag=int(tag))
+
+    def recv_activation_into(self, out: Any, src: int, tag: int = 0) -> Any:
+        if not self.enabled:
+            return out
+        dist.recv(out, src=int(src), tag=int(tag))
+        return out
+
+    def broadcast_tensor(self, tensor: Any, *, src: int = 0) -> None:
+        if not self.enabled:
+            return
+        dist.broadcast(tensor, src=int(src))
 
     def broadcast_object(self, obj: Any, *, src: int = 0) -> Any:
         if not self.enabled:
