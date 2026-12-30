@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -11,22 +11,231 @@ from megainfer.runtime.cache import PagedKVCache
 from megainfer.runtime.hybrid_cache import HybridCache
 
 
-def _relay_decode_batch(*args: Any, **kwargs: Any) -> Any:
-    from megainfer.kernels.decode_relay import relay_decode_batch
+def _create_capture_stream(
+    device: Any,
+    priority: int = 0,
+) -> tuple[Any, Any]:
+    """Return ``(capture_stream, current_stream)`` for ``device``.
 
-    return relay_decode_batch(*args, **kwargs)
+    Stream-based graph backends (CUDA, Ascend NPU ACLGraph, DCU, MetaX) capture
+    on a dedicated non-default stream synchronized against the caller's current
+    stream. Non-stream graph backends (e.g. Apple Silicon MPS Metal 4) capture
+    directly on the active stream after synchronizing prior work.
+    """
+    dev = tensorplay.device(device)
+    if dev.type == "cuda":
+        capture_stream = tensorplay.cuda.Stream(
+            device=dev,
+            priority=priority,
+        )
+        current_stream = tensorplay.cuda.current_stream(dev)
+        capture_stream.wait_stream(current_stream)
+        return capture_stream, current_stream
+    mod = getattr(tensorplay, dev.type, None)
+    stream_cls = getattr(mod, "Stream", None) if mod is not None else None
+    cur_stream_fn = getattr(mod, "current_stream", None) if mod is not None else None
+    if callable(stream_cls) and callable(cur_stream_fn):
+        try:
+            capture_stream = stream_cls(device=dev)
+        except TypeError:
+            try:
+                capture_stream = stream_cls(dev.index if dev.index is not None else 0)
+            except (AttributeError, NotImplementedError, TypeError):
+                capture_stream = None
+        if capture_stream is not None:
+            try:
+                current_stream = cur_stream_fn(dev)
+            except (AttributeError, NotImplementedError, TypeError):
+                current_stream = None
+            if current_stream is not None and hasattr(capture_stream, "wait_stream"):
+                capture_stream.wait_stream(current_stream)
+            elif dev.type != "cpu":
+                sync = getattr(tensorplay.accelerator, "synchronize", None)
+                if callable(sync):
+                    sync(dev)
+            return capture_stream, current_stream
+    if dev.type != "cpu":
+        sync = getattr(tensorplay.accelerator, "synchronize", None)
+        if callable(sync):
+            sync(dev)
+    return None, None
+
+
+def _stream_ctx(device: Any, stream: Any) -> Any:
+    if stream is None:
+        return nullcontext()
+    dev = tensorplay.device(device)
+    if dev.type == "cuda":
+        return tensorplay.cuda.stream(stream)
+    mod = getattr(tensorplay, dev.type, None)
+    ctx_fn = getattr(mod, "stream", None)
+    if callable(ctx_fn):
+        return ctx_fn(stream)
+    return nullcontext()
+
+
+def _sync_stream(device: Any, stream: Any) -> None:
+    if stream is not None and hasattr(stream, "synchronize"):
+        stream.synchronize()
+        return
+    dev = tensorplay.device(device)
+    if dev.type != "cpu":
+        sync = getattr(tensorplay.accelerator, "synchronize", None)
+        if callable(sync):
+            sync(dev)
+
+
+def _wait_stream(target: Any, source: Any) -> None:
+    if (
+        target is not None
+        and source is not None
+        and hasattr(target, "wait_stream")
+    ):
+        target.wait_stream(source)
+
+
+def _relay_decode_batch_portable(
+    source_input_ids: tensorplay.Tensor,
+    source_positions: tensorplay.Tensor,
+    source_slots: tensorplay.Tensor,
+    source_block_tables: tensorplay.Tensor,
+    source_sequence_lengths: tensorplay.Tensor,
+    source_active: tensorplay.Tensor,
+    target_input_ids: tensorplay.Tensor,
+    target_positions: tensorplay.Tensor,
+    target_slots: tensorplay.Tensor,
+    target_block_tables: tensorplay.Tensor,
+    target_sequence_lengths: tensorplay.Tensor,
+    target_active: tensorplay.Tensor,
+    source_gdn_state_indices: tensorplay.Tensor | None = None,
+    source_mrope_positions: tensorplay.Tensor | None = None,
+    target_gdn_state_indices: tensorplay.Tensor | None = None,
+    target_mrope_positions: tensorplay.Tensor | None = None,
+) -> None:
+    active_rows = int(source_input_ids.numel())
+    bucket_size = int(target_input_ids.numel())
+    if active_rows > bucket_size:
+        raise ValueError("decode relay source exceeds its graph bucket")
+    target_input_ids[:active_rows].copy_(source_input_ids)
+    target_positions[:active_rows].copy_(source_positions)
+    target_slots[:active_rows].copy_(source_slots)
+    cols = min(int(source_block_tables.shape[1]), int(target_block_tables.shape[1]))
+    target_block_tables[:active_rows, :cols].copy_(source_block_tables[:, :cols])
+    if cols < int(target_block_tables.shape[1]):
+        target_block_tables[:active_rows, cols:].zero_()
+    target_sequence_lengths[:active_rows].copy_(source_sequence_lengths)
+    target_active[:active_rows].copy_(source_active)
+    if active_rows < bucket_size:
+        target_input_ids[active_rows:].zero_()
+        target_positions[active_rows:].zero_()
+        target_slots[active_rows:].zero_()
+        target_block_tables[active_rows:].zero_()
+        target_sequence_lengths[active_rows:].fill_(1)
+        target_active[active_rows:].zero_()
+    if (
+        source_gdn_state_indices is not None
+        and target_gdn_state_indices is not None
+    ):
+        target_gdn_state_indices[:active_rows].copy_(source_gdn_state_indices)
+        if active_rows < bucket_size:
+            target_gdn_state_indices[active_rows:].zero_()
+    if (
+        source_mrope_positions is not None
+        and target_mrope_positions is not None
+    ):
+        target_mrope_positions[:, :active_rows].copy_(source_mrope_positions)
+        if active_rows < bucket_size:
+            target_mrope_positions[:, active_rows:].zero_()
+
+
+def _advance_decode_state_portable(
+    *,
+    input_ids: tensorplay.Tensor,
+    positions: tensorplay.Tensor,
+    slot_mapping: tensorplay.Tensor,
+    block_tables: tensorplay.Tensor,
+    sequence_lengths: tensorplay.Tensor,
+    token_active: tensorplay.Tensor,
+    sampled: tensorplay.Tensor,
+    record: tensorplay.Tensor,
+    counter: tensorplay.Tensor,
+    mrope_positions: tensorplay.Tensor | None,
+    page_size: int,
+) -> None:
+    record_steps = int(record.shape[0])
+    step = tensorplay.clamp(counter.long(), 0, record_steps - 1)
+    record.index_copy_(0, step, sampled.unsqueeze(0))
+    counter.add_(1)
+    next_position = positions + 1
+    max_blocks = int(block_tables.shape[1])
+    block = tensorplay.clamp(next_position // page_size, 0, max_blocks - 1).long()
+    pages = block_tables.gather(1, block.unsqueeze(1)).squeeze(1).long()
+    next_slots = tensorplay.clamp(pages, min=0) * page_size + (next_position % page_size)
+    input_ids.copy_(tensorplay.where(token_active, sampled, input_ids))
+    positions.copy_(tensorplay.where(token_active, next_position, positions))
+    slot_mapping.copy_(tensorplay.where(token_active, next_slots, slot_mapping))
+    sequence_lengths.copy_(
+        tensorplay.where(token_active, sequence_lengths + 1, sequence_lengths)
+    )
+    if mrope_positions is not None:
+        mrope_positions.copy_(
+            tensorplay.where(
+                token_active.unsqueeze(0),
+                mrope_positions + 1,
+                mrope_positions,
+            )
+        )
+
+
+def _relay_speculative_chain_portable(
+    source_input_ids: tensorplay.Tensor,
+    source_positions: tensorplay.Tensor,
+    source_slots: tensorplay.Tensor,
+    source_blocks: tensorplay.Tensor,
+    target_input_ids: tensorplay.Tensor,
+    target_positions: tensorplay.Tensor,
+    target_slots: tensorplay.Tensor,
+    target_blocks: tensorplay.Tensor,
+    target_sequence_lengths: tensorplay.Tensor,
+    *,
+    source_mrope: tensorplay.Tensor | None = None,
+    target_mrope: tensorplay.Tensor | None = None,
+) -> None:
+    target_input_ids.copy_(source_input_ids)
+    target_positions.copy_(source_positions)
+    target_slots.copy_(source_slots)
+    target_blocks.copy_(source_blocks)
+    target_sequence_lengths.copy_(source_positions.to(target_sequence_lengths.dtype))
+    target_sequence_lengths.add_(1)
+    if source_mrope is not None and target_mrope is not None:
+        target_mrope.copy_(source_mrope)
+
+
+def _relay_decode_batch(*args: Any, **kwargs: Any) -> Any:
+    source = args[0] if args else kwargs.get("source_input_ids")
+    if source is not None and getattr(source, "is_cuda", False):
+        from megainfer.kernels.decode_relay import relay_decode_batch
+
+        return relay_decode_batch(*args, **kwargs)
+    return _relay_decode_batch_portable(*args, **kwargs)
 
 
 def _advance_decode_state(*args: Any, **kwargs: Any) -> Any:
-    from megainfer.kernels.decode_relay import advance_decode_state
+    source = kwargs.get("input_ids") if kwargs else (args[0] if args else None)
+    if source is not None and getattr(source, "is_cuda", False):
+        from megainfer.kernels.decode_relay import advance_decode_state
 
-    return advance_decode_state(*args, **kwargs)
+        return advance_decode_state(*args, **kwargs)
+    return _advance_decode_state_portable(*args, **kwargs)
 
 
 def _relay_speculative_chain(*args: Any, **kwargs: Any) -> Any:
-    from megainfer.kernels.speculative_relay import relay_speculative_chain
+    source = args[0] if args else kwargs.get("source_input_ids")
+    if source is not None and getattr(source, "is_cuda", False):
+        from megainfer.kernels.speculative_relay import relay_speculative_chain
 
-    return relay_speculative_chain(*args, **kwargs)
+        return relay_speculative_chain(*args, **kwargs)
+    return _relay_speculative_chain_portable(*args, **kwargs)
 
 
 def _device_memory_allocated(device: Any) -> int:
@@ -199,12 +408,10 @@ class MTPUpdateGraphRunner:
         return bucket.sampled
 
     def _capture(self, lengths: tuple[int, ...]) -> None:
-        capture_stream = tensorplay.cuda.Stream(
-            device=self.device,
+        capture_stream, current_stream = _create_capture_stream(
+            self.device,
             priority=self.stream_priority,
         )
-        current_stream = tensorplay.cuda.current_stream(self.device)
-        capture_stream.wait_stream(current_stream)
         shared_pool = tensorplay.accelerator.graph_pool_handle(self.device)
         for length in lengths:
             positions = tensorplay.arange(
@@ -277,11 +484,11 @@ class MTPUpdateGraphRunner:
                 return tensorplay.argmax(logits, dim=-1)
 
             try:
-                with tensorplay.cuda.stream(capture_stream), tensorplay.inference_mode():
+                with _stream_ctx(self.device, capture_stream), tensorplay.inference_mode():
                     for _ in range(2):
                         sampled = run_update()
-                capture_stream.synchronize()
-                current_stream.wait_stream(capture_stream)
+                _sync_stream(self.device, capture_stream)
+                _wait_stream(current_stream, capture_stream)
                 graph = tensorplay.accelerator.Graph(device=self.device)
                 with _capture_mode(self.predictor), tensorplay.accelerator.graph(
                     graph,
@@ -289,9 +496,9 @@ class MTPUpdateGraphRunner:
                     stream=capture_stream,
                 ), tensorplay.inference_mode():
                     sampled = run_update()
-                with tensorplay.cuda.stream(capture_stream):
+                with _stream_ctx(self.device, capture_stream):
                     graph.replay()
-                capture_stream.synchronize()
+                _sync_stream(self.device, capture_stream)
             except Exception as exc:
                 if self.strict:
                     raise CUDAGraphError(
@@ -574,22 +781,20 @@ class DecodeGraphRunner:
     def _capture(
         self,
         batch_sizes: tuple[int, ...],
-        shared_pool: tuple[int, int],
+        shared_pool: Any,
     ) -> None:
-        capture_stream = tensorplay.cuda.Stream(
-            device=self.model.device,
+        capture_stream, current_stream = _create_capture_stream(
+            self.model.device,
             priority=self.stream_priority,
         )
-        current_stream = tensorplay.cuda.current_stream(self.model.device)
-        capture_stream.wait_stream(current_stream)
         for batch_size in batch_sizes:
             static_batch = self._static_batch(batch_size)
             try:
-                with tensorplay.cuda.stream(capture_stream), tensorplay.inference_mode():
+                with _stream_ctx(self.model.device, capture_stream), tensorplay.inference_mode():
                     for _ in range(2):
                         self.model(static_batch, self.cache)
-                capture_stream.synchronize()
-                current_stream.wait_stream(capture_stream)
+                _sync_stream(self.model.device, capture_stream)
+                _wait_stream(current_stream, capture_stream)
                 model_graph = tensorplay.accelerator.Graph(device=self.model.device)
                 with _capture_mode(self.model), tensorplay.accelerator.graph(
                     model_graph,
@@ -607,12 +812,12 @@ class DecodeGraphRunner:
                         "last_hidden_states",
                         None,
                     )
-                with tensorplay.cuda.stream(capture_stream), tensorplay.inference_mode():
+                with _stream_ctx(self.model.device, capture_stream), tensorplay.inference_mode():
                     model_graph.replay()
                     for _ in range(2):
                         greedy_logits = self.model(static_batch, self.cache)
                         self._greedy_sample(greedy_logits)
-                capture_stream.synchronize()
+                _sync_stream(self.model.device, capture_stream)
                 greedy_graph = tensorplay.accelerator.Graph(device=self.model.device)
                 with _capture_mode(self.model), tensorplay.accelerator.graph(
                     greedy_graph,
@@ -631,9 +836,9 @@ class DecodeGraphRunner:
                         "last_hidden_states",
                         None,
                     )
-                with tensorplay.cuda.stream(capture_stream):
+                with _stream_ctx(self.model.device, capture_stream):
                     greedy_graph.replay()
-                capture_stream.synchronize()
+                _sync_stream(self.model.device, capture_stream)
                 loop_graph = None
                 loop_record = None
                 loop_counter = None
@@ -653,7 +858,7 @@ class DecodeGraphRunner:
                         dtype=tensorplay.long,
                         device=self.model.device,
                     )
-                    with tensorplay.cuda.stream(capture_stream):
+                    with _stream_ctx(self.model.device, capture_stream):
                         _advance_decode_state(
                             input_ids=static_batch.input_ids,
                             positions=static_batch.positions,
@@ -671,8 +876,8 @@ class DecodeGraphRunner:
                             ),
                             page_size=self.page_size,
                         )
-                    capture_stream.synchronize()
-                    current_stream.wait_stream(capture_stream)
+                    _sync_stream(self.model.device, capture_stream)
+                    _wait_stream(current_stream, capture_stream)
                     loop_graph = tensorplay.accelerator.Graph(device=self.model.device)
                     with _capture_mode(self.model), tensorplay.accelerator.graph(
                         loop_graph,
@@ -698,9 +903,9 @@ class DecodeGraphRunner:
                             ),
                             page_size=self.page_size,
                         )
-                    with tensorplay.cuda.stream(capture_stream):
+                    with _stream_ctx(self.model.device, capture_stream):
                         loop_graph.replay()
-                    capture_stream.synchronize()
+                    _sync_stream(self.model.device, capture_stream)
                     loop_counter.zero_()
             except Exception as exc:
                 self.metrics.capture_failures += 1
@@ -731,16 +936,14 @@ class DecodeGraphRunner:
     def _capture_speculative(
         self,
         lengths: tuple[int, ...],
-        shared_pool: tuple[int, int],
+        shared_pool: Any,
     ) -> None:
         """Capture each exact-decode chain as one host replay."""
 
-        capture_stream = tensorplay.cuda.Stream(
-            device=self.model.device,
+        capture_stream, current_stream = _create_capture_stream(
+            self.model.device,
             priority=self.stream_priority,
         )
-        current_stream = tensorplay.cuda.current_stream(self.model.device)
-        capture_stream.wait_stream(current_stream)
         for length in lengths:
             device = self.model.device
             input_ids = tensorplay.zeros(
@@ -840,11 +1043,11 @@ class DecodeGraphRunner:
                     sampled[index : index + 1].copy_(token)
 
             try:
-                with tensorplay.cuda.stream(capture_stream), tensorplay.inference_mode():
+                with _stream_ctx(self.model.device, capture_stream), tensorplay.inference_mode():
                     for _ in range(2):
                         run_chain()
-                capture_stream.synchronize()
-                current_stream.wait_stream(capture_stream)
+                _sync_stream(self.model.device, capture_stream)
+                _wait_stream(current_stream, capture_stream)
                 graph = tensorplay.accelerator.Graph(device=self.model.device)
                 with _capture_mode(self.model), tensorplay.accelerator.graph(
                     graph,
@@ -852,9 +1055,9 @@ class DecodeGraphRunner:
                     stream=capture_stream,
                 ), tensorplay.inference_mode():
                     run_chain()
-                with tensorplay.cuda.stream(capture_stream):
+                with _stream_ctx(self.model.device, capture_stream):
                     graph.replay()
-                capture_stream.synchronize()
+                _sync_stream(self.model.device, capture_stream)
             except Exception as exc:
                 self.metrics.capture_failures += 1
                 if self.strict:
@@ -1090,14 +1293,12 @@ class BatchedTreeVerifyGraphRunner:
     def _capture(
         self,
         batch_sizes: tuple[int, ...],
-        shared_pool: tuple[int, int],
+        shared_pool: Any,
     ) -> None:
-        capture_stream = tensorplay.cuda.Stream(
-            device=self.device,
+        capture_stream, current_stream = _create_capture_stream(
+            self.device,
             priority=self.stream_priority,
         )
-        current_stream = tensorplay.cuda.current_stream(self.device)
-        capture_stream.wait_stream(current_stream)
 
         for batch_size in batch_sizes:
             tree_tokens = tensorplay.zeros(
@@ -1127,11 +1328,11 @@ class BatchedTreeVerifyGraphRunner:
                 return logits, tensorplay.argmax(logits, dim=-1), hidden
 
             try:
-                with tensorplay.cuda.stream(capture_stream), tensorplay.inference_mode():
+                with _stream_ctx(self.device, capture_stream), tensorplay.inference_mode():
                     for _ in range(2):
                         target_logits, target_argmax, target_hidden = _run()
-                capture_stream.synchronize()
-                current_stream.wait_stream(capture_stream)
+                _sync_stream(self.device, capture_stream)
+                _wait_stream(current_stream, capture_stream)
                 graph = tensorplay.accelerator.Graph(device=self.device)
                 with tensorplay.accelerator.graph(
                     graph,
@@ -1139,9 +1340,9 @@ class BatchedTreeVerifyGraphRunner:
                     stream=capture_stream,
                 ), tensorplay.inference_mode():
                     target_logits, target_argmax, target_hidden = _run()
-                with tensorplay.cuda.stream(capture_stream):
+                with _stream_ctx(self.device, capture_stream):
                     graph.replay()
-                capture_stream.synchronize()
+                _sync_stream(self.device, capture_stream)
             except Exception as exc:
                 if self.strict:
                     raise CUDAGraphError(
@@ -1188,3 +1389,117 @@ class BatchedTreeVerifyGraphRunner:
         self.replays += 1
         hidden = None if bucket.target_hidden is None else bucket.target_hidden[:live_b]
         return bucket.target_logits[:live_b], bucket.target_argmax[:live_b], hidden
+
+
+@dataclass(slots=True)
+class SegmentedTPGraphMetrics:
+    segments: int = 0
+    replays: int = 0
+    collective_calls: int = 0
+    uses_metal4_replay: bool = False
+    uses_preencoded_metal4: bool = False
+
+
+class SegmentedTPDecodeGraphRunner:
+    """Segmented pre-encoded Metal 4 / CUDA Graph runner across TP collective sites.
+
+    Unlike single-graph capture, which cannot span host/RDMA/TCP collective
+    boundaries on Apple Silicon MPS, this runner captures each contiguous GPU
+    compute segment between collective sites into its own reusable pre-encoded
+    ``tp.accelerator.Graph`` sharing one graph memory pool, then interleaves
+    ``graph.replay()`` with in-place Layer 0 collectives on unified memory.
+    """
+
+    def __init__(
+        self,
+        segment_fns: tuple[Callable[[tensorplay.Tensor], tensorplay.Tensor], ...],
+        collective_hooks: tuple[Callable[[tensorplay.Tensor], None] | None, ...],
+        *,
+        sample_input: tensorplay.Tensor,
+        stream_priority: int = 0,
+        capture: bool = True,
+    ) -> None:
+        if not segment_fns:
+            raise CUDAGraphError("SegmentedTPDecodeGraphRunner requires >= 1 segment")
+        if len(segment_fns) != len(collective_hooks):
+            raise CUDAGraphError("collective_hooks length must match segment_fns")
+        self.device = sample_input.device
+        self.stream_priority = int(stream_priority)
+        self._segment_fns = tuple(segment_fns)
+        self._collective_hooks = tuple(collective_hooks)
+        self._static_in = sample_input.clone().contiguous()
+        self._static_outs: list[tensorplay.Tensor] = []
+        self._graphs: list[Any] = []
+        self.metrics = SegmentedTPGraphMetrics(segments=len(segment_fns))
+        self._captured = False
+        if capture and tensorplay.accelerator.is_graph_supported(self.device):
+            self._capture()
+
+    @property
+    def is_captured(self) -> bool:
+        return self._captured
+
+    def _capture(self) -> None:
+        capture_stream, current_stream = _create_capture_stream(
+            self.device,
+            priority=self.stream_priority,
+        )
+        pool = tensorplay.accelerator.graph_pool_handle(self.device)
+        cur = self._static_in
+        graphs: list[Any] = []
+        outs: list[tensorplay.Tensor] = []
+
+        for seg_fn, hook in zip(self._segment_fns, self._collective_hooks, strict=True):
+            with _stream_ctx(self.device, capture_stream), tensorplay.inference_mode():
+                for _ in range(2):
+                    _ = seg_fn(cur)
+            _sync_stream(self.device, capture_stream)
+            _wait_stream(current_stream, capture_stream)
+
+            g = tensorplay.accelerator.Graph(device=self.device)
+            with tensorplay.accelerator.graph(
+                g, pool=pool, stream=capture_stream
+            ), tensorplay.inference_mode():
+                out = seg_fn(cur)
+            with _stream_ctx(self.device, capture_stream):
+                g.replay()
+            _sync_stream(self.device, capture_stream)
+            graphs.append(g)
+            outs.append(out)
+            if hook is not None:
+                hook(out)
+            cur = out
+
+        self._graphs = graphs
+        self._static_outs = outs
+        self._captured = True
+        if graphs:
+            m4_fn = getattr(graphs[0], "uses_metal4_replay", None)
+            pre_fn = getattr(graphs[0], "uses_preencoded_metal4", None)
+            self.metrics.uses_metal4_replay = bool(callable(m4_fn) and m4_fn())
+            self.metrics.uses_preencoded_metal4 = (
+                bool(pre_fn()) if callable(pre_fn) else self.metrics.uses_metal4_replay
+            )
+
+    @tensorplay.inference_mode()
+    def run(self, x: tensorplay.Tensor) -> tensorplay.Tensor:
+        if self._captured:
+            if x.data_ptr() != self._static_in.data_ptr():
+                self._static_in.copy_(x)
+            for idx, (g, hook) in enumerate(
+                zip(self._graphs, self._collective_hooks, strict=True)
+            ):
+                g.replay()
+                if hook is not None:
+                    hook(self._static_outs[idx])
+                    self.metrics.collective_calls += 1
+            self.metrics.replays += 1
+            return self._static_outs[-1]
+
+        cur = x
+        for seg_fn, hook in zip(self._segment_fns, self._collective_hooks, strict=True):
+            cur = seg_fn(cur)
+            if hook is not None:
+                hook(cur)
+                self.metrics.collective_calls += 1
+        return cur

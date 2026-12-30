@@ -44,7 +44,9 @@ _QKV_SPLIT = re.compile(
     r"(self_attn\.(?:q_proj|k_proj|v_proj|qkv_proj)|attention\.wqkv)"
 )
 _O_PROJ = re.compile(r"(self_attn\.o_proj|attention\.wo)\.weight$")
+_O_PROJ_BIAS = re.compile(r"(self_attn\.o_proj|attention\.wo)\.bias$")
 _DOWN_PROJ = re.compile(r"mlp\.down_proj\.weight$")
+_DOWN_PROJ_BIAS = re.compile(r"mlp\.down_proj\.bias$")
 _GATE_UP = re.compile(r"mlp\.(?:gate_proj|up_proj|gate_up_proj|gate_up_weight)")
 _LM_HEAD = re.compile(r"(?:lm_head|output)\.weight$")
 
@@ -78,6 +80,11 @@ class TPWeightSharder:
             return self._shard_qkv(source_name, tensor)
         if _O_PROJ.search(source_name):
             return self._slice(tensor, axis=1, full=self.geometry.hidden_size)
+        if _O_PROJ_BIAS.search(source_name) or _DOWN_PROJ_BIAS.search(source_name):
+            # Row-parallel bias is summed across all TP ranks during AllReduce;
+            # scaling by 1/tp_size on each rank preserves exact post-sum bias
+            # without a rank-specific branch in captured graphs.
+            return tensor / float(self.tp_size)
         if _DOWN_PROJ.search(source_name):
             return self._slice(tensor, axis=1, full=self.geometry.intermediate_size)
         if _GATE_UP.search(source_name):
@@ -85,6 +92,13 @@ class TPWeightSharder:
         if _LM_HEAD.search(source_name):
             return self._slice(tensor, axis=0, full=self.geometry.vocab_size)
         return tensor  # replicated parameter
+
+    def shard_state_dict(
+        self,
+        weights: dict[str, tensorplay.Tensor],
+    ) -> dict[str, tensorplay.Tensor]:
+        """Shard an entire checkpoint state dict for this TP rank."""
+        return {name: self.shard(name, tensor) for name, tensor in weights.items()}
 
     def _slice(self, tensor: tensorplay.Tensor, *, axis: int, full: int) -> tensorplay.Tensor:
         local = _split_evenly(full, self.tp_size)
