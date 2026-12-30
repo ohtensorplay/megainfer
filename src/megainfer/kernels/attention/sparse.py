@@ -276,41 +276,36 @@ class SparseAttention:
             capturing = False
 
         if batch > 1 and not capturing:
-            try:
-                from tensorplay.ops.mega import grouped_sparse_attention
-            except ImportError:
-                grouped_sparse_attention = None
-            if grouped_sparse_attention is not None:
-                if capacity < page_count:
-                    sel_pages_rows: list[tensorplay.Tensor] = []
-                    sel_mask_rows: list[tensorplay.Tensor] = []
-                    for row in range(batch):
-                        selected, _ = tensorplay.unique_static(
-                            candidates[row], size=capacity, fill_value=page_count
-                        )
-                        valid = selected < page_count
-                        safe_idx = selected.masked_fill(~valid, 0)
-                        sel_pages_rows.append(pages[row].index_select(0, safe_idx))
-                        sel_mask_rows.append(
-                            allowed[row].index_select(0, safe_idx) & valid[:, None]
-                        )
-                    grouped_pages = tensorplay.stack(sel_pages_rows, dim=0)
-                    grouped_mask = tensorplay.stack(sel_mask_rows, dim=0)
-                else:
-                    grouped_pages = pages
-                    grouped_mask = allowed
+            if capacity < page_count:
+                sel_pages_rows: list[tensorplay.Tensor] = []
+                sel_mask_rows: list[tensorplay.Tensor] = []
+                for row in range(batch):
+                    selected, _ = tensorplay.unique_static(
+                        candidates[row], size=capacity, fill_value=page_count
+                    )
+                    valid = selected < page_count
+                    safe_idx = selected.masked_fill(~valid, 0)
+                    sel_pages_rows.append(pages[row].index_select(0, safe_idx))
+                    sel_mask_rows.append(allowed[row].index_select(0, safe_idx) & valid[:, None])
+                grouped_pages = tensorplay.stack(sel_pages_rows, dim=0)
+                grouped_mask = tensorplay.stack(sel_mask_rows, dim=0)
+            else:
+                grouped_pages = pages
+                grouped_mask = allowed
 
-                grouped_out = grouped_sparse_attention(
-                    query,
-                    keys_cache,
-                    values_cache,
-                    grouped_pages,
-                    grouped_mask,
-                    scale=scale,
-                    group_size=self.group_size,
-                )
-                output.copy_(grouped_out)
-                return output
+            from tensorplay.ops.mega import grouped_sparse_attention
+
+            grouped_out = grouped_sparse_attention(
+                query,
+                keys_cache,
+                values_cache,
+                grouped_pages,
+                grouped_mask,
+                scale=scale,
+                group_size=self.group_size,
+            )
+            output.copy_(grouped_out)
+            return output
 
         for row in range(batch):
             row_pages, row_allowed = pages[row], allowed[row]

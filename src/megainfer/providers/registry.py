@@ -66,19 +66,6 @@ def _mega_op_backends(backend_name: str) -> frozenset[str]:
         from tensorplay.ops import mega as mega_ops
 
         ops_map = mega_ops.list_mega_ops(backend_name)
-        if backend_name == "mps" and not ops_map:
-            try:
-                from tensorplay.mps.mega_ops import register_mps_mega_ops
-            except (ImportError, AttributeError):
-                pass
-            else:
-                register_mps_mega_ops()
-                ops_map = mega_ops.list_mega_ops(backend_name)
-            if not ops_map and backend_name == "mps":
-                canonical = getattr(mega_ops, "CANONICAL_MEGA_OPS", ())
-                ops_map = {
-                    str(op_name): (backend_name,) for op_name in canonical
-                }
     except (ImportError, AttributeError, NotImplementedError):
         return frozenset()
     return frozenset(
