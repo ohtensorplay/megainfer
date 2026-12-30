@@ -78,6 +78,7 @@ MegaInfer 位于 Mega 生态的 **Layer 1（`TokenRuntime`）**：
 - **分层 KV 卸载**：基于 Layer 0 `pinned_host_alloc` 的主机锁页与文件系统卸载层，内容寻址页与异步 DMA 提升。
 - **量化 KV 与 W4A16 权重**：支持 FP8 / INT4 / NVFP4 KV 及 AWQ / compressed-tensors INT4、原生 FP8 128×128 块量化 MoE。
 - **统一加速器图（Accelerator Graph）**：Decode 桶捕获与回放统一走 `tensorplay.accelerator.Graph()`，自动适配 `CUDAGraph`、`ACLGraph`、`MUSAGraph` 与 `GCUGraph`。
+- **离线批式静态 KV/GDN Rollout 引擎**（`megainfer.runtime.batch_rollout`）：原生 Layer-1 `BatchRolloutConfig` / `BatchRolloutStats` / `run_batched_rollout(...)`，支持一次性 `tp.accelerator.Graph()` 全阶段捕获、每槽位 `kv_pos_vec` 融合解码算子（`F.kv_cache_update` / `F.gdn_conv1d_silu_step` / `F.gdn_decode_step`）、零图重捕获的运行中连续换槽、单/双阶段双微批乒乓重叠、设备端采样与跨步 EOS 同步、OOM 批大小自动降阶与原子 `fsync` 断点续传 JSONL。
 - **动态 Stax Megakernel 下沉**：`--compile-backend stax` 通过 `dynamic=True` + `stax.megakernel=True` 下沉稠密 SwiGLU MLP、带偏置视觉 MLP 与 `ManifestModel` 预填充 `linear -> silu_mul -> linear` 子图，跨层复用同一块 `SharedScratchArena`（5.8–9.4 MB）。RTX 3090 实测稠密 MLP **1.11–1.22×**、带偏置视觉 MLP **1.09×**，真实通过默认 1.05× 准入门禁。
 - **多 LoRA**：按请求 PEFT adapter、批式 GEMV 内核、运行时注册与固定 slot 预算。
 

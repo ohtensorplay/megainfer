@@ -3,6 +3,11 @@
 """Single-process Replica runtime for TokenRuntime."""
 
 from megainfer.runtime.batch import BatchPhase, ExecutionBatch
+from megainfer.runtime.batch_rollout import (
+    BatchRolloutConfig,
+    BatchRolloutStats,
+    run_batched_rollout,
+)
 from megainfer.runtime.cache import CacheAdmission, CacheStats, KVCacheManager, PagedKVCache
 from megainfer.runtime.radix_cache import (
     RadixCacheStats,
@@ -13,6 +18,8 @@ from megainfer.runtime.radix_cache import (
 
 __all__ = [
     "BatchPhase",
+    "BatchRolloutConfig",
+    "BatchRolloutStats",
     "CacheAdmission",
     "CacheStats",
     "ExecutionBatch",
@@ -22,4 +29,5 @@ __all__ = [
     "RadixKey",
     "RadixKeyBuilder",
     "RadixPrefixCache",
+    "run_batched_rollout",
 ]
