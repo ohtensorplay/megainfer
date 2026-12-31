@@ -484,8 +484,13 @@ class PagedKVCache:
             + self._vmm_value_region.mapped_bytes
         )
 
-    def unmap_vmm(self) -> bool:
-        """Release physical pages while keeping the KV tensor addresses fixed."""
+    def unmap_vmm(self, *, recycle: bool = False) -> bool:
+        """Release physical pages while keeping the KV tensor addresses fixed.
+
+        When ``recycle=True``, live physical VMM chunks are handed off to
+        TensorPlay's unified per-device physical chunk pool so co-located
+        training/activation allocators can stitch them without driver syscalls.
+        """
 
         if self._vmm_arena is None:
             return False
@@ -493,8 +498,12 @@ class PagedKVCache:
             return False
         assert self._vmm_key_region is not None
         assert self._vmm_value_region is not None
-        self._vmm_key_region.unmap()
-        self._vmm_value_region.unmap()
+        if recycle:
+            self._vmm_key_region.unmap(recycle=True)
+            self._vmm_value_region.unmap(recycle=True)
+        else:
+            self._vmm_key_region.unmap()
+            self._vmm_value_region.unmap()
         self._vmm_unmapped = True
         return True
 
