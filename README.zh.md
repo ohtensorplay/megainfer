@@ -74,7 +74,8 @@ MegaInfer 位于 Mega 生态的 **Layer 1（`TokenRuntime`）**：
 
 ### 高性能有状态序列推理
 - **连续批处理**：Decode 优先、Chunked Prefill 与 Prefill/Decode 混合批处理，支持抢占与公平调度。
-- **Paged KV 与权威 Rust Radix 前缀缓存**：GPU 分页 KV 配合 `mega-cp-radix`（`megainfer_rs.PyRadixPrefixCache`），零拷贝复用共享前缀并按 LRU 回收冷页。
+- **Paged KV、统一 VMM 物理块回收与权威 Rust Radix 前缀缓存**：GPU 分页 KV 配合 `mega-cp-radix`（`megainfer_rs.PyRadixPrefixCache`），零拷贝复用共享前缀并按 LRU 回收冷页；`PagedKVCache.unmap_vmm(recycle=True)` 将活跃 VMM 物理块直接交接回 TensorPlay 统一的 `VMMPhysicalChunkPool`，实现 Sleep/Wake 与共置训推切换时的零拷贝跨池拼接。
+- **异构 PD 分离（`HeteroKVConnector` 与异构感知 Radix 路由）**：基于 Layer 0 `kv_register_buffer` 与 `kv_put_batch`/`kv_recv_batch`（支持自适应 off/INT8/FP8 线缆压缩及 Apple Silicon 统一内存零拷贝接收）实现跨芯片 KV 批量传输，并联动 `mega-cp-router`（`DistributedRadixRouter`）的硬件亲和 PD 评分、广域网前缀局部性加权与 `KvTransferRecommendation`。
 - **分层 KV 卸载**：基于 Layer 0 `pinned_host_alloc` 的主机锁页与文件系统卸载层，内容寻址页与异步 DMA 提升。
 - **量化 KV 与 W4A16 权重**：支持 FP8 / INT4 / NVFP4 KV 及 AWQ / compressed-tensors INT4、原生 FP8 128×128 块量化 MoE。
 - **统一加速器图（Accelerator Graph）**：Decode 桶捕获与回放统一走 `tensorplay.accelerator.Graph()`，自动适配 `CUDAGraph`、`ACLGraph`、`MUSAGraph` 与 `GCUGraph`。

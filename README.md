@@ -74,7 +74,8 @@ Architectural boundaries are enforced automatically by `tests/test_architecture_
 
 ### High-Performance Stateful Token Serving
 - **Continuous batching**: decode-first, chunked prefill, and mixed prefill/decode batches with preemption and fair scheduling.
-- **Paged KV & Rust Radix prefix cache**: GPU paged KV backed by the authoritative Rust `mega-cp-radix` (`megainfer_rs.PyRadixPrefixCache`) for zero-copy prefix sharing and LRU eviction.
+- **Paged KV, Unified VMM Recycle & Rust Radix prefix cache**: GPU paged KV backed by the authoritative Rust `mega-cp-radix` (`megainfer_rs.PyRadixPrefixCache`) for zero-copy prefix sharing and LRU eviction; `PagedKVCache.unmap_vmm(recycle=True)` hands off live VMM physical chunks directly into TensorPlay's unified `VMMPhysicalChunkPool` for zero-copy cross-pool stitching during Sleep/Wake and co-located RL/training handoffs.
+- **Heterogeneous PD Disaggregation (`HeteroKVConnector` & Hetero-Aware Radix Routing)**: transfers KV blocks across homogeneous or heterogeneous accelerator pools via Layer 0 `kv_register_buffer` and `kv_put_batch`/`kv_recv_batch` (adaptive off/INT8/FP8 wire codecs, zero-copy Apple Silicon UMA receive), paired with hardware-affinity PD scoring, WAN prefix-cache locality boost, and `KvTransferRecommendation` in `mega-cp-router` (`DistributedRadixRouter`).
 - **Hierarchical KV offload**: optional pinned host (Layer 0 `pinned_host_alloc`) and filesystem tiers with content-addressed pages, async DMA, and staged promotion.
 - **Quantized KV & Weight-Only INT4**: FP8, INT4, and NVFP4 KV cache schemes; W4A16 INT4 (AWQ / compressed-tensors) and FP8 block-quantized GEMM/MoE paths.
 - **Unified Accelerator Graphs**: decode bucket capture/replay via `tensorplay.accelerator.Graph()` (auto-selecting `CUDAGraph`, `ACLGraph`, `MUSAGraph`, or `GCUGraph`).
