@@ -206,6 +206,11 @@ _CATALOG_ENTRIES: tuple[tuple[str, str, AcceleratorSpec], ...] = (
     ("rocm", "mi300x", AcceleratorSpec("AMD MI300X", 5300.0, 1307.0)),
     ("rocm", "mi250x", AcceleratorSpec("AMD MI250X", 3276.0, 383.0)),
     ("rocm", "7900", AcceleratorSpec("AMD RX 7900 XTX", 960.0, 123.0)),
+    # MetaX (C550 / Mars X203)
+    ("metax", "mars x203", AcceleratorSpec("MetaX C550 (Mars X203)", 1600.0, 240.0)),
+    ("metax", "c550", AcceleratorSpec("MetaX C550", 1600.0, 240.0)),
+    ("metax", "c500", AcceleratorSpec("MetaX C500", 1600.0, 200.0)),
+    ("cuda", "mars x203", AcceleratorSpec("MetaX C550 (Mars X203)", 1600.0, 240.0)),
 )
 
 _FAMILY_FALLBACKS: dict[str, AcceleratorSpec] = {
@@ -2300,6 +2305,128 @@ class ElasticHeteroCoordinator:
         return event
 
 
+def build_radix_replica_spec(
+    profile: HeteroNodeProfile,
+    *,
+    url: str,
+    replica_id: str | None = None,
+    role: str = "auto",
+    capacity: int = 64,
+    kv_total_blocks: int = 1024,
+    prefixes: Sequence[str] = (),
+    group: Any = None,
+    kv_connector: str | None = None,
+) -> dict[str, Any]:
+    """Build a ``RadixReplicaSpec`` JSON payload for ``mega-cp-router`` from a
+    :class:`HeteroNodeProfile` and live Layer 0 ``backend="hetero"`` telemetry.
+
+    When ``role="auto"``, assigns ``"decode"`` to unified-memory hosts or
+    memory-bandwidth-tilted accelerators (``compute_to_bw_ratio < 140``) and
+    ``"prefill"`` to compute-heavy accelerators (``compute_to_bw_ratio >= 140``).
+    """
+    norm_role = str(role).strip().lower()
+    if norm_role == "auto":
+        norm_role = (
+            "decode"
+            if (profile.unified_memory or profile.compute_to_bw_ratio < 140.0)
+            else "prefill"
+        )
+    if norm_role not in {"encoder", "prefill", "decode", "unified"}:
+        raise HeteroClusterError(f"unsupported radix replica role {role!r}")
+
+    stats: Mapping[str, Any] = {}
+    topo: Mapping[str, Any] = {}
+    if dist.is_initialized():
+        stats_fn = getattr(dist, "get_hetero_stats", None)
+        topo_fn = getattr(dist, "get_hetero_topology", None)
+        if callable(stats_fn):
+            stats = stats_fn(group=group) or {}
+        if callable(topo_fn):
+            topo = topo_fn(group=group) or {}
+
+    link_rtt = float(stats.get("link_rtt_ms", 0.0)) if stats else None
+    link_bw = float(stats.get("link_bw_mbps", 0.0)) if stats else None
+    if link_rtt is not None and link_rtt <= 0.0:
+        link_rtt = None
+    if link_bw is not None and link_bw <= 0.0:
+        link_bw = None
+
+    if link_rtt is None and profile.peer_links:
+        link_rtt = max(lk.rtt_ms for lk in profile.peer_links.values())
+    if link_bw is None and profile.peer_links:
+        link_bw = min(lk.bw_mbps for lk in profile.peer_links.values())
+
+    hetero_rank: int | None = None
+    if "rank" in topo:
+        hetero_rank = int(topo["rank"])
+    elif profile.rank >= 0:
+        hetero_rank = int(profile.rank)
+
+    eff_connector = kv_connector
+    if eff_connector is None and (hetero_rank is not None or stats):
+        eff_connector = "hetero"
+
+    payload: dict[str, Any] = {
+        "replica_id": str(replica_id or profile.node_id),
+        "url": str(url),
+        "role": norm_role,
+        "capacity": max(1, int(capacity)),
+        "kv_total_blocks": max(1, int(kv_total_blocks)),
+        "prefixes": [str(p) for p in prefixes],
+        "device_family": str(topo.get("local_device", profile.accelerator)),
+        "fp16_tflops": round(float(profile.fp16_tflops), 3),
+        "memory_bandwidth_gbps": round(float(profile.memory_bandwidth_gbps), 3),
+        "unified_memory": bool(profile.unified_memory),
+        "host_id": str(profile.host or socket.gethostname()),
+    }
+    if hetero_rank is not None:
+        payload["hetero_rank"] = hetero_rank
+    if link_rtt is not None:
+        payload["link_rtt_ms"] = round(link_rtt, 4)
+    if link_bw is not None:
+        payload["link_bw_mbps"] = round(link_bw, 3)
+    if eff_connector is not None:
+        payload["kv_connector"] = str(eff_connector)
+    return payload
+
+
+def build_radix_heartbeat(
+    replica_id: str,
+    *,
+    inflight: int = 0,
+    queue_depth: int = 0,
+    kv_used_blocks: int = 0,
+    kv_total_blocks: int | None = None,
+    prefixes: Sequence[str] | None = None,
+    healthy: bool | None = True,
+    group: Any = None,
+) -> dict[str, Any]:
+    """Build a ``ReplicaHeartbeat`` JSON payload enriched with Layer 0 link RTT/BW."""
+    payload: dict[str, Any] = {
+        "replica_id": str(replica_id),
+        "inflight": max(0, int(inflight)),
+        "queue_depth": max(0, int(queue_depth)),
+        "kv_used_blocks": max(0, int(kv_used_blocks)),
+    }
+    if kv_total_blocks is not None:
+        payload["kv_total_blocks"] = max(1, int(kv_total_blocks))
+    if prefixes is not None:
+        payload["prefixes"] = [str(p) for p in prefixes]
+    if healthy is not None:
+        payload["healthy"] = bool(healthy)
+
+    if dist.is_initialized():
+        stats_fn = getattr(dist, "get_hetero_stats", None)
+        stats = (stats_fn(group=group) or {}) if callable(stats_fn) else {}
+        rtt = float(stats.get("link_rtt_ms", 0.0))
+        bw = float(stats.get("link_bw_mbps", 0.0))
+        if rtt > 0.0:
+            payload["link_rtt_ms"] = round(rtt, 4)
+        if bw > 0.0:
+            payload["link_bw_mbps"] = round(bw, 3)
+    return payload
+
+
 __all__ = [
     "ACCELERATOR_FAMILIES",
     "AcceleratorSpec",
@@ -2325,6 +2452,8 @@ __all__ = [
     "allocate_layers_joint_hetero",
     "apply_wire_codec_to_layer0",
     "build_1f1b_schedule",
+    "build_radix_heartbeat",
+    "build_radix_replica_spec",
     "cluster_high_speed_islands",
     "estimate_accelerator_profile",
     "normalize_accelerator",

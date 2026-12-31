@@ -53,6 +53,61 @@ pub struct RadixReplicaSpec {
     pub kv_total_blocks: u64,
     #[serde(default)]
     pub prefixes: Vec<String>,
+    /// Optional accelerator family reported by Layer 0 (e.g. `"cuda"`, `"mps"`, `"metax"`, `"npu"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_family: Option<String>,
+    /// Optional sustained FP16/BF16 compute throughput (TFLOPS) for prefill affinity scoring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fp16_tflops: Option<f64>,
+    /// Optional sustained memory bandwidth (GB/s) for decode affinity scoring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bandwidth_gbps: Option<f64>,
+    /// True for unified-memory hosts (e.g. Apple Silicon UMA) with zero-copy decode staging.
+    #[serde(default)]
+    pub unified_memory: bool,
+    /// Optional host identifier used to detect intra-node IPC eligibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    /// Optional Layer 0 `backend="hetero"` logical rank for direct `kv_put_batch` routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hetero_rank: Option<i32>,
+    /// Optional measured link RTT (ms) to the peer pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_rtt_ms: Option<f64>,
+    /// Optional measured link bandwidth (Mbps) to the peer pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_bw_mbps: Option<f64>,
+    /// Optional preferred KV connector advertised by this replica (`"hetero"`, `"cuda_ipc"`, `"mooncake"`, `"nixl"`, `"tcp"`, `"shm"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_connector: Option<String>,
+}
+
+impl Default for RadixReplicaSpec {
+    fn default() -> Self {
+        Self {
+            replica_id: String::new(),
+            url: String::new(),
+            role: default_role(),
+            capacity: default_capacity(),
+            kv_total_blocks: default_kv_blocks(),
+            prefixes: Vec::new(),
+            device_family: None,
+            fp16_tflops: None,
+            memory_bandwidth_gbps: None,
+            unified_memory: false,
+            host_id: None,
+            hetero_rank: None,
+            link_rtt_ms: None,
+            link_bw_mbps: None,
+            kv_connector: None,
+        }
+    }
+}
+
+impl Default for ReplicaRole {
+    fn default() -> Self {
+        Self::Unified
+    }
 }
 
 fn default_role() -> ReplicaRole {
@@ -68,7 +123,7 @@ fn default_kv_blocks() -> u64 {
 }
 
 /// Live telemetry heartbeat emitted by a replica.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReplicaHeartbeat {
     pub replica_id: String,
     #[serde(default)]
@@ -83,6 +138,10 @@ pub struct ReplicaHeartbeat {
     pub prefixes: Option<Vec<String>>,
     #[serde(default)]
     pub healthy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_rtt_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_bw_mbps: Option<f64>,
 }
 
 /// Tunable linear scoring weights used to rank candidate replicas.
@@ -96,6 +155,22 @@ pub struct RadixScoringWeights {
     pub queue_penalty_weight: f64,
     /// Penalty scaled by `inflight / capacity`.
     pub inflight_penalty_weight: f64,
+    /// Bonus scaled by role-matched hardware capability (TFLOPS for prefill,
+    /// memory bandwidth + UMA for decode).
+    #[serde(default = "default_hardware_affinity_weight")]
+    pub hardware_affinity_weight: f64,
+    /// Extra multiplier applied to `prefix_match_weight` on high-RTT WAN links
+    /// (`link_rtt_ms >= 5.0`) so cache-hit locality dominates cross-WAN KV transfer.
+    #[serde(default = "default_wan_cache_locality_boost")]
+    pub wan_cache_locality_boost: f64,
+}
+
+fn default_hardware_affinity_weight() -> f64 {
+    0.75
+}
+
+fn default_wan_cache_locality_boost() -> f64 {
+    2.5
 }
 
 impl Default for RadixScoringWeights {
@@ -105,8 +180,25 @@ impl Default for RadixScoringWeights {
             kv_free_weight: 2.0,
             queue_penalty_weight: 3.0,
             inflight_penalty_weight: 1.5,
+            hardware_affinity_weight: default_hardware_affinity_weight(),
+            wan_cache_locality_boost: default_wan_cache_locality_boost(),
         }
     }
+}
+
+/// Recommended Layer 0 / transport-plane KV transfer plan for PD/EPD routes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KvTransferRecommendation {
+    /// `"cuda_ipc"` | `"hetero"` | `"mooncake"` | `"nixl"` | `"tcp"` | `"shm"`
+    pub connector: String,
+    /// `"off"` | `"fp8"` | `"int8"`
+    pub codec: String,
+    pub cross_vendor: bool,
+    pub wan_link: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_rank: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_rank: Option<i32>,
 }
 
 /// One selected replica inside a [`RoutePlan`].
@@ -119,6 +211,10 @@ pub struct SelectedReplica {
     pub kv_occupancy: f64,
     pub queue_depth: u32,
     pub score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hetero_rank: Option<i32>,
 }
 
 /// Planned execution path for one request across Encoder / Prefill / Decode or
@@ -132,6 +228,8 @@ pub struct RoutePlan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefill: Option<SelectedReplica>,
     pub decode: SelectedReplica,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_transfer: Option<KvTransferRecommendation>,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +246,33 @@ struct ReplicaEntry {
     healthy: bool,
     draining: bool,
     last_heartbeat_ms: u128,
+    device_family: Option<String>,
+    fp16_tflops: Option<f64>,
+    memory_bandwidth_gbps: Option<f64>,
+    unified_memory: bool,
+    host_id: Option<String>,
+    hetero_rank: Option<i32>,
+    link_rtt_ms: Option<f64>,
+    link_bw_mbps: Option<f64>,
+    kv_connector: Option<String>,
+}
+
+const WAN_RTT_THRESHOLD_MS: f64 = 5.0;
+
+fn recommend_codec_from_bw(bw_mbps: Option<f64>) -> &'static str {
+    match bw_mbps {
+        Some(bw) if bw.is_finite() && bw > 0.0 => {
+            let mbytes_s = bw / 8.0;
+            if mbytes_s >= 500.0 {
+                "off"
+            } else if mbytes_s >= 50.0 {
+                "fp8"
+            } else {
+                "int8"
+            }
+        }
+        _ => "off",
+    }
 }
 
 impl ReplicaEntry {
@@ -162,6 +287,47 @@ impl ReplicaEntry {
         self.healthy
             && !self.draining
             && now.saturating_sub(self.last_heartbeat_ms) <= heartbeat_ttl_ms
+    }
+
+    fn is_wan_link(&self) -> bool {
+        self.link_rtt_ms
+            .map(|rtt| rtt.is_finite() && rtt >= WAN_RTT_THRESHOLD_MS)
+            .unwrap_or(false)
+    }
+
+    /// Role-specific hardware affinity score in `[0, ~1.5]`.
+    /// Returns `0.0` when no hardware telemetry is registered so homogeneous
+    /// deployments keep identical legacy scoring behavior.
+    fn hardware_affinity_score(&self, role: ReplicaRole) -> f64 {
+        match role {
+            ReplicaRole::Prefill | ReplicaRole::Encoder => {
+                // Compute-bound: prefer higher FP16/BF16 TFLOPS (log-scaled).
+                match self.fp16_tflops {
+                    Some(tf) if tf.is_finite() && tf > 0.0 => (1.0 + tf).log2() / 10.0,
+                    _ => 0.0,
+                }
+            }
+            ReplicaRole::Decode => {
+                // Memory-bandwidth + capacity bound: favor high BW and UMA zero-copy.
+                let bw_term = match self.memory_bandwidth_gbps {
+                    Some(bw) if bw.is_finite() && bw > 0.0 => (1.0 + bw).log2() / 12.0,
+                    _ => 0.0,
+                };
+                let uma_term = if self.unified_memory { 0.35 } else { 0.0 };
+                bw_term + uma_term
+            }
+            ReplicaRole::Unified => {
+                let tf_term = match self.fp16_tflops {
+                    Some(tf) if tf.is_finite() && tf > 0.0 => (1.0 + tf).log2() / 20.0,
+                    _ => 0.0,
+                };
+                let bw_term = match self.memory_bandwidth_gbps {
+                    Some(bw) if bw.is_finite() && bw > 0.0 => (1.0 + bw).log2() / 24.0,
+                    _ => 0.0,
+                };
+                tf_term + bw_term
+            }
+        }
     }
 }
 
@@ -257,6 +423,15 @@ impl DistributedRadixRouter {
                 healthy: true,
                 draining: false,
                 last_heartbeat_ms: at_ms,
+                device_family: spec.device_family.map(|s| s.to_ascii_lowercase()),
+                fp16_tflops: spec.fp16_tflops,
+                memory_bandwidth_gbps: spec.memory_bandwidth_gbps,
+                unified_memory: spec.unified_memory,
+                host_id: spec.host_id,
+                hetero_rank: spec.hetero_rank,
+                link_rtt_ms: spec.link_rtt_ms,
+                link_bw_mbps: spec.link_bw_mbps,
+                kv_connector: spec.kv_connector.map(|s| s.to_ascii_lowercase()),
             },
         );
         Ok(())
@@ -288,6 +463,12 @@ impl DistributedRadixRouter {
             }
             if let Some(healthy) = hb.healthy {
                 entry.healthy = healthy;
+            }
+            if let Some(rtt) = hb.link_rtt_ms {
+                entry.link_rtt_ms = Some(rtt);
+            }
+            if let Some(bw) = hb.link_bw_mbps {
+                entry.link_bw_mbps = Some(bw);
             }
             entry.last_heartbeat_ms = at_ms;
             return true;
@@ -421,8 +602,17 @@ impl DistributedRadixRouter {
             let queue_ratio = entry.queue_depth as f64 / cap;
             let inflight_ratio = entry.inflight as f64 / cap;
 
-            let score = (prefix_depth as f64) * self.weights.prefix_match_weight
+            let effective_prefix_weight = if entry.is_wan_link() {
+                self.weights.prefix_match_weight * self.weights.wan_cache_locality_boost.max(1.0)
+            } else {
+                self.weights.prefix_match_weight
+            };
+            let hw_bonus =
+                entry.hardware_affinity_score(role) * self.weights.hardware_affinity_weight;
+
+            let score = (prefix_depth as f64) * effective_prefix_weight
                 + kv_free * self.weights.kv_free_weight
+                + hw_bonus
                 - queue_ratio * self.weights.queue_penalty_weight
                 - inflight_ratio * self.weights.inflight_penalty_weight;
 
@@ -434,6 +624,8 @@ impl DistributedRadixRouter {
                 kv_occupancy: kv_occ,
                 queue_depth: entry.queue_depth,
                 score,
+                device_family: entry.device_family.clone(),
+                hetero_rank: entry.hetero_rank,
             };
 
             let replace = match &best {
@@ -481,12 +673,14 @@ impl DistributedRadixRouter {
             } else {
                 None
             };
+            let kv_transfer = self.recommend_kv_transfer(&prefill.replica_id, &decode.replica_id);
             let mode = if encoder.is_some() { "epd" } else { "pd" };
             return Ok(RoutePlan {
                 mode: mode.to_string(),
                 encoder,
                 prefill: Some(prefill),
                 decode,
+                kv_transfer,
             });
         }
 
@@ -498,10 +692,76 @@ impl DistributedRadixRouter {
                 encoder: None,
                 prefill: None,
                 decode: unified,
+                kv_transfer: None,
             });
         }
 
         Err("no healthy routable replica available for requested topology".into())
+    }
+
+    fn recommend_kv_transfer(
+        &self,
+        prefill_id: &str,
+        decode_id: &str,
+    ) -> Option<KvTransferRecommendation> {
+        let inner = self.state.lock().unwrap();
+        let pf = inner.replicas.get(prefill_id)?;
+        let dc = inner.replicas.get(decode_id)?;
+
+        let pf_dev = pf.device_family.as_deref().unwrap_or("");
+        let dc_dev = dc.device_family.as_deref().unwrap_or("");
+        let cross_vendor = !pf_dev.is_empty() && !dc_dev.is_empty() && pf_dev != dc_dev;
+
+        let same_host = matches!(
+            (pf.host_id.as_deref(), dc.host_id.as_deref()),
+            (Some(a), Some(b)) if !a.is_empty() && a == b
+        );
+        let wan_link = pf.is_wan_link() || dc.is_wan_link();
+        let link_bw = match (pf.link_bw_mbps, dc.link_bw_mbps) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let codec = if same_host && !cross_vendor {
+            "off"
+        } else {
+            recommend_codec_from_bw(link_bw)
+        };
+
+        let explicit_shared = match (pf.kv_connector.as_deref(), dc.kv_connector.as_deref()) {
+            (Some(a), Some(b)) if !a.is_empty() && a == b => Some(a.to_string()),
+            _ => None,
+        };
+
+        let connector = if let Some(shared) = explicit_shared {
+            shared
+        } else if same_host
+            && !cross_vendor
+            && matches!(pf_dev, "cuda" | "metax" | "rocm" | "dcu")
+        {
+            "cuda_ipc".to_string()
+        } else if cross_vendor
+            || pf.hetero_rank.is_some()
+            || dc.hetero_rank.is_some()
+            || pf.kv_connector.as_deref() == Some("hetero")
+            || dc.kv_connector.as_deref() == Some("hetero")
+        {
+            "hetero".to_string()
+        } else if same_host {
+            "shm".to_string()
+        } else {
+            "tcp".to_string()
+        };
+
+        Some(KvTransferRecommendation {
+            connector,
+            codec: codec.to_string(),
+            cross_vendor,
+            wan_link,
+            prefill_rank: pf.hetero_rank,
+            decode_rank: dc.hetero_rank,
+        })
     }
 
     /// Return a deterministic JSON snapshot of all replicas and prefix index size.
@@ -531,6 +791,14 @@ impl DistributedRadixRouter {
                     "healthy": r.healthy,
                     "draining": r.draining,
                     "routable": r.is_routable(at_ms, self.heartbeat_ttl_ms),
+                    "device_family": r.device_family,
+                    "fp16_tflops": r.fp16_tflops,
+                    "memory_bandwidth_gbps": r.memory_bandwidth_gbps,
+                    "unified_memory": r.unified_memory,
+                    "hetero_rank": r.hetero_rank,
+                    "link_rtt_ms": r.link_rtt_ms,
+                    "link_bw_mbps": r.link_bw_mbps,
+                    "kv_connector": r.kv_connector,
                 })
             })
             .collect();
@@ -558,6 +826,7 @@ mod tests {
                     capacity: 16,
                     kv_total_blocks: 100,
                     prefixes: vec!["h1".into()],
+                    ..Default::default()
                 },
                 1000,
             )
@@ -571,6 +840,7 @@ mod tests {
                     capacity: 16,
                     kv_total_blocks: 100,
                     prefixes: vec!["h1".into(), "h2".into()],
+                    ..Default::default()
                 },
                 1000,
             )
@@ -581,9 +851,7 @@ mod tests {
                 inflight: 2,
                 queue_depth: 1,
                 kv_used_blocks: 20,
-                kv_total_blocks: None,
-                prefixes: None,
-                healthy: None,
+                ..Default::default()
             },
             1000,
         );
@@ -594,6 +862,7 @@ mod tests {
         assert_eq!(plan.mode, "unified");
         assert_eq!(plan.decode.replica_id, "u2");
         assert_eq!(plan.decode.matched_prefix_depth, 2);
+        assert!(plan.kv_transfer.is_none());
     }
 
     #[test]
@@ -615,6 +884,7 @@ mod tests {
                         capacity: 16,
                         kv_total_blocks: 100,
                         prefixes,
+                        ..Default::default()
                     },
                     1000,
                 )
@@ -627,9 +897,7 @@ mod tests {
                 inflight: 12,
                 queue_depth: 8,
                 kv_used_blocks: 90,
-                kv_total_blocks: None,
-                prefixes: None,
-                healthy: None,
+                ..Default::default()
             },
             1000,
         );
@@ -659,5 +927,186 @@ mod tests {
         // After heartbeat TTL expires, reap_stale_at marks all replicas unhealthy.
         assert_eq!(router.reap_stale_at(10_000), 5);
         assert!(router.plan_route_at(&["p-sys".into()], false, 10_000).is_err());
+    }
+
+    #[test]
+    fn scores_hetero_pd_hardware_affinity_and_recommends_layer0_codec() {
+        let router = DistributedRadixRouter::new(RadixScoringWeights::default(), 30_000);
+        // Two prefill replicas: high-TFLOPS MetaX C550 vs lower-TFLOPS edge GPU.
+        router
+            .register_at(
+                RadixReplicaSpec {
+                    replica_id: "pf-c550".into(),
+                    url: "http://c550:8001".into(),
+                    role: ReplicaRole::Prefill,
+                    capacity: 32,
+                    kv_total_blocks: 2048,
+                    device_family: Some("metax".into()),
+                    fp16_tflops: Some(240.0),
+                    memory_bandwidth_gbps: Some(1600.0),
+                    host_id: Some("xili-metax".into()),
+                    hetero_rank: Some(2),
+                    link_rtt_ms: Some(85.0),
+                    link_bw_mbps: Some(120.0),
+                    ..Default::default()
+                },
+                1000,
+            )
+            .unwrap();
+        router
+            .register_at(
+                RadixReplicaSpec {
+                    replica_id: "pf-t4".into(),
+                    url: "http://t4:8001".into(),
+                    role: ReplicaRole::Prefill,
+                    capacity: 32,
+                    kv_total_blocks: 2048,
+                    device_family: Some("cuda".into()),
+                    fp16_tflops: Some(65.0),
+                    memory_bandwidth_gbps: Some(300.0),
+                    host_id: Some("edge-cuda".into()),
+                    hetero_rank: Some(0),
+                    link_rtt_ms: Some(85.0),
+                    link_bw_mbps: Some(120.0),
+                    ..Default::default()
+                },
+                1000,
+            )
+            .unwrap();
+        // Two decode replicas: Apple M6 UMA vs lower-BW discrete card.
+        router
+            .register_at(
+                RadixReplicaSpec {
+                    replica_id: "dec-m6-uma".into(),
+                    url: "http://hb05:8002".into(),
+                    role: ReplicaRole::Decode,
+                    capacity: 32,
+                    kv_total_blocks: 4096,
+                    device_family: Some("mps".into()),
+                    fp16_tflops: Some(72.0),
+                    memory_bandwidth_gbps: Some(680.0),
+                    unified_memory: true,
+                    host_id: Some("hb05".into()),
+                    hetero_rank: Some(1),
+                    link_rtt_ms: Some(85.0),
+                    link_bw_mbps: Some(120.0),
+                    ..Default::default()
+                },
+                1000,
+            )
+            .unwrap();
+        router
+            .register_at(
+                RadixReplicaSpec {
+                    replica_id: "dec-lowbw".into(),
+                    url: "http://lowbw:8002".into(),
+                    role: ReplicaRole::Decode,
+                    capacity: 32,
+                    kv_total_blocks: 4096,
+                    device_family: Some("cuda".into()),
+                    fp16_tflops: Some(65.0),
+                    memory_bandwidth_gbps: Some(300.0),
+                    unified_memory: false,
+                    host_id: Some("lowbw".into()),
+                    hetero_rank: Some(3),
+                    link_rtt_ms: Some(85.0),
+                    link_bw_mbps: Some(120.0),
+                    ..Default::default()
+                },
+                1000,
+            )
+            .unwrap();
+
+        let plan = router.plan_route_at(&[], false, 1500).unwrap();
+        assert_eq!(plan.mode, "pd");
+        assert_eq!(plan.prefill.as_ref().unwrap().replica_id, "pf-c550");
+        assert_eq!(plan.decode.replica_id, "dec-m6-uma");
+        let kv = plan.kv_transfer.expect("PD plan must include kv_transfer");
+        assert_eq!(kv.connector, "hetero");
+        assert_eq!(kv.codec, "int8");
+        assert!(kv.cross_vendor);
+        assert!(kv.wan_link);
+        assert_eq!(kv.prefill_rank, Some(2));
+        assert_eq!(kv.decode_rank, Some(1));
+    }
+
+    #[test]
+    fn wan_link_boosts_prefix_cache_locality_and_same_host_prefers_cuda_ipc() {
+        let router = DistributedRadixRouter::new(RadixScoringWeights::default(), 30_000);
+        // WAN unified pool: warm replica has heavy queue depth, but WAN cache locality
+        // boost still prefers hitting its cached prefix over cold remote prefill.
+        router
+            .register_at(
+                RadixReplicaSpec {
+                    replica_id: "wan-warm".into(),
+                    url: "http://wan-warm:8000".into(),
+                    role: ReplicaRole::Unified,
+                    capacity: 16,
+                    kv_total_blocks: 100,
+                    prefixes: vec!["sys-a".into()],
+                    device_family: Some("mps".into()),
+                    link_rtt_ms: Some(90.0),
+                    link_bw_mbps: Some(100.0),
+                    ..Default::default()
+                },
+                1000,
+            )
+            .unwrap();
+        router
+            .register_at(
+                RadixReplicaSpec {
+                    replica_id: "wan-cold".into(),
+                    url: "http://wan-cold:8000".into(),
+                    role: ReplicaRole::Unified,
+                    capacity: 16,
+                    kv_total_blocks: 100,
+                    device_family: Some("cuda".into()),
+                    link_rtt_ms: Some(90.0),
+                    link_bw_mbps: Some(100.0),
+                    ..Default::default()
+                },
+                1000,
+            )
+            .unwrap();
+        router.heartbeat_at(
+            ReplicaHeartbeat {
+                replica_id: "wan-warm".into(),
+                inflight: 12,
+                queue_depth: 16,
+                kv_used_blocks: 70,
+                ..Default::default()
+            },
+            1000,
+        );
+        let wan_plan = router
+            .plan_route_at(&["sys-a".into()], false, 1500)
+            .unwrap();
+        assert_eq!(wan_plan.decode.replica_id, "wan-warm");
+
+        // Same-host CUDA PD recommends zero-copy cuda_ipc + off codec.
+        let local_router = DistributedRadixRouter::new(RadixScoringWeights::default(), 30_000);
+        for (id, role) in [("pf-local", ReplicaRole::Prefill), ("dc-local", ReplicaRole::Decode)] {
+            local_router
+                .register_at(
+                    RadixReplicaSpec {
+                        replica_id: id.into(),
+                        url: format!("http://127.0.0.1:800{role:?}"),
+                        role,
+                        device_family: Some("cuda".into()),
+                        host_id: Some("node-0".into()),
+                        link_rtt_ms: Some(0.05),
+                        link_bw_mbps: Some(200_000.0),
+                        ..Default::default()
+                    },
+                    1000,
+                )
+                .unwrap();
+        }
+        let local_plan = local_router.plan_route_at(&[], false, 1500).unwrap();
+        let kv = local_plan.kv_transfer.unwrap();
+        assert_eq!(kv.connector, "cuda_ipc");
+        assert_eq!(kv.codec, "off");
+        assert!(!kv.cross_vendor);
+        assert!(!kv.wan_link);
     }
 }

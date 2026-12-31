@@ -13,6 +13,11 @@ Supported transports:
 - :class:`TcpKVConnector`: cross-process / cross-node framed TCP transport with
   SHA-256 integrity verification.
 - :class:`NcclKVConnector`: coalesced GPU-to-GPU NCCL point-to-point transport.
+- :class:`HeteroKVConnector`: Layer 0 ``tensorplay.distributed``
+  (``backend="hetero"``) cross-vendor / cross-OS batched KV transport using
+  ``kv_register_buffer`` + ``kv_put_batch`` / ``kv_recv_batch`` with adaptive
+  INT8/FP8/off wire compression, RDMA/UCX one-sided PUT when available, and
+  strict zero-copy UMA on Apple Silicon.
 - :class:`MooncakeNixlConnector`: pluggable RDMA adapter for Mooncake / NIXL
   transfer engines (requires an RDMA-capable cluster library or injected
   backend).
@@ -33,6 +38,7 @@ import struct
 import threading
 from typing import Any, Protocol
 import uuid
+import zlib
 
 import numpy as np
 import tensorplay as tp
@@ -403,8 +409,6 @@ class CudaIpcKVConnector:
 
     def release(self, handle: KVTransferHandle) -> None:
         return None
-
-
 class NcclKVConnector:
     """GPU-direct KV connector over ``tensorplay.distributed`` NCCL P2P.
 
@@ -514,6 +518,229 @@ class NcclKVConnector:
 
     def release(self, handle: KVTransferHandle) -> None:
         return None
+
+
+class HeteroKVConnector:
+    """Cross-vendor / cross-OS KV connector over Layer 0 ``backend="hetero"``.
+
+    Wires MegaInfer's paged KV promotion protocol directly onto Layer 0
+    ``tensorplay.distributed.kv_register_buffer`` and ``kv_put_batch`` /
+    ``kv_recv_batch`` without CPU `.numpy()` staging:
+
+    - Supports arbitrary mixed accelerator pairs (NVIDIA CUDA, Apple Silicon
+      MPS UMA zero-copy, MetaX C550, Ascend NPU, Hygon DCU, ROCm, CPU).
+    - Automatically applies adaptive wire compression (``"auto"``, ``"off"``,
+      ``"fp8"``, ``"int8"``) and GPUDirect RDMA / UCX one-sided PUT whenever
+      Layer 0 negotiates an RDMA/UCX data plane.
+    - Assigns a deterministic request-scoped tag so concurrent PD transfers
+      do not collide on the underlying heterogeneous transport.
+    """
+
+    def __init__(
+        self,
+        *,
+        group: Any = None,
+        src_rank: int = 0,
+        dst_rank: int = 1,
+        codec: str = "auto",
+        base_tag: int = 10000,
+        register_buffers: bool = True,
+    ) -> None:
+        norm_codec = str(codec).strip().lower()
+        if norm_codec not in {"auto", "off", "fp8", "int8"}:
+            raise KVConnectorError(
+                f"HeteroKVConnector codec must be auto, off, fp8, or int8; got {codec!r}"
+            )
+        self._group = group
+        self._src_rank = int(src_rank)
+        self._dst_rank = int(dst_rank)
+        self._codec = norm_codec
+        self._base_tag = int(base_tag)
+        self._register_buffers = bool(register_buffers)
+        self._registered: dict[tuple[int, int], tuple[int, int]] = {}
+        self._lock = threading.Lock()
+
+    def _tag_for_request(self, request_id: str) -> int:
+        return self._base_tag + (zlib.crc32(request_id.encode("utf-8")) & 0xFFFF)
+
+    def register_cache(self, cache: PagedKVCache) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Register paged KV arena buffers once with Layer 0 RDMA/UCX MR table."""
+        if not self._register_buffers:
+            return None
+        import tensorplay.distributed as dist
+
+        if not dist.is_initialized():
+            return None
+        arena_key = (int(cache.key.data_ptr()), int(cache.value.data_ptr()))
+        with self._lock:
+            if arena_key in self._registered:
+                return None
+        try:
+            k_info = dist.kv_register_buffer(cache.key, group=self._group)
+            v_info = dist.kv_register_buffer(cache.value, group=self._group)
+        except RuntimeError:
+            return None
+        k_handle = int(k_info.get("handle", 0))
+        v_handle = int(v_info.get("handle", 0))
+        with self._lock:
+            self._registered[arena_key] = (k_handle, v_handle)
+        return (k_info, v_info)
+
+    def publish(
+        self,
+        cache: PagedKVCache,
+        *,
+        request_id: str,
+        src_instance: str,
+        dst_instance: str,
+        published_tokens: int,
+        page_ids: tuple[int, ...],
+        dst_rank: int | None = None,
+        codec: str | None = None,
+    ) -> KVTransferHandle:
+        geometry = KVCacheGeometry.from_cache(cache)
+        full_pages = published_tokens // geometry.page_size
+        if full_pages < 0 or full_pages > len(page_ids):
+            raise KVConnectorError("published tokens exceed the page table")
+        selected = tuple(page_ids[:full_pages])
+        self.register_cache(cache)
+        eff_dst = self._dst_rank if dst_rank is None else int(dst_rank)
+        eff_codec = self._codec if codec is None else str(codec).strip().lower()
+        if eff_codec not in {"auto", "off", "fp8", "int8"}:
+            raise KVConnectorError(f"unsupported hetero KV codec {eff_codec!r}")
+        tag = self._tag_for_request(request_id)
+        return KVTransferHandle(
+            request_id=request_id,
+            src_instance=src_instance,
+            dst_instance=dst_instance,
+            geometry=geometry,
+            page_ids=selected,
+            published_tokens=full_pages * geometry.page_size,
+            tail_start=published_tokens,
+            digest="",
+            connector="hetero",
+            transport_meta=(
+                ("src_rank", str(self._src_rank)),
+                ("dst_rank", str(eff_dst)),
+                ("tag", str(tag)),
+                ("codec", eff_codec),
+                ("src_device", str(cache.key.device.type)),
+            ),
+        )
+
+    def send_pages(
+        self,
+        handle: KVTransferHandle,
+        src_cache: PagedKVCache,
+        *,
+        dst_rank: int | None = None,
+        codec: str | None = None,
+        async_op: bool = False,
+    ) -> int:
+        """Pack published KV pages on-device and push via Layer 0 ``kv_put_batch``."""
+        import tensorplay.distributed as dist
+
+        src_pages = handle.page_ids
+        if not src_pages:
+            return 0
+        meta = handle.meta_dict()
+        target = (
+            int(meta.get("dst_rank", self._dst_rank))
+            if dst_rank is None
+            else int(dst_rank)
+        )
+        eff_codec = (
+            str(meta.get("codec", self._codec))
+            if codec is None
+            else str(codec).strip().lower()
+        )
+        tag = int(meta.get("tag", self._tag_for_request(handle.request_id)))
+        idx = tp.tensor(list(src_pages), dtype=tp.int64, device=src_cache.key.device)
+        k_sel = src_cache.key.index_select(1, idx).contiguous()
+        v_sel = src_cache.value.index_select(1, idx).contiguous()
+        dist.kv_put_batch(
+            [k_sel, v_sel],
+            dst=target,
+            tag=tag,
+            codec=eff_codec,
+            group=self._group,
+            async_op=async_op,
+        )
+        return int(
+            k_sel.numel() * k_sel.element_size()
+            + v_sel.numel() * v_sel.element_size()
+        )
+
+    def verify(self, handle: KVTransferHandle, src_cache: PagedKVCache | None = None) -> bool:
+        if handle.connector != "hetero":
+            return False
+        meta = handle.meta_dict()
+        return "src_rank" in meta and "tag" in meta
+
+    def apply(
+        self,
+        handle: KVTransferHandle,
+        src_cache: PagedKVCache | None,
+        dst_cache: PagedKVCache,
+        dst_page_ids: tuple[int, ...],
+    ) -> int:
+        """Receive published KV pages via Layer 0 ``kv_recv_batch`` into ``dst_cache``."""
+        import tensorplay.distributed as dist
+
+        if not handle.compatible_with(KVCacheGeometry.from_cache(dst_cache)):
+            raise KVConnectorError("KV cache geometry mismatch")
+        num_pages = len(handle.page_ids)
+        if num_pages == 0:
+            return 0
+        if len(dst_page_ids) < num_pages:
+            raise KVConnectorError("destination page table is too short")
+        self.register_cache(dst_cache)
+        meta = handle.meta_dict()
+        src_rank = int(meta.get("src_rank", self._src_rank))
+        tag = int(meta.get("tag", self._tag_for_request(handle.request_id)))
+        geom = handle.geometry
+        kv_shape = (
+            geom.num_layers,
+            num_pages,
+            geom.page_size,
+            geom.num_kv_heads,
+            geom.head_dim,
+        )
+        k_buf = tp.empty(kv_shape, dtype=dst_cache.key.dtype, device=dst_cache.key.device)
+        v_buf = tp.empty(kv_shape, dtype=dst_cache.value.dtype, device=dst_cache.value.device)
+        dist.kv_recv_batch([k_buf, v_buf], src=src_rank, tag=tag, group=self._group)
+        dst_pages = dst_page_ids[:num_pages]
+        for i, dst_p in enumerate(dst_pages):
+            dst_cache.key[:, dst_p].copy_(k_buf[:, i])
+            dst_cache.value[:, dst_p].copy_(v_buf[:, i])
+        return handle.published_tokens
+
+    def release(self, handle: KVTransferHandle) -> None:
+        return None
+
+    def close(self) -> None:
+        with self._lock:
+            entries = list(self._registered.values())
+            self._registered.clear()
+        if not entries:
+            return
+        import tensorplay.distributed as dist
+
+        if not dist.is_initialized():
+            return
+        for k_h, v_h in entries:
+            for h in (k_h, v_h):
+                if h > 0:
+                    try:
+                        dist.kv_deregister_buffer(h, group=self._group)
+                    except RuntimeError:
+                        pass
+
+    def __enter__(self) -> HeteroKVConnector:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
 
 _DTYPE_BY_NAME: dict[str, tp.dtype] = {
@@ -1617,6 +1844,7 @@ __all__ = [
     "CudaIpcKVConnector",
     "EmbeddingConnector",
     "EmbeddingTransferHandle",
+    "HeteroKVConnector",
     "KVConnector",
     "KVConnectorError",
     "KVCacheGeometry",

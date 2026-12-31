@@ -6,7 +6,15 @@ import tensorplay
 import pytest
 
 from megainfer.runtime.cache import PagedKVCache
+from megainfer.runtime.hetero_cluster import (
+    HeteroNodeProfile,
+    LinkMetrics,
+    build_radix_heartbeat,
+    build_radix_replica_spec,
+    estimate_accelerator_profile,
+)
 from megainfer.runtime.kv_connector import (
+    HeteroKVConnector,
     KVCacheGeometry,
     KVConnectorError,
     KVTransferHandle,
@@ -209,3 +217,157 @@ def test_publish_rejects_tokens_beyond_page_table() -> None:
                 published_tokens=16,
                 page_ids=(0, 1),
             )
+
+
+def _hetero_kv_worker(rank: int, port: int, codec: str, result_q) -> None:
+    import datetime
+    import os
+    import tensorplay as tp
+    import tensorplay.distributed as dist
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(
+        backend="hetero",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=20),
+    )
+    try:
+        cache = PagedKVCache(
+            num_layers=2,
+            num_pages=4,
+            page_size=4,
+            num_kv_heads=2,
+            head_dim=8,
+            dtype=tp.float16,
+            device="cpu",
+        )
+        conn = HeteroKVConnector(src_rank=0, dst_rank=1, codec=codec)
+        if rank == 0:
+            tp.manual_seed(1234)
+            cache.key[:, 0].copy_(tp.randn(cache.key[:, 0].shape, dtype=tp.float16))
+            cache.key[:, 2].copy_(tp.randn(cache.key[:, 2].shape, dtype=tp.float16))
+            cache.value[:, 0].copy_(tp.randn(cache.value[:, 0].shape, dtype=tp.float16))
+            cache.value[:, 2].copy_(tp.randn(cache.value[:, 2].shape, dtype=tp.float16))
+            handle = conn.publish(
+                cache,
+                request_id=f"hetero-req-{codec}",
+                src_instance="prefill-r0",
+                dst_instance="decode-r1",
+                published_tokens=10,  # 2 full pages (0, 2) + 2 tail tokens
+                page_ids=(0, 2, 3),
+            )
+            assert handle.connector == "hetero"
+            assert handle.page_ids == (0, 2)
+            assert conn.verify(handle)
+            # Round-trip JSON wire contract as relayed by mega-cp-router
+            wire = handle.to_wire()
+            result_q.put(("handle", wire))
+            sent_bytes = conn.send_pages(handle, cache)
+            result_q.put(("sent_bytes", sent_bytes))
+        else:
+            kind, wire = result_q.get(timeout=15)
+            assert kind == "handle"
+            handle = KVTransferHandle.from_wire(wire)
+            applied = conn.apply(handle, None, cache, dst_page_ids=(3, 1))
+            assert applied == 8
+            # Verify received pages against deterministic seed
+            tp.manual_seed(1234)
+            ref_k0 = tp.randn(cache.key[:, 0].shape, dtype=tp.float16).float().flatten()
+            ref_k2 = tp.randn(cache.key[:, 2].shape, dtype=tp.float16).float().flatten()
+            ref_v0 = tp.randn(cache.value[:, 0].shape, dtype=tp.float16).float().flatten()
+            ref_v2 = tp.randn(cache.value[:, 2].shape, dtype=tp.float16).float().flatten()
+
+            def _cos(a, b):
+                af = a.float().flatten()
+                return float((af * b).sum().item() / (af.norm().item() * b.norm().item() + 1e-8))
+
+            min_cos = min(
+                _cos(cache.key[:, 3], ref_k0),
+                _cos(cache.key[:, 1], ref_k2),
+                _cos(cache.value[:, 3], ref_v0),
+                _cos(cache.value[:, 1], ref_v2),
+            )
+            result_q.put(("min_cos", min_cos))
+        conn.close()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("codec", ["off", "int8", "fp8"])
+def test_hetero_kv_connector_round_trip(codec: str) -> None:
+    import multiprocessing as mp
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    p0 = ctx.Process(target=_hetero_kv_worker, args=(0, port, codec, q))
+    p1 = ctx.Process(target=_hetero_kv_worker, args=(1, port, codec, q))
+    p0.start()
+    p1.start()
+    p0.join(timeout=30)
+    p1.join(timeout=30)
+    assert p0.exitcode == 0, f"rank 0 failed with exitcode={p0.exitcode}"
+    assert p1.exitcode == 0, f"rank 1 failed with exitcode={p1.exitcode}"
+
+    results = {}
+    while not q.empty():
+        k, v = q.get_nowait()
+        results[k] = v
+    assert results["sent_bytes"] > 0
+    expected_cos = 0.99999 if codec == "off" else 0.995
+    assert results["min_cos"] >= expected_cos
+
+
+def test_radix_router_registration_bridge_and_metax_c550_catalog() -> None:
+    spec_c550 = estimate_accelerator_profile("metax", "Mars X203")
+    assert spec_c550.memory_bandwidth_gbps == pytest.approx(1600.0)
+    assert spec_c550.fp16_tflops == pytest.approx(240.0)
+
+    c550 = HeteroNodeProfile(
+        node_id="xili-c550-0",
+        accelerator="metax",
+        device_name="Mars X203",
+        total_vram_bytes=64 << 30,
+        usable_vram_bytes=58 << 30,
+        fp16_tflops=240.0,
+        memory_bandwidth_gbps=1600.0,
+        host="xili-metax-node03",
+        rank=2,
+        peer_links={"hb05": LinkMetrics(rtt_ms=85.0, bw_mbps=120.0, interconnect_type="wan_relay")},
+    )
+    m6 = HeteroNodeProfile(
+        node_id="hb05-m6",
+        accelerator="mps",
+        device_name="Apple M6",
+        total_vram_bytes=32 << 30,
+        usable_vram_bytes=24 << 30,
+        fp16_tflops=18.0,
+        memory_bandwidth_gbps=160.0,
+        host="hb05.lan",
+        rank=1,
+        unified_memory=True,
+        peer_links={"xili-c550-0": LinkMetrics(rtt_ms=85.0, bw_mbps=120.0, interconnect_type="wan_relay")},
+    )
+
+    pf_reg = build_radix_replica_spec(c550, url="http://c550:8000", role="auto")
+    dc_reg = build_radix_replica_spec(m6, url="http://hb05:8000", role="auto")
+    assert pf_reg["role"] == "prefill"
+    assert pf_reg["device_family"] == "metax"
+    assert pf_reg["hetero_rank"] == 2
+    assert pf_reg["kv_connector"] == "hetero"
+    assert pf_reg["link_rtt_ms"] == pytest.approx(85.0)
+    assert dc_reg["role"] == "decode"
+    assert dc_reg["unified_memory"] is True
+    assert dc_reg["hetero_rank"] == 1
+
+    hb = build_radix_heartbeat("hb05-m6", inflight=2, queue_depth=1, kv_used_blocks=64, prefixes=["p0"])
+    assert hb["replica_id"] == "hb05-m6"
+    assert hb["kv_used_blocks"] == 64
+    assert hb["prefixes"] == ["p0"]

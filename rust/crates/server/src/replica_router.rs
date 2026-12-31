@@ -492,6 +492,7 @@ mod tests {
                 capacity: 16,
                 kv_total_blocks: 64,
                 prefixes: vec![],
+                ..Default::default()
             })
             .unwrap();
         router
@@ -502,6 +503,7 @@ mod tests {
                 capacity: 32,
                 kv_total_blocks: 1024,
                 prefixes: vec!["h0".into(), "h1".into()],
+                ..Default::default()
             })
             .unwrap();
         router
@@ -512,6 +514,7 @@ mod tests {
                 capacity: 32,
                 kv_total_blocks: 1024,
                 prefixes: vec![],
+                ..Default::default()
             })
             .unwrap();
         router
@@ -522,6 +525,7 @@ mod tests {
                 capacity: 64,
                 kv_total_blocks: 2048,
                 prefixes: vec![],
+                ..Default::default()
             })
             .unwrap();
 
@@ -533,6 +537,7 @@ mod tests {
             kv_total_blocks: None,
             prefixes: None,
             healthy: Some(true),
+            ..Default::default()
         }));
 
         let epd = router
