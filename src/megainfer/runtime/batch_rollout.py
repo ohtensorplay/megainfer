@@ -527,7 +527,10 @@ def _attn_static_decode_step(
 
     F.kv_cache_update(k_buf, v_buf, k, v, kv_pos_vec)
 
-    attn_m = ((1.0 - amask_full.to(q.dtype)) * -1e4).reshape(bsz, 1, 1, int(k_buf.shape[2]))
+    if amask_full.dtype == tp.bool:
+        attn_m = amask_full.reshape(bsz, 1, 1, int(k_buf.shape[2]))
+    else:
+        attn_m = amask_full.to(tp.bool).reshape(bsz, 1, 1, int(k_buf.shape[2]))
     sdpa_kwargs: dict[str, Any] = {
         "is_causal": False,
         "enable_gqa": True,
@@ -745,8 +748,9 @@ class StageGraphDecodeRunner:
         )
         self.cur_pos_buf = tp.zeros((self.bsz, 1), dtype=tp.long, device=device)
         self.kv_pos_vec = tp.zeros((self.bsz,), dtype=tp.long, device=device)
-        self.amask_buf = tp.zeros((self.bsz, self.max_kv_len), dtype=tp.long, device=device)
+        self.amask_buf = tp.zeros((self.bsz, self.max_kv_len), dtype=tp.bool, device=device)
         self.active_col_buf = tp.ones((self.bsz, 1), dtype=tp.long, device=device)
+        self.active_col_bool = tp.ones((self.bsz, 1), dtype=tp.bool, device=device)
         self.out_buf: Any = None
 
         with _device_ctx(device):
@@ -783,6 +787,7 @@ class StageGraphDecodeRunner:
                 self.kv_pos_vec.zero_()
                 self.cur_pos_buf.zero_()
                 self.active_col_buf.zero_()
+                self.active_col_bool.zero_()
                 for a, b in self.static_kv:
                     a.zero_()
                     b.zero_()
@@ -792,7 +797,7 @@ class StageGraphDecodeRunner:
     def _step_body(self) -> tp.Tensor:
         model = self.model
         # Reveal each active slot's current KV column before attention (captured in graph).
-        self.amask_buf.scatter_(1, self.kv_pos_vec.unsqueeze(1), self.active_col_buf)
+        self.amask_buf.scatter_(1, self.kv_pos_vec.unsqueeze(1), self.active_col_bool)
         if self.run_embed:
             emb_mult = float(getattr(model.config, "embedding_multiplier", 1.0))
             hidden = model.embed_tokens(self.cur_tok_buf)
@@ -847,10 +852,11 @@ class StageGraphDecodeRunner:
                     pad_n = int(pad_lens[j])
                     self.amask_buf[s].zero_()
                     if l_j > 0:
-                        self.amask_buf[s, :l_j].fill_(1)
+                        self.amask_buf[s, :l_j].fill_(True)
                     self.kv_pos_vec[s].fill_(min(l_j, self.max_kv_len - 1))
                     self.cur_pos_buf[s, 0].fill_(l_j)
                     self.active_col_buf[s, 0].fill_(1)
+                    self.active_col_bool[s, 0].fill_(True)
                     for offset, item in enumerate(prefill_pkv):
                         li = self.start_layer + offset
                         if getattr(self.model.layers[li], "is_gdn", False):
@@ -885,6 +891,7 @@ class StageGraphDecodeRunner:
             with _stream_ctx(self.device, self.stream):
                 for s in slot_ids:
                     self.active_col_buf[int(s), 0].fill_(0)
+                    self.active_col_bool[int(s), 0].fill_(False)
             self._sync_owned_exit(cur)
 
     def advance_positions(self) -> None:
