@@ -1,0 +1,127 @@
+# MetaX MXMACA 3.10.3.5 (x86_64, xcore1000) build container for TensorPlay.
+# Published to ghcr.io/ohtensorplay/tensorplay-maca:3.10.3.5 so CI prewarm
+# shards, wheel builds, and smoke tests pull the SDK once from GHCR instead
+# of downloading ~5.5 GB from repos.metax-tech.com in every job.
+FROM ubuntu:24.04
+
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+
+ARG MACA_TOOLKIT=3.10.3
+ARG MACA_SDK_VERSION=3.10.3.5
+ARG MACA_APT_REPO=https://repos.metax-tech.com/r/maca-sdk-deb/
+ARG MACA_APT_KEY_URL=https://repos.metax-tech.com/public.gpg.key
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Base tooling required by GitHub Actions checkout/setup-python, TensorPlay's
+# vendored-deps restore, and host C++/BLAS builds inside container jobs.
+RUN apt-get update -qq && \
+    apt-get install -y -qq --no-install-recommends \
+      ca-certificates \
+      curl \
+      gnupg \
+      git \
+      tar \
+      gzip \
+      xz-utils \
+      bzip2 \
+      zip \
+      unzip \
+      zstd \
+      jq \
+      sudo \
+      build-essential \
+      pkg-config \
+      python3 \
+      python3-venv \
+      libelf1 \
+      libltdl7 \
+      libnuma1 \
+      libopenblas0 \
+      libopenblas-dev \
+      libgomp1 && \
+    rm -rf /var/lib/apt/lists/*
+
+# Install the curated 27-package MXMACA compile/runtime closure from MetaX's
+# unauthenticated public APT repository and clean .deb files in the same layer.
+# Note: mcdnnlt and mctlassex are not listed in maca_sdk's Depends, and
+# mxmaca-install / mxsml-devel use hyphens instead of underscores.
+RUN set -euo pipefail && \
+    install -d -m 0755 /etc/apt/keyrings && \
+    curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
+      "${MACA_APT_KEY_URL}" \
+      | gpg --dearmor --yes -o /etc/apt/keyrings/metax.gpg && \
+    chmod a+r /etc/apt/keyrings/metax.gpg && \
+    repo_url="${MACA_APT_REPO%/}/" && \
+    echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/metax.gpg] ${repo_url} stable main" \
+      > /etc/apt/sources.list.d/maca-sdk-deb.list && \
+    apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=60 update -qq && \
+    apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=120 \
+      install -y --no-install-recommends \
+        "commonlib_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "cu-bridge_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "maca_sdk_pkg_config_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "macainfo_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcblas_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcblaslt_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mccl_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mccompiler_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcdnn_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcdnnlt_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcfft_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcflashattn_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcflashinfer_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mckernellib_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcmathlib_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcpti_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcrand_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcruntime_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcsolver_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcsparse_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mcthrust_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mctlass_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mctlassex_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mxcompute_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mxgpu_llvm_${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mxmaca-install-${MACA_TOOLKIT}=${MACA_SDK_VERSION}" \
+        "mxsml-devel-${MACA_TOOLKIT}=${MACA_SDK_VERSION}" && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* && \
+    if [ ! -d /opt/maca/include/mcr ] && [ -d "/opt/maca-${MACA_TOOLKIT}/include/mcr" ]; then \
+      ln -s "/opt/maca-${MACA_TOOLKIT}" /opt/maca; \
+    fi && \
+    lib_dir=/opt/maca/lib && \
+    if [ -d /opt/maca/lib64 ]; then lib_dir=/opt/maca/lib64; fi && \
+    for required in \
+      /opt/maca/include/mcr/mc_runtime_api.h \
+      /opt/maca/mxgpu_llvm/bin/mxcc \
+      /opt/maca/tools/cu-bridge/include/cuda_runtime.h \
+      "${lib_dir}/libmcruntime.so" \
+      "${lib_dir}/libruntime_cu.so" \
+      "${lib_dir}/libmccompiler.so" \
+      "${lib_dir}/libmcblas.so" \
+      "${lib_dir}/libmcblasLt.so" \
+      "${lib_dir}/libmcdnn.so" \
+      "${lib_dir}/libmccl.so" \
+      "${lib_dir}/libmcrand.so" \
+      "${lib_dir}/libmcfft.so" \
+      "${lib_dir}/libmcsolver.so" \
+      "${lib_dir}/libmcsparse.so" \
+      "${lib_dir}/libmcpti.so" \
+      "${lib_dir}/libmcFlashAttn.so" \
+      "${lib_dir}/libmctlassEx.so" \
+      "${lib_dir}/libmcdnnLt.so"; do \
+      test -e "${required}" || { echo "Missing required MACA file: ${required}" >&2; ls -la /opt/maca >&2; exit 1; }; \
+    done && \
+    { \
+      echo /opt/maca/lib; \
+      [ -d /opt/maca/lib64 ] && echo /opt/maca/lib64 || true; \
+      [ -d /opt/maca/mxgpu_llvm/lib ] && echo /opt/maca/mxgpu_llvm/lib || true; \
+    } > /etc/ld.so.conf.d/maca.conf && \
+    ldconfig
+
+ENV MACA_PATH=/opt/maca \
+    MACA_CLANG_PATH=/opt/maca/mxgpu_llvm/bin \
+    PATH=/opt/maca/bin:/opt/maca/mxgpu_llvm/bin:/opt/maca/tools/cu-bridge/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LD_LIBRARY_PATH=/opt/maca/lib:/opt/maca/mxgpu_llvm/lib \
+    CMAKE_PREFIX_PATH=/opt/maca
